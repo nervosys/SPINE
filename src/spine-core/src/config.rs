@@ -184,6 +184,10 @@ impl AuthorityConfig {
                 anyhow::anyhow!("authority.trusted_roots values must be 64 hex characters")
             })?;
             anyhow::ensure!(
+                spine_name::pubkey::is_canonical(&key),
+                "authority.trusted_roots lists a key that is not in canonical form"
+            );
+            anyhow::ensure!(
                 !keys.contains(&key),
                 "authority.trusted_roots lists a key twice"
             );
@@ -592,6 +596,10 @@ impl NamespaceConfig {
             let key = parse_key_hex(key).ok_or_else(|| {
                 anyhow::anyhow!("namespace.seed_keys values must be 64 hex characters")
             })?;
+            anyhow::ensure!(
+                spine_name::pubkey::is_canonical(&key),
+                "namespace.seed_keys lists a key that is not in canonical form"
+            );
             pins.push((address, key));
         }
         Ok(pins)
@@ -844,6 +852,27 @@ mod tests {
             ..AuthorityConfig::default()
         };
         assert!(config.trusted_root_keys().is_err());
+    }
+
+    #[test]
+    fn a_key_that_is_not_in_canonical_form_is_refused_in_configuration() {
+        // y = 2^255 - 19, 2^255 - 18 and 2^255 - 1; and the largest y below p.
+        let p = format!("ed{}7f", "ff".repeat(30));
+        let p_plus_1 = format!("ee{}7f", "ff".repeat(30));
+        let top = format!("{}7f", "ff".repeat(31));
+        let below = format!("ec{}7f", "ff".repeat(30));
+        for text in [&p, &p_plus_1, &top] {
+            let config = AuthorityConfig {
+                trusted_roots: vec![text.clone()],
+                ..AuthorityConfig::default()
+            };
+            assert!(config.trusted_root_keys().is_err(), "{text}");
+        }
+        let config = AuthorityConfig {
+            trusted_roots: vec![below.clone()],
+            ..AuthorityConfig::default()
+        };
+        assert!(config.trusted_root_keys().is_ok());
     }
 
     #[test]

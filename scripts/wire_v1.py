@@ -2378,6 +2378,9 @@ def make_delete_proofs():
         "the identity point as owner with R = identity and S = 0 verifies under plain RFC 8032 and is refused by strict verification")
     add("invalid_all_zero_owner_and_proof", bytes(32), hash_, binding, bytes(64), "invalid",
         "the key of an ownerless blob is all zeros: no proof can be made for it, so such a blob cannot be deleted through the wire")
+    non_canonical = bytes([0xEE]) + b"\xff" * 30 + b"\x7f"
+    add("invalid_non_canonical_owner", non_canonical, hash_, binding, bytes(64), "invalid",
+        "y = 2^255 - 18, a second spelling of y = 1: a key whose y is not below 2^255 - 19 is refused whatever the signature (RFC 8032 section 5.1.3, section 6.6)")
     add("invalid_signed_with_the_identify_domain", owner, hash_, binding,
         names_v1.ed25519_sign(seed, IDENTIFY_DOMAIN + hash_ + binding + owner + nonce), "invalid",
         "the domain string is unique to this message: a signature over another domain does not verify")

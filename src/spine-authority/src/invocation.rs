@@ -23,7 +23,7 @@
 //! | `cost` | unsigned integer | declared cost to charge against `cost` limits |
 //! | `bytes` | unsigned integer | declared bytes to charge against `bytes` limits |
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spine_cbor::CborError;
@@ -163,7 +163,7 @@ impl Invocation {
 
     /// Whether the signature is a valid strict Ed25519 signature by `invoker`.
     pub fn verify_signature(&self) -> bool {
-        let key = match VerifyingKey::from_bytes(&self.body.invoker) {
+        let key = match spine_name::pubkey::parse(&self.body.invoker) {
             Ok(key) => key,
             Err(_) => return false,
         };
@@ -176,10 +176,13 @@ impl Invocation {
     }
 
     /// `true` when the version is known, `time < exp`, at least one resource
-    /// is named, and every resource name is in canonical form.
+    /// is named, every resource name is in canonical form, and `invoker` and
+    /// `recipient` are canonical public keys.
     pub fn is_well_formed(&self) -> bool {
         self.body.version == INVOCATION_VERSION
             && self.body.time < self.body.exp
+            && spine_name::pubkey::is_canonical(&self.body.invoker)
+            && spine_name::pubkey::is_canonical(&self.body.recipient)
             && !self.body.res.is_empty()
             && self.body.res.iter().all(|r| r.validate().is_ok())
     }

@@ -14,7 +14,7 @@
 //! nothing ties the signature to the byte stream (no channel binding), so a
 //! relay that forwards the handshake frames unchanged is not detected.
 
-use ed25519_dalek::{Signature, Signer, VerifyingKey};
+use ed25519_dalek::{Signature, Signer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -153,14 +153,15 @@ impl Identify {
     /// Checks the proof against the connection's handshake and returns the
     /// key it proves. `Err` is the text of the `protocol_violation`.
     ///
-    /// The `channel` must be empty; the key must be a valid point; and the
+    /// The `channel` must be empty; the key must be canonical and a valid
+    /// point ([`spine_name::pubkey::parse`]); and the
     /// signature must verify under `VerifyingKey::verify_strict` (RFC 8032
     /// with `S < L`, and a small-order key or `R` refused).
     pub fn verify(&self, transcript: &Transcript) -> Result<[u8; 32], String> {
         if !self.channel.is_empty() {
             return Err("IDENTIFY channel must be empty".to_string());
         }
-        let key = VerifyingKey::from_bytes(&self.key)
+        let key = spine_name::pubkey::parse(&self.key)
             .map_err(|_| "IDENTIFY key is not a valid Ed25519 public key".to_string())?;
         let message = signed_message(transcript, &self.channel, &self.key);
         let signature = Signature::from_bytes(&self.sig);

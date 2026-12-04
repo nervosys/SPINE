@@ -142,9 +142,23 @@ pub fn read_key_argument(value: &str) -> Result<SigningKey> {
     }
 }
 
-/// A public key given as 64 hex characters.
+/// A public key given as 64 hex characters, in canonical form
+/// ([`spine_name::pubkey::is_canonical`]).
 pub fn parse_public_key(text: &str) -> Result<PublicKey> {
-    key_from_hex(text.trim()).ok_or_else(|| anyhow!("a public key is 64 hex characters"))
+    let key =
+        key_from_hex(text.trim()).ok_or_else(|| anyhow!("a public key is 64 hex characters"))?;
+    canonical(key)
+}
+
+/// `key` if it is in canonical form, else an error.
+fn canonical(key: PublicKey) -> Result<PublicKey> {
+    if spine_name::pubkey::is_canonical(&key) {
+        Ok(key)
+    } else {
+        Err(anyhow!(
+            "a public key is not in canonical form (y is not below 2^255 - 19)"
+        ))
+    }
 }
 
 /// Writes `text` to a file that must not exist yet; a secret file is created
@@ -367,7 +381,7 @@ pub fn limits(
 /// here: give the public key.
 pub fn read_public_key_argument(value: &str) -> Result<PublicKey> {
     if let Some(key) = key_from_hex(value.trim()) {
-        return Ok(key);
+        return canonical(key);
     }
     let text = read_text(Path::new(value), MAX_KEY_FILE_BYTES)?;
     let line = text
@@ -711,6 +725,10 @@ mod tests {
         assert_eq!(key_from_hex(&"09".repeat(32)), Some([9; 32]));
         assert_eq!(key_from_hex(&"09".repeat(31)), None);
         assert_eq!(key_from_hex(&"09".repeat(33)), None);
+        // A public key must also be canonical: y = 2^255 - 19 is not.
+        assert!(parse_public_key(&format!("ed{}7f", "ff".repeat(30))).is_err());
+        assert!(read_public_key_argument(&format!("ee{}7f", "ff".repeat(30))).is_err());
+        assert!(parse_public_key(&"09".repeat(32)).is_ok());
     }
 
     #[test]

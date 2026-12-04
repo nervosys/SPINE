@@ -714,6 +714,17 @@ def deny(name):
     raise Denial(name)
 
 
+def key_canonical(key):
+    """A public key's y coordinate (its low 255 bits, little-endian) is below
+    2**255 - 19 (RFC 8032 section 5.1.3). Only the bytes are judged."""
+    return (int.from_bytes(key, "little") & ((1 << 255) - 1)) < _P
+
+
+# Two non-canonical keys: y = p, and y = p + 1 (a second spelling of y = 1).
+KEY_Y_EQUALS_P = bytes([0xED]) + b"\xff" * 30 + b"\x7f"
+KEY_Y_EQUALS_P_PLUS_1 = bytes([0xEE]) + b"\xff" * 30 + b"\x7f"
+
+
 def check_well_formed(b):
     if b["v"] != GRANT_VERSION:
         deny("UnknownVersion")
@@ -734,6 +745,8 @@ def check_well_formed(b):
     for c in b["caveats"]:
         if c["name"] not in KNOWN_CAVEATS:
             deny("UnknownCaveat")
+    if not key_canonical(b["iss"]) or not key_canonical(b["aud"]):
+        deny("Malformed")
 
 
 def over(spent, add, limit):
@@ -819,7 +832,8 @@ def verify_inner(c):
 
     # Step 9
     if (ib["v"] != INVOCATION_VERSION or ib["time"] >= ib["exp"] or not ib["res"]
-            or any(not segments_ok(r["path"]) for r in ib["res"])):
+            or any(not segments_ok(r["path"]) for r in ib["res"])
+            or not key_canonical(ib["invoker"]) or not key_canonical(ib["recipient"])):
         deny("InvocationMalformed")
     if ib["leaf"] != ids[-1]:
         deny("ChainMismatch")
@@ -1059,7 +1073,7 @@ def verify_feed_case(case):
 
 
 def receipt_well_formed(b):
-    if b["v"] != RECEIPT_VERSION:
+    if b["v"] != RECEIPT_VERSION or not key_canonical(b["recipient"]):
         return False
     if b["allowed"]:
         return b["effect"] is not None and b["step"] is None and b["calls"] == 1
@@ -1453,6 +1467,16 @@ def make_cases():
     b[2]["caveats"] = [{"name": "needs-human", "arg": b"\x01"}]
     c, _, _ = chain_case("unrecognised-caveat", "the registry of caveats is empty", refused("UnknownCaveat"), bodies=b)
     add(c)
+    for label, note, bodies in [
+        ("grant-issuer-not-canonical", "iss spelled with y = p, a second spelling of y = 0",
+         std_with(0, iss=KEY_Y_EQUALS_P)),
+        ("grant-audience-not-canonical", "aud spelled with y = p + 1, a second spelling of y = 1; aud is compared, "
+         "never used to verify, so only the canonical-form rule refuses it", std_with(2, aud=KEY_Y_EQUALS_P_PLUS_1)),
+        ("grant-audience-with-the-sign-bit-and-y-equal-to-p", "the top bit does not make y = p canonical",
+         std_with(1, aud=KEY_Y_EQUALS_P[:31] + b"\xff")),
+    ]:
+        c, _, _ = chain_case(label, note, refused("Malformed"), bodies=bodies)
+        add(c)
     for label, note, changes in [
         ("empty-action-set", "act is empty", {"act": []}),
         ("actions-not-ascending", "invoke before read", {"act": ["invoke", "read"]}),
@@ -1690,6 +1714,13 @@ def make_cases():
     c, _, _ = chain_case("invocation-names-no-resource", "res is empty", refused("InvocationMalformed"),
                          inv={"res": []})
     add(c)
+    for label, field, alias in [("invocation-invoker-not-canonical", "invoker", KEY_Y_EQUALS_P),
+                                ("invocation-recipient-not-canonical", "recipient", KEY_Y_EQUALS_P_PLUS_1)]:
+        c, _, _ = chain_case(label, field + " spelled as a second spelling of a key; refused as malformed before "
+                             "the invoker or the recipient is compared", refused("InvocationMalformed"),
+                             inv=lambda chain, field=field, alias=alias: dict(
+                                 standard_invocation(chain[-1]["id"]), **{field: alias}))
+        add(c)
     c, chain, inv = chain_case("invocation-with-trailing-byte", "one byte after the invocation",
                                refused("InvocationMalformed"))
     c["invocation"] = (inv["encoded"] + b"\x00").hex()
@@ -2308,6 +2339,9 @@ def make_receipts_section():
             "OutcomeMismatch")
     add("unknown-version", "version 2", make_receipt("verifier", inv, allowed, v=2), allowed, "Malformed",
         "OutcomeMismatch")
+    add("recipient-not-canonical", "recipient spelled with y = p: malformed, and not the invocation's recipient",
+        sign_object(RECEIPT_DOMAIN, "verifier", dict(good["body"], recipient=KEY_Y_EQUALS_P)), allowed,
+        "Malformed", "WrongRecipient")
     add("receipt-for-another-invocation", "a genuine receipt, checked against a different invocation",
         good, allowed, "ok", "InvocationMismatch", inv_record=other)
     add("receipt-for-an-allowed-invocation-checked-against-a-denial", "recorded as allowed, the verdict was a denial",

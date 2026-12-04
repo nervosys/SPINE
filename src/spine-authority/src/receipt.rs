@@ -31,7 +31,7 @@
 //! trusting either side: the grants are signed, the invocation is signed and
 //! the receipt names the invocation by hash.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use spine_cbor::CborError;
 
@@ -105,7 +105,7 @@ impl ReceiptBody {
     /// `true` when the version is known and the fields are consistent with
     /// `allowed`: see the module documentation.
     pub fn is_well_formed(&self) -> bool {
-        if self.version != RECEIPT_VERSION {
+        if self.version != RECEIPT_VERSION || !spine_name::pubkey::is_canonical(&self.recipient) {
             return false;
         }
         if self.allowed {
@@ -284,7 +284,7 @@ impl Receipt {
     /// Whether the signature is a valid strict Ed25519 signature by
     /// `recipient`.
     pub fn verify_signature(&self) -> bool {
-        let key = match VerifyingKey::from_bytes(&self.body.recipient) {
+        let key = match spine_name::pubkey::parse(&self.body.recipient) {
             Ok(key) => key,
             Err(_) => return false,
         };

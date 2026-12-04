@@ -71,6 +71,7 @@ pub mod frontier;
 pub mod key;
 pub mod link;
 pub mod logbook;
+pub mod pubkey;
 pub mod record;
 pub mod resolver;
 pub mod routing;

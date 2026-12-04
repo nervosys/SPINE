@@ -58,7 +58,7 @@
 
 use std::collections::BTreeMap;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use spine_cbor::CborError;
@@ -204,7 +204,7 @@ impl Revocation {
 
     /// Whether the signature is a valid strict Ed25519 signature by `revoker`.
     pub fn verify_signature(&self) -> bool {
-        let key = match VerifyingKey::from_bytes(&self.body.revoker) {
+        let key = match spine_name::pubkey::parse(&self.body.revoker) {
             Ok(key) => key,
             Err(_) => return false,
         };
@@ -414,7 +414,7 @@ impl FeedHead {
     /// Whether the signature is a valid strict Ed25519 signature by
     /// `publisher`.
     pub fn verify_signature(&self) -> bool {
-        let key = match VerifyingKey::from_bytes(&self.body.publisher) {
+        let key = match spine_name::pubkey::parse(&self.body.publisher) {
             Ok(key) => key,
             Err(_) => return false,
         };

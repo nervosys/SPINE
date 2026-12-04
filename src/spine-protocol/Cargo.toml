@@ -27,6 +27,8 @@ zstd = "0.13"
 # serde_json::Value natively (unlike bincode/postcard, which need deserialize_any).
 ciborium = "0.2"
 spine-cbor = { path = "../spine-cbor", version = "2.0.2" }
+# The one rule for what 32 bytes are an Ed25519 public key (canonical y).
+spine-name = { path = "../spine-name", version = "2.0.2", default-features = false }
 uuid = { version = "1", features = ["v4", "serde"] }
 rustls.workspace = true
 # Session identity (docs/spec/00-wire.md 6.6): the per-connection binding value,

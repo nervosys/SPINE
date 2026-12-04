@@ -25,7 +25,7 @@
 //! record with the current key). Holding logs and admitting records against
 //! them is [`crate::logbook`]; the stores, the resolver and the mesh call it.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -387,7 +387,7 @@ fn verify_entry_signature(entry: &Succession, signer: &[u8; 32]) -> Result<(), S
     if entry.signature.len() != 64 {
         return Err(SuccessionError::BadSignature);
     }
-    let vk = VerifyingKey::from_bytes(signer).map_err(|_| SuccessionError::BadSignature)?;
+    let vk = crate::pubkey::parse(signer).map_err(|_| SuccessionError::BadSignature)?;
     let mut sig = [0u8; 64];
     sig.copy_from_slice(&entry.signature);
     vk.verify_strict(&entry.signing_bytes(), &Signature::from_bytes(&sig))

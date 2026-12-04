@@ -40,7 +40,7 @@
 //! value it decodes to: non-deterministic CBOR, an unknown or missing field, a
 //! number where bytes belong, and inputs over the bounds below.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use spine_cbor::CborError;
@@ -289,6 +289,11 @@ pub enum Malformation {
     /// A caveat name is not in [`KNOWN_CAVEATS`].
     #[error("unrecognised caveat")]
     UnknownCaveat,
+    /// `iss` or `aud` is not a canonical public key (`y >= 2^255 - 19`), so
+    /// it would name its party in a second way
+    /// ([`spine_name::pubkey::is_canonical`]).
+    #[error("a key is not in canonical form")]
+    NonCanonicalKey,
 }
 
 /// The signed content of a grant. See the module documentation for the field
@@ -410,6 +415,11 @@ impl GrantBody {
             if !KNOWN_CAVEATS.contains(&caveat.name.as_str()) {
                 return Err(Malformation::UnknownCaveat);
             }
+        }
+        if !spine_name::pubkey::is_canonical(&self.iss)
+            || !spine_name::pubkey::is_canonical(&self.aud)
+        {
+            return Err(Malformation::NonCanonicalKey);
         }
         Ok(())
     }
@@ -544,9 +554,9 @@ impl Grant {
 
     /// Whether the signature is a valid strict Ed25519 signature by `iss`
     /// over the signed bytes. `false` for any failure, including an `iss` that
-    /// is not a valid curve point.
+    /// is not a canonical, valid curve point ([`spine_name::pubkey::parse`]).
     pub fn verify_signature(&self) -> bool {
-        let key = match VerifyingKey::from_bytes(&self.body.iss) {
+        let key = match spine_name::pubkey::parse(&self.body.iss) {
             Ok(key) => key,
             Err(_) => return false,
         };

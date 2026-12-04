@@ -20,7 +20,7 @@
 
 use crate::AgentId;
 use chrono::{DateTime, Utc};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -121,7 +121,7 @@ impl Ed25519Keypair {
             Err(_) => return false,
         };
 
-        let verifying_key = match VerifyingKey::from_bytes(&pk_bytes) {
+        let verifying_key = match spine_name::pubkey::parse(&pk_bytes) {
             Ok(vk) => vk,
             Err(_) => return false,
         };

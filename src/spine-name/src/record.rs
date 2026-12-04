@@ -10,7 +10,7 @@
 //! Records are signed by the `did:` key that names them, so verification needs
 //! no certificate authority — the name *is* the key.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -383,7 +383,7 @@ impl NameRecord {
         if self.signature.len() != 64 {
             return Err(NameError::BadSignature);
         }
-        let vk = VerifyingKey::from_bytes(key).map_err(|_| NameError::BadSignature)?;
+        let vk = crate::pubkey::parse(key).map_err(|_| NameError::BadSignature)?;
         let mut sig = [0u8; 64];
         sig.copy_from_slice(&self.signature);
         vk.verify_strict(&self.signing_bytes(), &Signature::from_bytes(&sig))

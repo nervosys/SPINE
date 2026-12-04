@@ -1,7 +1,7 @@
 //! Bounded, content-addressed resource transfer. Resolution remains a separate
 //! operation; offsets allow callers to stop between chunks without an upload or
 //! download queue remaining active on the server.
-use ed25519_dalek::{Signature, Signer, VerifyingKey};
+use ed25519_dalek::{Signature, Signer};
 use serde::{Deserialize, Serialize};
 
 pub use crate::identify::SigningKey;
@@ -72,7 +72,7 @@ pub fn verify_delete_proof(
     nonce: &[u8; DELETE_NONCE_BYTES],
     proof: &[u8; 64],
 ) -> bool {
-    let Ok(key) = VerifyingKey::from_bytes(owner) else {
+    let Ok(key) = spine_name::pubkey::parse(owner) else {
         return false;
     };
     key.verify_strict(
