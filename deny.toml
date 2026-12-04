@@ -21,27 +21,8 @@
 ignore = [
     # bincode unmaintained — pinned to v1.x, stable API
     "RUSTSEC-2025-0141",
-    # derivative unmaintained — transitive
-    "RUSTSEC-2024-0388",
-    # fxhash unmaintained — transitive parser/runtime hashing
-    "RUSTSEC-2025-0057",
-    # instant unmaintained — transitive timing dependency
-    "RUSTSEC-2024-0384",
-    # paste unmaintained — transitive
-    "RUSTSEC-2024-0436",
-    # rustls-pemfile 2.2.0 unmaintained — research/ workspace only, via kube-client (spine-k8s);
-    # the root lockfile no longer contains it (spine-agent uses rustls-native-certs 0.8)
-    "RUSTSEC-2025-0134",
-    # backoff unmaintained — transitive via kube-runtime
-    "RUSTSEC-2025-0012",
-    # ttf-parser unmaintained — transitive via owned_ttf_parser → ab_glyph
-    "RUSTSEC-2026-0192",
     # chrono unmaintained — direct dependency of spine-agentic and others
     "RUSTSEC-2026-0543",
-    # zbus_names / zvariant / zvariant_derive unmaintained — transitive via atspi -> AccessKit -> eframe (spine-browser GUI)
-    "RUSTSEC-2026-0371",
-    "RUSTSEC-2026-0370",
-    "RUSTSEC-2026-0372",
 ]
 
 [licenses]
