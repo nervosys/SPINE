@@ -139,7 +139,7 @@ Each threat gives the asset, the adversary, what is enforced today and where, an
 - **Asset**: stored blobs and the node's disk.
 - **Adversary**: a client or peer publishing resources.
 - **Enforced** (`src/spine-core/src/resources.rs`): a resource id commits to the content type and bytes (`spine_name::resource_id`, `verify_resource`), checked on every publish and fetch path; the store is 256 MiB with a 64 MiB per-publisher fair share (`MAX_STORED_BYTES`, `FAIR_SHARE_BYTES`); at capacity the oldest unreferenced blob of the most over-share publisher is evicted; a blob is charged to the name's inception key whichever key signed; a blob is hashed on write, at load and on the first read per process; blobs named by a currently published record are protected from eviction until that record expires; the binding record is judged by the local resolver's current key authority (`LocalResolver::authorise`) and refused first if post-dated.
-- **Enforced, delete**: `delete_resource` removes a blob only on a proof by the recorded publisher, an Ed25519 signature over a domain-separated message that includes this connection's `binding`, verified strictly before the store is touched (`resource.rs` `verify_delete_proof`); a proof that does not verify is `delete_refused`, a valid proof by a key that does not own the blob is `deleted: false`, so a probe learns nothing about other publishers' blobs; a captured proof does not verify on another connection (`00-wire.md` 12.2). The command is not authorised by any grant (N1).
+- **Enforced, delete**: `delete_resource` removes a blob only on a proof by the recorded publisher, an Ed25519 signature over a domain-separated message that includes this connection's `binding`, verified strictly before the store is touched (`resource.rs` `verify_delete_proof`); a proof that does not verify is `delete_refused`, a valid proof by a key that does not own the blob is `deleted: false`, so a probe learns nothing about other publishers' blobs; a captured proof does not verify on another connection, and the same proof is refused a second time on its own connection because it carries a nonce the connection remembers (`00-wire.md` 12.2). The command is not authorised by any grant (N1).
 - **Residual**: risk 4; the publisher is the name's inception key, so after a rotation the current key cannot delete and the superseded key can (`00-wire.md` 16, item 25); within one connection a captured proof can be repeated, which deletes nothing more; a blob can be published again by anyone holding the signed record; the load pass hashes every stored blob at start-up; a blob stored before a rotation stays readable by id; the first-read verified set is deliberately not seeded from load (corruption between load and first read is detected today).
 
 ### N11. Knowledge and session state
@@ -162,6 +162,23 @@ Each threat gives the asset, the adversary, what is enforced today and where, an
 - **Asset**: the supply chain.
 - **Enforced**: CI runs `cargo audit` and `cargo deny` (including for `research/`), the MSRV job uses `--locked`, and `release_gate.py` runs the same deny checks (verification log, `fce11b1`). At 2026-11-20 the audit job reported zero vulnerabilities and 14 unmaintained-crate warnings; the job has failed intermittently posting its result to the GitHub API with no finding behind it.
 - **Residual**: the unmaintained warnings are accepted, not fixed; the figures above are from the log, not from a run for this document.
+
+## Stage 6 review: fixed and remaining
+
+Fixed in the stage 6 review (`docs/spec/00-wire-revision.md` section G; decisions P55 to P63 of `docs/spec/03-authority.md`, each provisional and the owner's to overturn). The author of the change could not build or run anything; the build and test suites have still to be run in CI.
+
+1. Grant and invocation ids cover the signed body, not the signature, so a re-encoded signature no longer gives a second id (P55).
+2. The nonce table's low-water mark only rises and is durable, so a restart cannot reopen the replay window (P56).
+3. An invocation carries `exp`; the client dates it from its own clock and the verifier bounds skew and lifetime (P57).
+4. Invocation and grant signatures are domain separated by `op` (P58).
+5. A `delete_resource` proof carries a nonce, and a connection refuses a repeated `(owner, nonce)` pair, up to 1,024 per connection (P59).
+6. Receipts carry the handshake transcript digest; the SDK can require an enforcing node; credentials against a node in mode `off` are an error and no longer a silent plain request (P60).
+7. No signing domain is a prefix of another and each ends in one NUL; the mesh session labels are a documented exception (P61).
+8. A public key with `y >= 2^255 - 19` is refused wherever one is read from the wire or a file, by one function (P62). The `spine-session` handshake, which was not touched, still decodes keys without this check.
+9. Rule-level tests in `spine-authority/tests/rules.rs` name the line each pins.
+10. The cheap half of invocation checking runs before any signature is verified (P63).
+
+Remaining, not fixed: `HELLO_ACK` is unsigned; there is no channel binding between a grant and the transport; the global nonce table cap can be filled by one invoker, which then refuses others; verification runs under one ledger lock; the `cost` and `bytes` of an invocation are declared by the invoker and not measured; the nonce lookup before the invocation signature lets a caller without the key probe whether a pair was used.
 
 ## Deployed mesh handshake
 

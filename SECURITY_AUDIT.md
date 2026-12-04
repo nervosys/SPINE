@@ -56,6 +56,23 @@ The full write-ups are in the git history of this file. Their current status:
 
 All four earlier findings shared one shape (vetted primitives, standard composition, inadequate entropy or bounds fed in). It is worth continuing to look for it.
 
+### 2.2 Stage 6 review
+
+Fixed in the stage 6 review (`docs/spec/00-wire-revision.md` section G; decisions P55 to P63 of `docs/spec/03-authority.md`, each provisional and the owner's to overturn). The author of the change could not build or run anything; the build and test suites have still to be run in CI.
+
+1. Grant and invocation ids cover the signed body, not the signature, so a re-encoded signature no longer gives a second id (P55).
+2. The nonce table's low-water mark only rises and is durable, so a restart cannot reopen the replay window (P56).
+3. An invocation carries `exp`; the client dates it from its own clock and the verifier bounds skew and lifetime (P57).
+4. Invocation and grant signatures are domain separated by `op` (P58).
+5. A `delete_resource` proof carries a nonce, and a connection refuses a repeated `(owner, nonce)` pair, up to 1,024 per connection (P59).
+6. Receipts carry the handshake transcript digest; the SDK can require an enforcing node; credentials against a node in mode `off` are an error and no longer a silent plain request (P60).
+7. No signing domain is a prefix of another and each ends in one NUL; the mesh session labels are a documented exception (P61).
+8. A public key with `y >= 2^255 - 19` is refused wherever one is read from the wire or a file, by one function (P62). The `spine-session` handshake, which was not touched, still decodes keys without this check.
+9. Rule-level tests in `spine-authority/tests/rules.rs` name the line each pins.
+10. The cheap half of invocation checking runs before any signature is verified (P63).
+
+Remaining, not fixed: `HELLO_ACK` is unsigned; there is no channel binding between a grant and the transport; the global nonce table cap can be filled by one invoker, which then refuses others; verification runs under one ledger lock; the `cost` and `bytes` of an invocation are declared by the invoker and not measured; the nonce lookup before the invocation signature lets a caller without the key probe whether a pair was used.
+
 ## 3. Attack-surface map (ATT&CK-shaped, replaces the v15 table)
 
 | Technique | Surface | Status at `a4efd03` |
@@ -122,6 +139,7 @@ Ratings are the reviewer's, not a standard score. "Open" means no change in the 
 | Node key file plain on disk; seed copies made by the OS, allocator, compiler and `spine-mesh`'s identity type not wiped | Low | Partly fixed: held as a self-wiping `SigningKey`, the seed array, hex text and `to_bytes()` copy in `spine-core` are `Zeroizing`, wider file permissions warned; the file stays plain text | `namespace.rs` `load_or_create_key` |
 | An unknown host name and an internal one answer with different outbound codes | Low | Open | log, `94371e7` |
 | Delete of resources not on the wire | Low | Open | log, `53f32bd` |
+| Stage 6 review: ids over body, durable monotone low-water mark, dated invocations, `op` separation, delete nonce, receipt transcript, key canonicality, cheap checks first | Medium | Fixed in code, not built or run by its author; remaining: `HELLO_ACK` unsigned, no channel binding, one invoker can fill the nonce table, one verification lock, `cost` and `bytes` self-declared | section 2.2 |
 | Metrics, `/ready`, dashboard and gateway have no per-user control; example configs showed wide binds | Low to medium | Partly fixed (templates), docs pages open | log, `9ecfac7`, `0009bf9` |
 | Documents out of step with the code | Low | See section 9 | |
 
