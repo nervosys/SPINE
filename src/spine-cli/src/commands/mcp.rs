@@ -29,9 +29,12 @@ pub async fn run(args: McpArgs) -> Result<()> {
         let client =
             AgentClient::connect_tls(&args.addr, &args.domain, args.ca.as_deref(), authentication)
                 .await?;
-        serve(client).await
+        serve(crate::commands::credentials::attach(client)).await
     } else {
-        serve(AgentClient::<TcpStream>::connect(&args.addr).await?).await
+        serve(crate::commands::credentials::attach(
+            AgentClient::<TcpStream>::connect(&args.addr).await?,
+        ))
+        .await
     }
 }
 

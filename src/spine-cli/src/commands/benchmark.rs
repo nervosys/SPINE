@@ -24,7 +24,8 @@ pub async fn run(addr: String, iterations: usize, concurrency: usize) -> Result<
 }
 
 async fn single_bench(addr: &str, iterations: usize) -> Result<()> {
-    let mut client = AgentClient::<TcpStream>::connect(addr).await?;
+    let mut client =
+        crate::commands::credentials::attach(AgentClient::<TcpStream>::connect(addr).await?);
 
     // ── Ping latency ──
     eprintln!("{}", "═══ Ping Latency ═══".bold());
@@ -77,7 +78,8 @@ async fn concurrent_bench(addr: &str, iterations: usize, concurrency: usize) -> 
     for task_id in 0..concurrency {
         let a = addr_owned.clone();
         handles.push(tokio::spawn(async move {
-            let mut client = AgentClient::<TcpStream>::connect(&a).await?;
+            let mut client =
+                crate::commands::credentials::attach(AgentClient::<TcpStream>::connect(&a).await?);
             let mut latencies = Vec::with_capacity(per_task);
 
             for _ in 0..per_task {

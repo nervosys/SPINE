@@ -449,7 +449,8 @@ pub async fn run(addr: String, action: NameAction) -> Result<()> {
         println!("{}", tombstone.name);
         return Ok(());
     }
-    let mut client = AgentClient::<TcpStream>::connect(&addr).await?;
+    let mut client =
+        crate::commands::credentials::attach(AgentClient::<TcpStream>::connect(&addr).await?);
     let result = match action {
         NameAction::Status => client.namespace_status().await?,
         NameAction::Resolve { name } => {

@@ -79,7 +79,10 @@ pub async fn run(addr: String) -> Result<()> {
     // Also try a direct TCP ping
     eprintln!();
     eprintln!("{}", "═══ Connection Test ═══".bold());
-    match spine_agent::AgentClient::<tokio::net::TcpStream>::connect(&addr).await {
+    match spine_agent::AgentClient::<tokio::net::TcpStream>::connect(&addr)
+        .await
+        .map(crate::commands::credentials::attach)
+    {
         Ok(mut client) => match client.ping().await {
             Ok(ms) => eprintln!("  {} TCP ping: {}ms", "✓".green(), ms),
             Err(e) => eprintln!("  {} Ping failed: {}", "✗".red(), e),

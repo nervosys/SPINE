@@ -25,7 +25,7 @@ pub async fn run(
         } else {
             format!("ws://{}", addr)
         };
-        let mut client = AgentClient::connect_ws(&url).await?;
+        let mut client = crate::commands::credentials::attach(AgentClient::connect_ws(&url).await?);
         eprintln!(
             "{} Connected via WebSocket to {}",
             "✓".green().bold(),
@@ -45,7 +45,9 @@ pub async fn run(
                 "⚠".yellow().bold()
             );
         }
-        let mut client = AgentClient::connect_tls(&addr, domain_str, ca_path, client_auth).await?;
+        let mut client = crate::commands::credentials::attach(
+            AgentClient::connect_tls(&addr, domain_str, ca_path, client_auth).await?,
+        );
         let mode = if client_auth.is_some() { "mTLS" } else { "TLS" };
         let latency = client.ping().await?;
         eprintln!(
@@ -56,7 +58,8 @@ pub async fn run(
         );
         interactive_session_tls(&mut client).await
     } else {
-        let mut client = AgentClient::<TcpStream>::connect(&addr).await?;
+        let mut client =
+            crate::commands::credentials::attach(AgentClient::<TcpStream>::connect(&addr).await?);
         let latency = client.ping().await?;
         eprintln!("{} Connected ({}ms latency)", "✓".green().bold(), latency);
         interactive_session(&mut client).await

@@ -8,6 +8,11 @@
 //! - `spine deploy` — Start a SPINE server from config
 //! - `spine benchmark <addr>` — Run performance benchmarks against a server
 //! - `spine status <addr>` — Check server health and metrics
+//! - `spine authority <subcommand>` — Issue, delegate, inspect and revoke grants
+//!
+//! `--chain`, `--key` and `--node-key` (or `SPINE_CHAIN`, `SPINE_KEY`,
+//! `SPINE_NODE_KEY`) attach authority to the commands that connect to a node,
+//! which a node in `authority.mode = "required"` needs for every one of them.
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -23,6 +28,21 @@ struct Cli {
     /// Enable verbose logging
     #[arg(short, long, global = true)]
     verbose: bool,
+
+    /// Grant chain file (or SPINE_CHAIN): attach authority to every request,
+    /// for a node in `authority.mode = "required"`. With --key and --node-key.
+    #[arg(long, global = true)]
+    chain: Option<PathBuf>,
+
+    /// Key file or 64 hex characters of the chain's last audience (or
+    /// SPINE_KEY). Prefer a file: a command line is visible to other users.
+    #[arg(long, global = true)]
+    key: Option<String>,
+
+    /// The node's public key, 64 hex characters or a public key file (or
+    /// SPINE_NODE_KEY)
+    #[arg(long, global = true)]
+    node_key: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -146,6 +166,10 @@ enum Commands {
     /// Certificate management
     #[command(subcommand)]
     Cert(CertAction),
+
+    /// Issue, delegate, inspect and revoke grants (run where the keys are)
+    #[command(subcommand)]
+    Authority(commands::authority::AuthorityAction),
 }
 
 #[derive(Subcommand)]
@@ -271,6 +295,7 @@ async fn main() -> Result<()> {
         std::env::set_var("RUST_LOG", "info");
     }
     env_logger::init();
+    commands::credentials::init(cli.chain, cli.key, cli.node_key)?;
 
     match cli.command {
         Commands::Mcp(args) => commands::mcp::run(args).await,
@@ -333,5 +358,7 @@ async fn main() -> Result<()> {
         Commands::Status { addr } => commands::status::run(addr).await,
 
         Commands::Cert(action) => commands::cert::run(action).await,
+
+        Commands::Authority(action) => commands::authority::run(action),
     }
 }

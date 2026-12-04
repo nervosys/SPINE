@@ -38,7 +38,8 @@ pub async fn run(addr: String, peer: String, key: String, action: TaskAction) ->
         },
         TaskAction::KnowledgeGet { key } => TaskOperation::KnowledgeGet { key },
     };
-    let mut client = spine_agent::AgentClient::connect(&addr).await?;
+    let mut client =
+        crate::commands::credentials::attach(spine_agent::AgentClient::connect(&addr).await?);
     let result = client
         .mesh_call(&peer, pinned, serde_json::to_value(operation)?)
         .await?;
