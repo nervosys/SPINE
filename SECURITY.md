@@ -1,6 +1,6 @@
 # Security Policy
 
-> **Status, 2026-11-23 (source at `a4efd03`).** The threat-model table, hardening boundaries, gateway and key-memory sections below were corrected against the code. Any client that can connect to the native port has operator-level access to all 21 commands; the authority gate runs only in mode `audit`, for an `AUTH_REQUEST`, and enforces nothing (the command runs whatever the verdict). The mesh handshake has had no external review. See [`THREAT_MODEL.md`](THREAT_MODEL.md) and [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
+> **Status, 2026-11-24 (wire stage 5).** With the default `[authority] mode = "off"`, any client that can connect to the native port has operator-level access to all 21 commands. With `mode = "audit"` the authority gate runs for an `AUTH_REQUEST` and enforces nothing. With `mode = "required"` a command runs only with a grant chain and invocation the gate accepts; the residual risks (the node key file is the root of authority, revocation lag, unmediated metrics listener and mesh name protocol, plain-text transport, a process-wide ledger lock, no `research` build, no gateway, clock dependence, no external review) are listed in [`THREAT_MODEL.md`](THREAT_MODEL.md) N1. The threat-model table, hardening boundaries, gateway and key-memory sections below were corrected against the code. The mesh handshake has had no external review. See [`THREAT_MODEL.md`](THREAT_MODEL.md) and [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
 
 ## Local implementation verification
 
