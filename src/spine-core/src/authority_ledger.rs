@@ -934,8 +934,9 @@ mod tests {
                 Err(DurableChargeError::Charge(ChargeError::LimitExhausted))
             );
         }
-        // Other grants are not affected.
-        ledger.charge(&decision(3, 1, 100, calls(1))).unwrap();
+        // Other grants are not affected. The same instant as the refused
+        // charges: an earlier one would be below the low-water mark they raised.
+        ledger.charge(&decision(3, 2, 5_000, calls(1))).unwrap();
     }
 
     #[test]
