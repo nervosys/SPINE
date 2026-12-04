@@ -3601,7 +3601,7 @@ mod required_mode {
             assert_refused(&send_auth_body(&mut conn, body).await, 9, "wrong binding");
 
             // A chain over the bound is refused at step 1.
-            let (body, invocation) = auth_body(&mine, &conn, &query(), conn.binding(), 3);
+            let (_, invocation) = auth_body(&mine, &conn, &query(), conn.binding(), 3);
             let long = encode_auth_request(
                 &vec![mine.chain[0].clone(); 9],
                 &invocation.encode().unwrap(),
