@@ -1058,6 +1058,7 @@ def validate_reply_value(value):
 MAX_CHAIN_ITEMS = 8
 MAX_RECEIPT_BYTES = 512
 RESULT_DOMAIN = b"spine-wire-result-v1\x00"
+OP_DOMAIN = b"spine-authority-op-v1\x00"
 
 
 def validate_auth_request_value(value):
@@ -1116,9 +1117,10 @@ def result_digest(response_body):
 
 
 def command_op(command_item_bytes):
-    """The `op` of an invocation: SHA-256 of the encoding of the command item
-    (section 8.5), which is the body a plain REQUEST for it would have."""
-    return hashlib.sha256(command_item_bytes).digest()
+    """The `op` of an invocation: SHA-256 of "spine-authority-op-v1" 00 and the
+    encoding of the command item (section 8.5), which is the body a plain
+    REQUEST for it would have."""
+    return hashlib.sha256(OP_DOMAIN + command_item_bytes).digest()
 
 
 STREAM_ROLES = ("assistant", "tool", "user", "system")
@@ -1187,7 +1189,7 @@ CONVENTIONS = [
     "invalid_commands: REQUEST bodies ('body_hex', described by 'body') that a daemon answers with the error code 'code' (invalid_request or unknown_command, sections 7.4, 12.1, 12.2).",
     "delete_results: the ok value of a delete reply (section 12.4), 'body_hex' described by 'body', for the command named in 'command'. 'expect' is 'ok' or 'invalid' (a closed map {deleted}: a boolean for delete_resource, an unsigned integer for delete_knowledge).",
     "auth_requests: AUTH_REQUEST bodies (section 8.5), 'body_hex' described by 'body'. 'expect' is 'ok' or the answer code (invalid_request or unknown_command). "
-    "An 'ok' vector also gives the 'command_hex' (the encoding of the command item) and 'op', its SHA-256, which is what an invocation's op field must equal.",
+    "An 'ok' vector also gives the 'command_hex' (the encoding of the command item) and 'op', the SHA-256 of \"spine-authority-op-v1\" 00 and that encoding, which is what an invocation's op field must equal.",
     "receipts: RECEIPT bodies (section 8.6) of 'length' bytes. 'expect' is 'ok' or 'invalid' (not the closed map {body: map, sig: 64 bytes}, or over 512 bytes). Signatures and contents are not judged here.",
     "result_digests: the 'digest' a receipt carries as its result for a RESPONSE body: SHA-256 of \"spine-wire-result-v1\" 00 and 'body_hex' (section 8.6).",
     "error_codes: the closed list of codes a v1 daemon produces (section 13) in the order of its table, with their 'count' and the three 'protocol' codes. check also compares it with the table in docs/spec/00-wire.md.",
@@ -2491,7 +2493,7 @@ def make_auth_requests():
         out.append(v)
 
     add("navigate", {"auth": good_auth, "command": nav}, "ok",
-        "op is the SHA-256 of the command item, the bytes a plain REQUEST body would be (section 8.5)")
+        "op is SHA-256 of \"spine-authority-op-v1\" 00 and the command item, the bytes a plain REQUEST body would be (section 8.5)")
     add("unit_command", {"auth": good_auth, "command": command("get_ur")}, "ok")
     add("tool_call", {"auth": good_auth, "command": command("tool_call", {"name": "spine.content/hash", "args": {"text": "hi"}})}, "ok")
     add("empty_chain_is_valid_on_the_wire", {"auth": dict(good_auth, chain=[]), "command": nav}, "ok",

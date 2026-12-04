@@ -47,7 +47,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ed25519_dalek::SigningKey;
-use sha2::{Digest, Sha256};
 use spine_authority::{
     verify_encoded_with_invocation, Action, Chain, ChargeError, Decision, Denial, Effect,
     FeedError, Grant, GrantId, GrantSpec, Invocation, IssueError, LedgerConfig, Limits,
@@ -367,15 +366,17 @@ pub fn node_tree(node: PublicKey) -> ResourcePattern {
     }
 }
 
-/// The operation hash of a command: SHA-256 of the exact bytes of the command
-/// as they were on the wire (a plain `REQUEST` body, or the `command` item of
-/// an `AUTH_REQUEST` body). An invocation's `op` must equal it.
+/// The operation hash of a command:
+/// `SHA-256("spine-authority-op-v1" || 0x00 || bytes)` over the exact bytes of
+/// the command as they were on the wire (a plain `REQUEST` body, or the
+/// `command` item of an `AUTH_REQUEST` body). An invocation's `op` must equal
+/// it. It is [`spine_protocol::auth::command_op`], which the client computes.
 ///
 /// The node computes it from the bytes it received. For deterministic CBOR,
 /// which a decoded body always is, those are also the bytes of the decoded
 /// command's one encoding.
 pub fn operation_hash(command_body: &[u8]) -> [u8; 32] {
-    Sha256::digest(command_body).into()
+    spine_protocol::auth::command_op(command_body)
 }
 
 /// Verification policy of an [`AuthorityGate`].

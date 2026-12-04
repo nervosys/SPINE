@@ -25,8 +25,8 @@
       "command_hex": "a1686e61766967617465a16375726c7468747470733a2f2f6578616d706c652e6f72672f",
       "expect": "ok",
       "name": "navigate",
-      "note": "op is the SHA-256 of the command item, the bytes a plain REQUEST body would be (section 8.5)",
-      "op": "0ddffa59b640ab9fd1a91ee963655d9b90ab28283959689179d9af534c994e1b"
+      "note": "op is SHA-256 of \"spine-authority-op-v1\" 00 and the command item, the bytes a plain REQUEST body would be (section 8.5)",
+      "op": "e684051f596a5ba2fab3e57d92d189cfcf97425484d3434f856b12f75cdacd4c"
     },
     {
       "body": {
@@ -49,7 +49,7 @@
       "command_hex": "666765745f7572",
       "expect": "ok",
       "name": "unit_command",
-      "op": "e1314305831d0f1a758dfc1d3cf914901e964d3a23296ba57086446911d76eaa"
+      "op": "43cdf8103b3461c1615286259b9ec63dbaa3e6509d32276de39d1a2ed82aad7c"
     },
     {
       "body": {
@@ -79,7 +79,7 @@
       "command_hex": "a169746f6f6c5f63616c6ca26461726773a16474657874626869646e616d65727370696e652e636f6e74656e742f68617368",
       "expect": "ok",
       "name": "tool_call",
-      "op": "f844771a326c5b5d8552a8e64dccba9c99e07ad6fbbb8b2fd7e0c78bc25f0d5d"
+      "op": "5745d836d8415fdc22abc89ceeeb19348cf3104d858d4e7a70ff940e19040554"
     },
     {
       "body": {
@@ -100,7 +100,7 @@
       "expect": "ok",
       "name": "empty_chain_is_valid_on_the_wire",
       "note": "the wire layer reads the chain as byte strings and no more; the gate refuses an empty chain at step 1 (section 8.5)",
-      "op": "0ddffa59b640ab9fd1a91ee963655d9b90ab28283959689179d9af534c994e1b"
+      "op": "e684051f596a5ba2fab3e57d92d189cfcf97425484d3434f856b12f75cdacd4c"
     },
     {
       "body": {
@@ -149,7 +149,7 @@
       "expect": "ok",
       "name": "nine_grants_is_valid_on_the_wire",
       "note": "more than eight grants is refused by the gate at step 1, not by the body decoder (section 8.5)",
-      "op": "0ddffa59b640ab9fd1a91ee963655d9b90ab28283959689179d9af534c994e1b"
+      "op": "e684051f596a5ba2fab3e57d92d189cfcf97425484d3434f856b12f75cdacd4c"
     },
     {
       "body": {
@@ -177,7 +177,7 @@
       "expect": "ok",
       "name": "empty_invocation_is_valid_on_the_wire",
       "note": "an invocation that does not decode is refused by the gate at step 1",
-      "op": "0ddffa59b640ab9fd1a91ee963655d9b90ab28283959689179d9af534c994e1b"
+      "op": "e684051f596a5ba2fab3e57d92d189cfcf97425484d3434f856b12f75cdacd4c"
     },
     {
       "body": {
@@ -684,7 +684,7 @@
     "delete_proofs: the proof of a delete_resource request (section 12.2). 'owner', 'hash', 'binding' (the connection's HELLO_ACK binding) and 'proof' are hex; 'expect' is 'valid' when strict Ed25519 verification of the message \"spine-wire-delete-resource-v1\" 00 || hash || binding under 'owner' accepts, else 'invalid'. A valid vector also gives the test 'seed' (signatures are deterministic) and the signed 'message'. The daemon's order is: verify the proof first (a failure is delete_refused), then look the blob up under 'owner'.",
     "invalid_commands: REQUEST bodies ('body_hex', described by 'body') that a daemon answers with the error code 'code' (invalid_request or unknown_command, sections 7.4, 12.1, 12.2).",
     "delete_results: the ok value of a delete reply (section 12.4), 'body_hex' described by 'body', for the command named in 'command'. 'expect' is 'ok' or 'invalid' (a closed map {deleted}: a boolean for delete_resource, an unsigned integer for delete_knowledge).",
-    "auth_requests: AUTH_REQUEST bodies (section 8.5), 'body_hex' described by 'body'. 'expect' is 'ok' or the answer code (invalid_request or unknown_command). An 'ok' vector also gives the 'command_hex' (the encoding of the command item) and 'op', its SHA-256, which is what an invocation's op field must equal.",
+    "auth_requests: AUTH_REQUEST bodies (section 8.5), 'body_hex' described by 'body'. 'expect' is 'ok' or the answer code (invalid_request or unknown_command). An 'ok' vector also gives the 'command_hex' (the encoding of the command item) and 'op', the SHA-256 of \"spine-authority-op-v1\" 00 and that encoding, which is what an invocation's op field must equal.",
     "receipts: RECEIPT bodies (section 8.6) of 'length' bytes. 'expect' is 'ok' or 'invalid' (not the closed map {body: map, sig: 64 bytes}, or over 512 bytes). Signatures and contents are not judged here.",
     "result_digests: the 'digest' a receipt carries as its result for a RESPONSE body: SHA-256 of \"spine-wire-result-v1\" 00 and 'body_hex' (section 8.6).",
     "error_codes: the closed list of codes a v1 daemon produces (section 13) in the order of its table, with their 'count' and the three 'protocol' codes. check also compares it with the table in docs/spec/00-wire.md.",

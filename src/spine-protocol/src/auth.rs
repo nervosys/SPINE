@@ -45,6 +45,9 @@ pub const MAX_RECEIPT_BYTES: usize = 512;
 /// [`result_digest`].
 pub const RESULT_DOMAIN: &[u8] = b"spine-wire-result-v1\0";
 
+/// The prefix of an invocation's `op`: see [`command_op`].
+pub const OP_DOMAIN: &[u8] = b"spine-authority-op-v1\0";
+
 /// Size of the single-use `nonce` of an invocation, in bytes.
 pub const NONCE_BYTES: usize = 16;
 
@@ -75,11 +78,17 @@ pub fn result_digest(body: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// The `op` of an invocation for a command: the SHA-256 of the deterministic
-/// encoding of the command item (`native::encode_command`), which are the
-/// bytes a plain `REQUEST` for it would carry.
+/// The `op` of an invocation for a command:
+/// `SHA-256("spine-authority-op-v1" || 0x00 || command_bytes)`, where
+/// `command_bytes` is the deterministic encoding of the command item
+/// (`native::encode_command`), the bytes a plain `REQUEST` for it would carry.
+/// The domain keeps the hash from being a plain SHA-256 of attacker-chosen
+/// bytes that some other layer might also sign or compare.
 pub fn command_op(command_bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(command_bytes).into()
+    let mut hasher = Sha256::new();
+    hasher.update(OP_DOMAIN);
+    hasher.update(command_bytes);
+    hasher.finalize().into()
 }
 
 /// 16 bytes from the operating system's random source, for an invocation's
