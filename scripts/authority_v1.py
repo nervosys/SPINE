@@ -329,6 +329,7 @@ DENIALS = {
     "WrongRecipient": 9,
     "WrongSession": 9,
     "InvocationStale": 9,
+    "InvocationBelowFloor": 9,
     "InvocationSignature": 9,
     "NonceReplayed": 9,
     "ResourceNotCovered": 10,
@@ -828,6 +829,8 @@ def verify_inner(c):
         deny("WrongSession")
     if ib["time"] > now or max(now - ib["time"], 0) > MAX_INVOCATION_AGE_SECS:
         deny("InvocationStale")
+    if ib["time"] < c.get("low_water", 0):
+        deny("InvocationBelowFloor")
     if not verify_cached(ib["invoker"], INVOCATION_DOMAIN + encode(ib), inv["sig"]):
         deny("InvocationSignature")
     for s in c["seen_nonces"]:
@@ -1123,7 +1126,8 @@ class RefLedger:
     def __init__(self, max_nonces, max_grants):
         self.max_nonces = max_nonces
         self.max_grants = max_grants
-        self.nonces = {}  # (invoker, nonce) -> horizon
+        self.nonces = {}  # (invoker, nonce) -> the invocation's time
+        self.floor = 0    # the low-water mark: only ever raised
         self.usage = {}   # grant id -> {calls, cost, bytes, expires, window {second: count}}
 
     @staticmethod
@@ -1143,8 +1147,11 @@ class RefLedger:
         if len(limits) != len(ids) or len(expiries) != len(ids) or len(set(ids)) != len(ids):
             return "MalformedDecision"
         now = d["now"]
-        for key in [k for k, horizon in self.nonces.items() if horizon < now]:
+        self.floor = max(self.floor, d["floor"])
+        for key in [k for k, t in self.nonces.items() if t < self.floor]:
             del self.nonces[key]
+        if d["invocation_time"] < self.floor:
+            return "NonceReplayed"
         key = (bytes.fromhex(d["invoker"]), bytes.fromhex(d["nonce"]))
         if key in self.nonces:
             return "NonceReplayed"
@@ -1167,7 +1174,7 @@ class RefLedger:
             self.usage = {g: u for g, u in self.usage.items() if u["expires"] > now}
             if len(self.usage) + new_records > self.max_grants:
                 return "LedgerFull"
-        self.nonces[key] = d["nonce_horizon"]
+        self.nonces[key] = d["invocation_time"]
         for gid, lim, exp in zip(ids, limits, expiries):
             if all(lim[k] is None for k in LIMIT_KINDS):
                 continue
@@ -1194,6 +1201,7 @@ def run_ledger_case(case):
         "spent": [dict(s, **ledger.spent(bytes.fromhex(s["id"]), s["now"])) for s in q["spent"]],
         "nonce_count": len(ledger.nonces),
         "grant_count": len(ledger.usage),
+        "floor": ledger.floor,
     }
     return results, out
 
@@ -1307,7 +1315,7 @@ def refused(name):
 
 
 def make_case(label, note, chain_bytes, inv_bytes, expect, now=NOW, recipient="verifier",
-              session=SESSION, trusted=("owner",), revoked=(), as_of="now", seen=(), preload=()):
+              session=SESSION, trusted=("owner",), revoked=(), as_of="now", seen=(), preload=(), low_water=0):
     return {
         "label": label,
         "note": note,
@@ -1321,6 +1329,7 @@ def make_case(label, note, chain_bytes, inv_bytes, expect, now=NOW, recipient="v
         "revocation_as_of": now if as_of == "now" else as_of,
         "seen_nonces": [{"invoker": pub(i).hex(), "nonce": (bytes([n]) * 16).hex()} for i, n in seen],
         "preload": [{"id": i.hex(), "calls": c, "cost": k, "bytes": b} for i, c, k, b in preload],
+        "low_water": low_water,
         "expect": expect,
     }
 
@@ -1641,6 +1650,12 @@ def make_cases():
     add(c)
     c, _, _ = chain_case("invocation-from-the-future", "one second ahead with no skew allowed",
                          refused("InvocationStale"), inv={"time": NOW + 1})
+    add(c)
+    c, _, _ = chain_case("invocation-dated-before-the-low-water-mark", "the ledger's mark is one second above the invocation's time",
+                         refused("InvocationBelowFloor"), low_water=NOW + 1)
+    add(c)
+    c, _, _ = chain_case("invocation-dated-at-the-low-water-mark", "the mark equals the invocation's time", ok(),
+                         low_water=NOW)
     add(c)
     c, _, _ = chain_case("invocation-version-2", "an invocation of an unknown version",
                          refused("InvocationMalformed"), inv={"v": 2})
@@ -2102,10 +2117,12 @@ def make_feed_step_cases():
     return cases
 
 
-def decision_json(ids, limits, expiries, horizon, invoker, nonce_byte, now, cost=0, nbytes=0):
+def decision_json(ids, limits, expiries, time, invoker, nonce_byte, now, cost=0, nbytes=0):
+    """A decision made at `now` for an invocation dated `time`. The floor is
+    now minus the maximum invocation age, 60 seconds, never below 0."""
     return {"chain_ids": [i.hex() for i in ids], "chain_limits": limits, "chain_expiries": expiries,
-            "nonce_horizon": horizon, "invoker": pub(invoker).hex(), "nonce": (bytes([nonce_byte]) * 16).hex(),
-            "now": now, "cost": cost, "bytes": nbytes}
+            "invocation_time": time, "floor": max(now - 60, 0), "invoker": pub(invoker).hex(),
+            "nonce": (bytes([nonce_byte]) * 16).hex(), "now": now, "cost": cost, "bytes": nbytes}
 
 
 def ledger_case(label, note, steps, nonces=(), spent=(), max_nonces=65536, max_grants=16384):
@@ -2118,7 +2135,7 @@ def ledger_case(label, note, steps, nonces=(), spent=(), max_nonces=65536, max_g
     for step, result in zip(case["steps"], results):
         step["expect"] = result
     case["queries"] = {"nonces": out["nonces"], "spent": out["spent"], "nonce_count": out["nonce_count"],
-                       "grant_count": out["grant_count"]}
+                       "grant_count": out["grant_count"], "floor": out["floor"]}
     return case
 
 
@@ -2135,7 +2152,7 @@ def make_ledger_cases():
     add = cases.append
 
     def full(n, now, **kw):
-        return decision_json(ids, limits, exps, now + 60, "carol", n, now, **kw)
+        return decision_json(ids, limits, exps, now, "carol", n, now, **kw)
 
     add(ledger_case(
         "charge-the-whole-chain", "one charge: every grant, and the nonce",
@@ -2148,13 +2165,13 @@ def make_ledger_cases():
     # Atomic: the last grant has one call; a charge of the chain after another charge of the last grant alone.
     add(ledger_case(
         "exhausted-last-grant-charges-nothing", "the third grant is used up: the first two stay untouched",
-        [decision_json([ids[2]], [one], [exps[2]], NOW + 60, "carol", 1, NOW, 1, 1),
-         decision_json(ids, [limits[0], limits[1], one], exps, NOW + 60, "carol", 2, NOW, 1, 1)],
+        [decision_json([ids[2]], [one], [exps[2]], NOW, "carol", 1, NOW, 1, 1),
+         decision_json(ids, [limits[0], limits[1], one], exps, NOW, "carol", 2, NOW, 1, 1)],
         nonces=[("carol", 1), ("carol", 2)], spent=[(g, NOW) for g in ids]))
     add(ledger_case(
         "exhausted-middle-grant-charges-nothing", "the middle grant is used up: the others stay untouched",
-        [decision_json([ids[1]], [lim(calls=1)], [exps[1]], NOW + 60, "carol", 1, NOW, 1, 1),
-         decision_json(ids, [limits[0], one, limits[2]], exps, NOW + 60, "carol", 2, NOW, 1, 1)],
+        [decision_json([ids[1]], [lim(calls=1)], [exps[1]], NOW, "carol", 1, NOW, 1, 1),
+         decision_json(ids, [limits[0], one, limits[2]], exps, NOW, "carol", 2, NOW, 1, 1)],
         nonces=[("carol", 2)], spent=[(g, NOW) for g in ids]))
     add(ledger_case(
         "cost-and-bytes-ceilings", "cost 100 and bytes 10000 on the last grant",
@@ -2162,35 +2179,45 @@ def make_ledger_cases():
         spent=[(ids[2], NOW)]))
     add(ledger_case(
         "rate-window-rolls", "a rate of 2: the window follows the time passed in",
-        [decision_json([ids[2]], [rate2], [9000], t + 60, "carol", n, t)
+        [decision_json([ids[2]], [rate2], [9000], t, "carol", n, t)
          for n, t in [(1, 1000), (2, 1001), (3, 1002), (4, 1060), (5, 1060), (6, 1121)]],
         spent=[(ids[2], 1000), (ids[2], 1060), (ids[2], 1121), (ids[2], 1180)]))
     add(ledger_case(
         "grants-without-limits-are-not-tracked", "a nonce is recorded, no usage record is made",
-        [decision_json([ids[0]], [nolim], [exps[0]], NOW + 60, "carol", 1, NOW)],
+        [decision_json([ids[0]], [nolim], [exps[0]], NOW, "carol", 1, NOW)],
         nonces=[("carol", 1)], spent=[(ids[0], NOW)]))
     add(ledger_case(
         "malformed-decisions", "lists of different lengths, and a grant twice",
-        [decision_json([ids[0]], [], [exps[0]], NOW + 60, "carol", 1, NOW),
-         decision_json([ids[0]], [one], [], NOW + 60, "carol", 2, NOW),
-         decision_json([ids[0], ids[0]], [one, one], [9000, 9000], NOW + 60, "carol", 3, NOW)],
+        [decision_json([ids[0]], [], [exps[0]], NOW, "carol", 1, NOW),
+         decision_json([ids[0]], [one], [], NOW, "carol", 2, NOW),
+         decision_json([ids[0], ids[0]], [one, one], [9000, 9000], NOW, "carol", 3, NOW)],
         nonces=[("carol", 1), ("carol", 2), ("carol", 3)]))
-    # Nonce retention: kept until the horizon, refused rather than forgotten when full.
-    nonce_steps = ([decision_json([], [], [], 160, "carol", n, 100) for n in range(1, 5)]
-                   + [decision_json([], [], [], 160, "carol", 9, 100),
-                      decision_json([], [], [], 220, "carol", 9, 160),
-                      decision_json([], [], [], 221, "carol", 9, 161),
-                      decision_json([], [], [], 221, "carol", 1, 161)])
+    # Nonce retention: kept until the mark passes the invocation's time, refused rather than forgotten when full.
+    nonce_steps = ([decision_json([], [], [], 100, "carol", n, 100) for n in range(1, 5)]
+                   + [decision_json([], [], [], 100, "carol", 9, 100),
+                      decision_json([], [], [], 160, "carol", 9, 160),
+                      decision_json([], [], [], 161, "carol", 9, 161),
+                      decision_json([], [], [], 161, "carol", 1, 161)])
     add(ledger_case(
-        "nonces-are-kept-until-the-horizon", "four nonces with horizon 160, room for four: refuse, do not forget; "
-        "evict only after 160",
+        "nonces-are-kept-until-the-mark-passes-them", "four nonces dated 100, room for four: refuse, do not "
+        "forget; the mark (now - 60) passes 100 only at 161",
         nonce_steps, nonces=[("carol", n) for n in (1, 2, 3, 4, 9)], max_nonces=4))
+    # The mark only rises: after the clock runs ahead and steps back, an old invocation is refused even though
+    # its nonce was forgotten, and so is a fresh nonce dated below the mark.
+    add(ledger_case(
+        "the-mark-never-moves-back", "accept at 1000, run to 1500 (mark 1440, nonce 1 forgotten), step back to 1000",
+        [decision_json([], [], [], 1000, "carol", 1, 1000),
+         decision_json([], [], [], 1500, "carol", 2, 1500),
+         decision_json([], [], [], 1000, "carol", 1, 1000),
+         decision_json([], [], [], 1000, "carol", 3, 1000),
+         decision_json([], [], [], 1501, "carol", 3, 1501)],
+        nonces=[("carol", 1), ("carol", 2), ("carol", 3)]))
     add(ledger_case(
         "usage-records-go-when-the-grant-expires", "room for two grants: a third needs an expired one gone",
-        [decision_json([ids[0]], [one], [500], 160, "carol", 1, 100),
-         decision_json([ids[1]], [one], [600], 160, "carol", 2, 100),
-         decision_json([ids[2]], [one], [700], 460, "carol", 3, 400),
-         decision_json([ids[2]], [one], [700], 560, "carol", 3, 500)],
+        [decision_json([ids[0]], [one], [500], 100, "carol", 1, 100),
+         decision_json([ids[1]], [one], [600], 100, "carol", 2, 100),
+         decision_json([ids[2]], [one], [700], 400, "carol", 3, 400),
+         decision_json([ids[2]], [one], [700], 500, "carol", 3, 500)],
         spent=[(ids[0], 500), (ids[1], 500), (ids[2], 500)], max_grants=2))
     return cases
 
@@ -2328,7 +2355,7 @@ CONVENTIONS = [
     "All 'hex' strings are lowercase, no spaces or prefix. 'seed' and 'public' are Ed25519 key bytes (32 bytes).",
     "grants: 'body' is the structured description (every byte string as hex, 'parent' null in a root). 'signed_bytes' = domains.grant followed by the deterministic CBOR of the body; 'signature' is Ed25519 over them; 'encoded' is the deterministic CBOR of {body, sig}; 'id' = SHA-256(domains.grant_id || encoded).",
     "invocations: same shape; 'signed_bytes' = domains.invocation || CBOR of the body; 'encoded' is CBOR of {body, sig}.",
-    "cases: run the invocation against the chain as encoded bytes (the entries of 'chain', root first), with: 'now' (Unix seconds), 'recipient' (the verifier's own key), 'session' (its session binding), 'trusted_roots', 'revoked' (grant ids), 'revocation_as_of' (the time the revocation data is complete as of, or null for none), 'seen_nonces' (invoker/nonce pairs already used) and 'preload' (totals already charged to grant ids). Policy: no clock skew, invocations at most 60 seconds old, revocation data must be as of now or later (bound 0 for every effect class), no other state.",
+    "cases: run the invocation against the chain as encoded bytes (the entries of 'chain', root first), with: 'now' (Unix seconds), 'recipient' (the verifier's own key), 'session' (its session binding), 'trusted_roots', 'revoked' (grant ids), 'revocation_as_of' (the time the revocation data is complete as of, or null for none), 'seen_nonces' (invoker/nonce pairs already used), 'low_water' (the ledger's low-water mark: step 9 refuses an invocation dated below it, InvocationBelowFloor, after the freshness check) and 'preload' (totals already charged to grant ids). Policy: no clock skew, invocations at most 60 seconds old, revocation data must be as of now or later (bound 0 for every effect class), no other state.",
     "cases[].expect is {ok: true} or {ok: false, step, denial}: verification must stop at that step with that denial, reading the chain as bytes (a chain entry that does not decode is step 1 if over a bound, step 2 otherwise).",
     "invocations also carry 'id' = SHA-256(domains.invocation_id || encoded), the value receipts cite.",
     "revocations, feed_heads, receipts: same shape as grants. 'signed_bytes' = the domain || CBOR of the body; 'encoded' is CBOR of {body, sig}. A revocation's 'id' = SHA-256(domains.revocation_id || encoded). A feed head's digest = SHA-256(domains.feed_digest || the revocation ids sorted ascending, concatenated).",
@@ -2337,7 +2364,7 @@ CONVENTIONS = [
     "feed_cases: whether a feed (hex 'revocations', hex 'head', the trusted 'publisher', 'last_seen_sequence' or null, and the verifier's clock 'now') loads, in this order: decode (DecodeError), head version (UnknownVersion), publisher (WrongPublisher), head signature (BadHeadSignature), sequence above last seen (SequenceRollback), as_of not after now (FutureHead), at most max_feed_revocations (TooMany), no duplicate record (DuplicateRevocation), count (CountMismatch), digest (DigestMismatch), then for each record version (UnknownVersion), signature (BadRevocationSignature) and revoked_at not after as_of (RevokedAfterHead). 'expect' is 'ok' or the first error.",
     "feed_step_cases: like cases, but step 8 reads a feed instead of 'revoked'/'revocation_as_of'. A feed that does not load is no data (step 8 refuses as stale; 'feed_error' says why). Otherwise the feed's as_of is the age basis and a grant counts as revoked when a record in the feed names it and its revoker issued that grant or a grant above it in the chain. 'revocation_bounds' gives the staleness bound in seconds per effect class.",
     "receipt_cases: 'verdict' is the outcome the receipt should record: {ok: true, leaf, invoker, nonce, effect, cost, bytes} for an allowed invocation or {ok: false, denial, step} for a refusal. 'expect_verify' is the outcome of checking the receipt against 'expected_recipient'; 'expect_matches' the outcome of matching it to 'invocation' and 'verdict' (invocation id, last grant, recipient, then the whole body the verdict implies, with the receipt's own result digest and time; DecisionMismatch when the verdict is not for that invocation).",
-    "ledger_cases: a fresh in-memory ledger with 'config' bounds; each step charges one decision (chain_ids, chain_limits and chain_expiries in the same order, nonce_horizon, invoker, nonce, now, cost, bytes) and states the result: ok, NonceReplayed, LimitExhausted, LedgerFull or MalformedDecision. A refused charge changes nothing. 'queries' then state which nonces are remembered, what each grant has been charged (calls, cost, bytes, and calls within the 60 seconds before the query time) and how many nonces and grants have records.",
+    "ledger_cases: a fresh in-memory ledger with 'config' bounds; each step charges one decision (chain_ids, chain_limits and chain_expiries in the same order, invocation_time, floor, invoker, nonce, now, cost, bytes) and states the result: ok, NonceReplayed, LimitExhausted, LedgerFull or MalformedDecision. A charge first raises the ledger's low-water mark to max(mark, floor) and forgets the nonces whose invocation_time is below it; it refuses with NonceReplayed an invocation_time below the mark, and a nonce that is recorded. A refused charge changes no total or record, but the mark, once raised, stays raised. 'queries' then state which nonces are remembered, what each grant has been charged (calls, cost, bytes, and calls within the 60 seconds before the query time) and how many nonces and grants have records.",
     "bounds and domains are normative constants; an implementation must use them.",
 ]
 

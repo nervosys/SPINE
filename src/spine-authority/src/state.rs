@@ -62,6 +62,12 @@ pub trait UsageLedger {
     /// ledger cannot say; verification then refuses any chain that contains a
     /// grant with a limit.
     fn spent(&self, id: &GrantId, now: u64) -> Option<Spent>;
+
+    /// The low-water mark: no invocation dated before it may be accepted
+    /// (step 9, `InvocationBelowFloor`). It only ever increases, and nonces of
+    /// invocations dated before it may have been forgotten. See
+    /// [`MemoryLedger`] for the rule.
+    fn low_water(&self) -> u64;
 }
 
 /// The revocation view that knows nothing: no data, so every verification
@@ -91,6 +97,10 @@ impl UsageLedger for NoLedger {
 
     fn spent(&self, _id: &GrantId, _now: u64) -> Option<Spent> {
         None
+    }
+
+    fn low_water(&self) -> u64 {
+        u64::MAX
     }
 }
 
@@ -167,7 +177,7 @@ pub enum ChargeError {
 }
 
 type NonceKey = (PublicKey, [u8; 16]);
-type HorizonKey = (u64, PublicKey, [u8; 16]);
+type TimeKey = (u64, PublicKey, [u8; 16]);
 
 #[derive(Debug, Clone)]
 struct Usage {
@@ -265,9 +275,9 @@ pub struct NonceRecord {
     pub invoker: PublicKey,
     /// The invocation's nonce.
     pub nonce: [u8; 16],
-    /// Remembered until this time (`Decision::nonce_horizon`); dropped only
-    /// once the verifier's time is past it.
-    pub horizon: u64,
+    /// The invocation's `time`. The nonce is remembered until the ledger's
+    /// low-water mark passes it, and not before.
+    pub time: u64,
 }
 
 /// Everything a [`MemoryLedger`] holds about one grant: the totals, the grant's
@@ -305,7 +315,7 @@ pub struct ChargePlan {
 /// What [`MemoryLedger::expire`] dropped.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Expired {
-    /// Invokers and nonces whose horizon had passed.
+    /// Invokers and nonces dated before the low-water mark.
     pub nonces: Vec<(PublicKey, [u8; 16])>,
     /// Grants that had expired.
     pub grants: Vec<GrantId>,
@@ -323,8 +333,11 @@ pub struct Expired {
 /// # What a charge does
 ///
 /// 1. Refuses a malformed [`Decision`].
-/// 2. Drops nonces whose replay horizon has passed (see below).
-/// 3. Refuses a nonce already recorded ([`ChargeError::NonceReplayed`]).
+/// 2. Raises the low-water mark to the decision's `floor` and drops nonces
+///    dated before it (see below).
+/// 3. Refuses an invocation dated before the low-water mark, and a nonce
+///    already recorded (both [`ChargeError::NonceReplayed`]: a nonce that may
+///    have been forgotten cannot be told from one that was used).
 /// 4. Checks, for every grant of the chain that has a limit, that one more
 ///    call and the decision's cost and bytes stay within `calls`, `cost`,
 ///    `bytes` and `rate` ([`ChargeError::LimitExhausted`]). Nothing has been
@@ -341,27 +354,45 @@ pub struct Expired {
 /// `max_grants` usage records, and per record at most one counter per second of
 /// the rolling window (60 under a monotone clock), whatever the `rate` limit.
 ///
-/// A nonce is kept until `Decision::nonce_horizon`, the last time at which an
-/// invocation accepted now could still pass the freshness check of step 9
-/// (accepted at `now`, so dated at most `skew` ahead and at most
-/// `max_invocation_age` behind: `now + skew + max_invocation_age`).
-/// A nonce is evicted only after its horizon, so an eviction never lets a
-/// replay through that step 9 would have accepted. When the ledger is full of
-/// nonces whose horizon has not passed it refuses to charge
-/// ([`ChargeError::LedgerFull`]): it fails closed instead of forgetting.
+/// The ledger keeps a low-water mark `W`, a time that only increases. Every
+/// charge raises it to the decision's `floor`, `now - max_invocation_age`
+/// (saturating), the oldest `time` an invocation could have and still pass the
+/// freshness check of step 9 at `now`. A nonce is remembered with the
+/// invocation's `time` `T` and is forgotten only when `T < W`. Step 9 and
+/// every charge refuse an invocation with `time < W`.
+///
+/// Why this admits no replay: an invocation can be accepted only with
+/// `time >= W` as of that moment; `W` never decreases, whatever the clock
+/// does, and a ledger kept in a store must write it there before relying on it. A nonce is forgotten only once `T < W`,
+/// and from then on the invocation that carried it is refused by the
+/// low-water check, not by the nonce table. So a forgotten nonce can never be
+/// accepted again, if the verifier's clock steps backwards, or after a
+/// restart. What a backward step costs is availability: invocations dated
+/// before `W` are refused until the clock passes `W` again plus the age
+/// window. The clock stepping forward by a large amount raises `W` by as
+/// much, and invocations dated in between are refused likewise.
+///
+/// When the ledger is full of nonces that are not yet below `W` it refuses to
+/// charge ([`ChargeError::LedgerFull`]): it fails closed instead of
+/// forgetting.
 ///
 /// A usage record is dropped only once its grant has expired, since step 7
 /// refuses the grant from then on. When the usage table is full of live
 /// grants the ledger likewise refuses.
 ///
-/// The time passed in must not run backwards. The ledger trusts the verifier's
-/// clock; a clock that jumps forward makes it forget nonces early.
+/// Usage records, unlike nonces, are dropped by the time passed in: a clock
+/// that runs backwards can make a grant that expired look live again, which
+/// refuses nothing that would have been allowed and charges only what is
+/// charged.
 #[derive(Debug, Clone, Default)]
 pub struct MemoryLedger {
     config: LedgerConfig,
+    /// Remembered nonces, each with the `time` of its invocation.
     nonces: BTreeMap<NonceKey, u64>,
-    horizons: BTreeSet<HorizonKey>,
+    times: BTreeSet<TimeKey>,
     usage: BTreeMap<GrantId, Usage>,
+    /// The low-water mark `W`. Only ever raised.
+    floor: u64,
 }
 
 impl MemoryLedger {
@@ -388,12 +419,23 @@ impl MemoryLedger {
         self.usage.len()
     }
 
-    fn evict_nonces(&mut self, now: u64) {
-        while let Some(first) = self.horizons.iter().next().copied() {
-            if first.0 >= now {
+    /// The low-water mark.
+    pub fn floor(&self) -> u64 {
+        self.floor
+    }
+
+    /// Raises the low-water mark to `floor` if that is higher. It never
+    /// lowers it. For a ledger rebuilt from a store.
+    pub fn restore_floor(&mut self, floor: u64) {
+        self.floor = self.floor.max(floor);
+    }
+
+    fn evict_nonces(&mut self) {
+        while let Some(first) = self.times.iter().next().copied() {
+            if first.0 >= self.floor {
                 break;
             }
-            self.horizons.remove(&first);
+            self.times.remove(&first);
             self.nonces.remove(&(first.1, first.2));
         }
     }
@@ -412,8 +454,8 @@ impl MemoryLedger {
     }
 
     /// Runs every check of [`MemoryLedger::charge`] and returns the records the
-    /// charge would leave, without recording them. Nonces past their horizon
-    /// are dropped as a side effect, as in `charge`; nothing that still counts
+    /// charge would leave, without recording them. The low-water mark is raised
+    /// and nonces dated before it are dropped as a side effect, as in `charge`; nothing that still counts
     /// is changed.
     ///
     /// For a caller that must write the records to its own store before the
@@ -430,7 +472,12 @@ impl MemoryLedger {
             return Err(ChargeError::MalformedDecision);
         }
         let now = decision.now;
-        self.evict_nonces(now);
+        self.restore_floor(decision.floor);
+        self.evict_nonces();
+        // Dated before the low-water mark: its nonce may have been forgotten.
+        if decision.invocation_time < self.floor {
+            return Err(ChargeError::NonceReplayed);
+        }
         let key: NonceKey = (decision.invoker, decision.nonce);
         if self.nonces.contains_key(&key) {
             return Err(ChargeError::NonceReplayed);
@@ -484,7 +531,7 @@ impl MemoryLedger {
             nonce: NonceRecord {
                 invoker: decision.invoker,
                 nonce: decision.nonce,
-                horizon: decision.nonce_horizon,
+                time: decision.invocation_time,
             },
             usage,
         })
@@ -499,18 +546,21 @@ impl MemoryLedger {
         }
     }
 
-    /// Drops what has expired at `now`: nonces whose horizon has passed and
-    /// usage records of grants whose `exp` has passed, and says what it
-    /// dropped. `charge` does the same for nonces, and for usage records only
-    /// when the table is full; a caller that mirrors the ledger in a store
-    /// uses this to learn which rows to delete.
-    pub fn expire(&mut self, now: u64) -> Expired {
+    /// Raises the low-water mark to `floor` and drops what has expired:
+    /// nonces dated before the mark, and usage records of grants whose `exp`
+    /// is not after `now`. Says what it dropped. `charge` does the same for
+    /// nonces, and for usage records only when the table is full; a caller
+    /// that mirrors the ledger in a store uses this to learn which rows to
+    /// delete, and must make the new mark durable before it deletes any
+    /// nonce row.
+    pub fn expire(&mut self, now: u64, floor: u64) -> Expired {
         let mut expired = Expired::default();
-        while let Some(first) = self.horizons.iter().next().copied() {
-            if first.0 >= now {
+        self.restore_floor(floor);
+        while let Some(first) = self.times.iter().next().copied() {
+            if first.0 >= self.floor {
                 break;
             }
-            self.horizons.remove(&first);
+            self.times.remove(&first);
             self.nonces.remove(&(first.1, first.2));
             expired.nonces.push((first.1, first.2));
         }
@@ -530,11 +580,11 @@ impl MemoryLedger {
     /// records expire.
     pub fn restore_nonce(&mut self, record: NonceRecord) {
         let key: NonceKey = (record.invoker, record.nonce);
-        if let Some(old) = self.nonces.insert(key, record.horizon) {
-            self.horizons.remove(&(old, record.invoker, record.nonce));
+        if let Some(old) = self.nonces.insert(key, record.time) {
+            self.times.remove(&(old, record.invoker, record.nonce));
         }
-        self.horizons
-            .insert((record.horizon, record.invoker, record.nonce));
+        self.times
+            .insert((record.time, record.invoker, record.nonce));
     }
 
     /// Puts the whole record of a grant back, replacing any record of it:
@@ -587,6 +637,10 @@ impl UsageLedger for MemoryLedger {
         };
         Some(spent)
     }
+
+    fn low_water(&self) -> u64 {
+        self.floor
+    }
 }
 
 #[cfg(test)]
@@ -599,7 +653,8 @@ mod tests {
             chain_ids: vec![[id; 32]],
             chain_limits: vec![limits],
             chain_expiries: vec![now + 1_000],
-            nonce_horizon: now + 60,
+            invocation_time: now,
+            floor: now.saturating_sub(60),
             invoker: [7u8; 32],
             nonce: [nonce; 16],
             now,
@@ -684,12 +739,12 @@ mod tests {
         restored.restore_nonce(NonceRecord {
             invoker: [7u8; 32],
             nonce: [1u8; 16],
-            horizon: 160,
+            time: 100,
         });
         restored.restore_nonce(NonceRecord {
             invoker: [7u8; 32],
             nonce: [2u8; 16],
-            horizon: 190,
+            time: 130,
         });
         for now in [130u64, 159, 160, 161, 189, 190, 191] {
             assert_eq!(
@@ -707,14 +762,14 @@ mod tests {
             restored.charge(&decision(1, 3, 140, limits)),
             Err(ChargeError::LimitExhausted)
         );
-        // The nonce horizon moves with a restored nonce that is restored twice.
+        // The time of a nonce that is restored twice is the later one.
         restored.restore_nonce(NonceRecord {
             invoker: [7u8; 32],
             nonce: [1u8; 16],
-            horizon: 300,
+            time: 300,
         });
         assert_eq!(restored.nonce_count(), 2);
-        assert_eq!(restored.expire(250).nonces, vec![([7u8; 32], [2u8; 16])]);
+        assert_eq!(restored.expire(250, 190).nonces, vec![([7u8; 32], [2u8; 16])]);
         assert_eq!(restored.nonce_count(), 1);
     }
 
@@ -722,12 +777,64 @@ mod tests {
     fn expire_reports_what_it_drops() {
         let mut ledger = MemoryLedger::new();
         ledger.charge(&decision(1, 1, 100, calls(5))).unwrap();
-        let none = ledger.expire(100);
+        let none = ledger.expire(100, 40);
         assert!(none.nonces.is_empty() && none.grants.is_empty());
-        let dropped = ledger.expire(2_000);
+        let dropped = ledger.expire(2_000, 1_940);
         assert_eq!(dropped.nonces, vec![([7u8; 32], [1u8; 16])]);
         assert_eq!(dropped.grants, vec![[1u8; 32]]);
         assert_eq!(ledger.nonce_count(), 0);
         assert_eq!(ledger.grant_count(), 0);
+    }
+
+    /// Accept at t0; advance far enough that the nonce is forgotten; step the
+    /// clock back to t0; the same invocation is refused, not replayed.
+    #[test]
+    fn a_forgotten_nonce_is_not_replayable_after_the_clock_steps_back() {
+        let mut ledger = MemoryLedger::new();
+        let t0 = 1_000u64;
+        ledger.charge(&decision(1, 1, t0, Limits::default())).unwrap();
+        assert!(ledger.nonce_seen(&[7u8; 32], &[1u8; 16]));
+        assert_eq!(ledger.low_water(), t0 - 60);
+
+        // Far past the age window: the mark passes t0 and the nonce goes.
+        ledger
+            .charge(&decision(1, 2, t0 + 500, Limits::default()))
+            .unwrap();
+        assert!(!ledger.nonce_seen(&[7u8; 32], &[1u8; 16]));
+        assert_eq!(ledger.low_water(), t0 + 440);
+
+        // The clock steps back to t0 and the same invocation arrives again.
+        // Its nonce is forgotten, but it is dated below the mark.
+        assert_eq!(
+            ledger.charge(&decision(1, 1, t0, Limits::default())),
+            Err(ChargeError::NonceReplayed)
+        );
+        // The mark did not move back.
+        assert_eq!(ledger.low_water(), t0 + 440);
+        // Nor does a fresh nonce help while the clock is behind the mark.
+        assert_eq!(
+            ledger.charge(&decision(1, 9, t0, Limits::default())),
+            Err(ChargeError::NonceReplayed)
+        );
+        // Once the clock is past the mark again, new invocations are accepted.
+        ledger
+            .charge(&decision(1, 9, t0 + 501, Limits::default()))
+            .unwrap();
+    }
+
+    #[test]
+    fn the_mark_is_never_lowered() {
+        let mut ledger = MemoryLedger::new();
+        ledger.restore_floor(500);
+        ledger.restore_floor(100);
+        assert_eq!(ledger.floor(), 500);
+        assert_eq!(ledger.expire(10, 0), Expired::default());
+        assert_eq!(ledger.low_water(), 500);
+        // A restored floor refuses an invocation dated before it at once.
+        assert_eq!(
+            ledger.charge(&decision(1, 1, 400, Limits::default())),
+            Err(ChargeError::NonceReplayed)
+        );
+        ledger.charge(&decision(1, 1, 561, Limits::default())).unwrap();
     }
 }

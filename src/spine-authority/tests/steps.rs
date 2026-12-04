@@ -22,6 +22,10 @@ impl UsageLedger for UnknownLedger {
     fn spent(&self, _id: &GrantId, _now: u64) -> Option<Spent> {
         None
     }
+
+    fn low_water(&self) -> u64 {
+        0
+    }
 }
 
 fn run_full(
@@ -666,7 +670,8 @@ fn step_9_a_nonce_that_was_used() {
             chain_ids: Vec::new(),
             chain_limits: Vec::new(),
             chain_expiries: Vec::new(),
-            nonce_horizon: NOW + 60,
+            invocation_time: NOW,
+            floor: NOW - 60,
             invoker: public(&w.keys[3]),
             nonce: [7u8; 16],
             now: NOW,

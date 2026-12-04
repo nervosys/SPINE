@@ -580,6 +580,13 @@ impl UsageLedger for GateLedger {
             GateLedger::Durable(ledger) => ledger.spent(id, now),
         }
     }
+
+    fn low_water(&self) -> u64 {
+        match self {
+            GateLedger::Memory(ledger) => ledger.low_water(),
+            GateLedger::Durable(ledger) => ledger.low_water(),
+        }
+    }
 }
 
 /// Most signed revocation records one gate holds at once, over its whole life.

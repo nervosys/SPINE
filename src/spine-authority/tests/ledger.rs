@@ -25,12 +25,13 @@ fn ids(grants: &[Grant]) -> Vec<GrantId> {
 }
 
 /// A decision that charges no grant, only a nonce.
-fn nonce_only(n: u8, now: u64, horizon: u64) -> Decision {
+fn nonce_only(n: u8, time: u64, now: u64) -> Decision {
     Decision {
         chain_ids: Vec::new(),
         chain_limits: Vec::new(),
         chain_expiries: Vec::new(),
-        nonce_horizon: horizon,
+        invocation_time: time,
+        floor: now.saturating_sub(60),
         invoker: [0x33u8; 32],
         nonce: [n; 16],
         now,
@@ -46,7 +47,8 @@ fn one_grant(id: GrantId, limits: Limits, expires: u64, n: u8, now: u64) -> Deci
         chain_ids: vec![id],
         chain_limits: vec![limits],
         chain_expiries: vec![expires],
-        nonce_horizon: now + 60,
+        invocation_time: now,
+        floor: now.saturating_sub(60),
         invoker: [0x33u8; 32],
         nonce: [n; 16],
         now,
@@ -73,7 +75,8 @@ fn a_charge_records_the_nonce_and_every_grant_of_the_chain() {
     assert_eq!(decision.chain_ids, id);
     assert_eq!(decision.chain_limits.len(), 3);
     assert_eq!(decision.chain_expiries, [10_000u64, 9_000, 8_000]);
-    assert_eq!(decision.nonce_horizon, NOW + 60);
+    assert_eq!(decision.invocation_time, NOW);
+    assert_eq!(decision.floor, NOW - 60);
 
     ledger.charge(&decision).unwrap();
     for grant_id in &id {
@@ -254,30 +257,30 @@ fn grants_without_limits_are_not_tracked() {
 }
 
 #[test]
-fn nonces_are_kept_until_their_horizon_and_the_ledger_refuses_rather_than_forget() {
+fn nonces_are_kept_until_the_mark_passes_them_and_the_ledger_refuses_rather_than_forget() {
     let config = LedgerConfig {
         max_nonces: 4,
         max_grants: 16,
     };
     let mut ledger = MemoryLedger::with_config(config);
     for n in 0..4u8 {
-        ledger.charge(&nonce_only(n, 100, 160)).unwrap();
+        ledger.charge(&nonce_only(n, 100, 100)).unwrap();
     }
     // Full of nonces that still count: refuse, and forget nothing.
     assert_eq!(
-        ledger.charge(&nonce_only(9, 100, 160)),
+        ledger.charge(&nonce_only(9, 100, 100)),
         Err(ChargeError::LedgerFull)
     );
     assert_eq!(
-        ledger.charge(&nonce_only(9, 160, 220)),
+        ledger.charge(&nonce_only(9, 160, 160)),
         Err(ChargeError::LedgerFull)
     );
     assert_eq!(ledger.nonce_count(), 4);
     for n in 0..4u8 {
         assert!(ledger.nonce_seen(&[0x33u8; 32], &[n; 16]));
     }
-    // One second after the horizon the old ones go, and only they.
-    ledger.charge(&nonce_only(9, 161, 221)).unwrap();
+    // One second later the mark passes their time: the old ones go, and only they.
+    ledger.charge(&nonce_only(9, 161, 161)).unwrap();
     assert_eq!(ledger.nonce_count(), 1);
     assert!(ledger.nonce_seen(&[0x33u8; 32], &[9u8; 16]));
     assert!(!ledger.nonce_seen(&[0x33u8; 32], &[0u8; 16]));
@@ -295,11 +298,11 @@ fn eviction_pressure_never_lets_a_replay_inside_the_window_through() {
     ledger.charge(&decision).unwrap();
 
     // Fill the table with other nonces, then push on it.
-    ledger.charge(&nonce_only(2, NOW + 1, NOW + 61)).unwrap();
-    ledger.charge(&nonce_only(3, NOW + 2, NOW + 62)).unwrap();
+    ledger.charge(&nonce_only(2, NOW + 1, NOW + 1)).unwrap();
+    ledger.charge(&nonce_only(3, NOW + 2, NOW + 2)).unwrap();
     for n in 4..10u8 {
         assert_eq!(
-            ledger.charge(&nonce_only(n, NOW + 3, NOW + 63)),
+            ledger.charge(&nonce_only(n, NOW + 3, NOW + 3)),
             Err(ChargeError::LedgerFull)
         );
     }
@@ -325,19 +328,19 @@ fn eviction_pressure_never_lets_a_replay_inside_the_window_through() {
     // Last second of the window: the nonce must still be there after a charge
     // evicts everything past its horizon.
     ledger
-        .charge(&nonce_only(20, NOW + 60, NOW + 120))
+        .charge(&nonce_only(20, NOW + 60, NOW + 60))
         .unwrap_err();
     assert_eq!(replay_at(NOW + 60, &ledger), Err(Denial::NonceReplayed));
 
     // One second later the nonce is evicted, and the same bytes are refused
     // as stale at step 9, not accepted.
-    ledger.charge(&nonce_only(21, NOW + 61, NOW + 121)).unwrap();
+    ledger.charge(&nonce_only(21, NOW + 61, NOW + 61)).unwrap();
     assert!(!ledger.nonce_seen(&decision.invoker, &decision.nonce));
     assert_eq!(replay_at(NOW + 61, &ledger), Err(Denial::InvocationStale));
 }
 
 #[test]
-fn the_nonce_horizon_covers_skew_and_the_configured_age() {
+fn the_floor_follows_the_configured_age_and_not_the_skew() {
     let w = World::new();
     let grants = w.grants();
     let inv = w.invocation(&grants);
@@ -353,7 +356,43 @@ fn the_nonce_horizon_covers_skew_and_the_configured_age() {
         &MemoryLedger::new(),
     )
     .unwrap();
-    assert_eq!(decision.nonce_horizon, NOW + 120 + 90);
+    assert_eq!(decision.floor, NOW - 90);
+    assert_eq!(decision.invocation_time, NOW);
+}
+
+#[test]
+fn an_invocation_below_the_ledgers_low_water_mark_is_refused_at_step_9() {
+    let mut w = World::new();
+    let mut ledger = MemoryLedger::new();
+    // The mark is at the invocation's time: accepted.
+    ledger.restore_floor(NOW);
+    assert!(accept(&mut w, 1, &ledger).is_ok());
+    // One second above: refused, with a nonce nobody has seen.
+    ledger.restore_floor(NOW + 1);
+    assert_eq!(
+        accept(&mut w, 2, &ledger),
+        Err(Denial::InvocationBelowFloor)
+    );
+    assert_eq!(Denial::InvocationBelowFloor.step(), 9);
+}
+
+#[test]
+fn a_replay_after_a_backward_clock_step_is_refused_not_accepted() {
+    let mut w = World::new();
+    let mut ledger = MemoryLedger::new();
+    let first = accept(&mut w, 1, &ledger).unwrap();
+    ledger.charge(&first).unwrap();
+
+    // The clock runs far ahead; a later charge moves the mark past the
+    // first invocation and its nonce is forgotten.
+    ledger
+        .charge(&nonce_only(2, NOW + 1_000, NOW + 1_000))
+        .unwrap();
+    assert!(!ledger.nonce_seen(&first.invoker, &first.nonce));
+
+    // The clock steps back to the invocation's own time and the same bytes
+    // arrive again: inside the freshness window, nonce forgotten.
+    assert_eq!(accept(&mut w, 1, &ledger), Err(Denial::InvocationBelowFloor));
 }
 
 #[test]

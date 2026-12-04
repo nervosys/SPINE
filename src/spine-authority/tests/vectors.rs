@@ -320,6 +320,7 @@ fn run_case(
     ctx.revocation_bounds = bounds;
 
     let mut ledger = MemoryLedger::new();
+    ledger.restore_floor(v["low_water"].as_u64().unwrap_or(0));
     for seen in v["seen_nonces"].as_array().unwrap() {
         let nonce: [u8; 16] = unhex(text(seen, "nonce")).try_into().expect("16 bytes");
         ledger
@@ -327,7 +328,8 @@ fn run_case(
                 chain_ids: Vec::new(),
                 chain_limits: Vec::new(),
                 chain_expiries: Vec::new(),
-                nonce_horizon: u64::MAX,
+                invocation_time: u64::MAX,
+                floor: 0,
                 invoker: unhex32(text(seen, "invoker")),
                 nonce,
                 now: 0,
@@ -757,7 +759,8 @@ fn receipts_verify_and_match_as_the_vectors_state() {
                 chain_ids: vec![unhex32(text(verdict_json, "leaf"))],
                 chain_limits: vec![Limits::default()],
                 chain_expiries: vec![u64::MAX],
-                nonce_horizon: u64::MAX,
+                invocation_time: 0,
+                floor: 0,
                 invoker: unhex32(text(verdict_json, "invoker")),
                 nonce: unhex(text(verdict_json, "nonce"))
                     .try_into()
@@ -810,7 +813,8 @@ fn decision_of(v: &Value) -> Decision {
             .iter()
             .map(|n| n.as_u64().unwrap())
             .collect(),
-        nonce_horizon: number(v, "nonce_horizon"),
+        invocation_time: number(v, "invocation_time"),
+        floor: number(v, "floor"),
         invoker: unhex32(text(v, "invoker")),
         nonce: unhex(text(v, "nonce")).try_into().expect("16 bytes"),
         now: number(v, "now"),
@@ -871,5 +875,6 @@ fn the_ledger_behaves_as_the_vectors_state() {
             number(q, "grant_count"),
             "{w}: grant count"
         );
+        assert_eq!(ledger.low_water(), number(q, "floor"), "{w}: low-water mark");
     }
 }

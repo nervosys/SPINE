@@ -80,10 +80,13 @@ over `spine-authority-feed-digest-v1` and the sorted revocation ids.
   and the limits of every limited grant of the chain first and then records the
   nonce and charges them all, or changes nothing. The rate window is per second
   over the 60 seconds before the decision's `now`. Bounds (`LedgerConfig`):
-  65536 nonces, 16384 grant records. A nonce is kept until the decision's
-  `nonce_horizon` (`now + skew + max invocation age`) and only then forgotten, so
-  eviction never admits a replay step 9 would accept; when the table is full of
-  live nonces the charge is refused (`LedgerFull`). A usage record is dropped
+  65536 nonces, 16384 grant records. A nonce is stored with the invocation's
+  `time` and forgotten only once the ledger's low-water mark (it only rises:
+  `max(mark, now - max invocation age)` at every charge) is above it. Step 9
+  refuses an invocation dated below the mark (`InvocationBelowFloor`), so a
+  forgotten nonce is never accepted again, even if the clock steps back; when
+  the table is full of nonces not below the mark the charge is refused
+  (`LedgerFull`). A usage record is dropped
   once its grant has expired. Grants without limits are not tracked.
 
 ## Bounds

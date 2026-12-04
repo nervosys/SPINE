@@ -14,7 +14,7 @@
 //! | 6 | attenuation against the parent | `Broadened` | pure |
 //! | 7 | inside every validity window, with stated skew | `NotYetValid`, `Expired` | pure; time is a parameter |
 //! | 8 | nothing revoked, data fresh enough for the effect class | `Revoked`, `RevocationDataStale` | [`RevocationView`] |
-//! | 9 | the invocation is by the last audience, for this recipient and session, fresh, signed, nonce unseen | several | pure, plus [`UsageLedger::nonce_seen`] |
+//! | 9 | the invocation is by the last audience, for this recipient and session, fresh, not below the ledger's low-water mark, signed, nonce unseen | several | pure, plus [`UsageLedger::nonce_seen`] |
 //! | 10 | resource, action and effect within the last grant | `ResourceNotCovered`, `ActionNotGranted`, `EffectExceeded` | pure |
 //! | 11 | stateful limits not exhausted | `LimitExhausted`, `UsageUnknown` | [`UsageLedger::spent`] |
 //!
@@ -112,10 +112,13 @@ pub struct Decision {
     pub chain_limits: Vec<Limits>,
     /// The `exp` of each grant of the chain, in the order of `chain_ids`.
     pub chain_expiries: Vec<u64>,
-    /// The last time at which an invocation accepted now could still pass the
-    /// freshness check of step 9: `now + skew + max_invocation_age_secs`. A
-    /// ledger must remember the nonce at least until then.
-    pub nonce_horizon: u64,
+    /// The accepted invocation's `time`. The ledger remembers the nonce with
+    /// it, and forgets the nonce only once its low-water mark passes it.
+    pub invocation_time: u64,
+    /// The oldest `time` an invocation could have and pass the freshness check
+    /// of step 9 at `now`: `now - max_invocation_age_secs`, saturating. The
+    /// ledger raises its low-water mark to at least this (it never lowers it).
+    pub floor: u64,
     /// The acting key. Record its nonce.
     pub invoker: PublicKey,
     /// The invocation's nonce.
@@ -193,6 +196,10 @@ pub enum Denial {
     /// Step 9: the invocation is too old or dated in the future.
     #[error("step 9: the invocation time is outside the accepted window")]
     InvocationStale,
+    /// Step 9: the invocation is dated before the verifier's low-water mark,
+    /// below which nonces may have been forgotten.
+    #[error("step 9: the invocation is dated before the verifier's low-water mark")]
+    InvocationBelowFloor,
     /// Step 9: the invocation signature does not verify.
     #[error("step 9: the invocation signature does not verify")]
     InvocationSignature,
@@ -234,6 +241,7 @@ impl Denial {
             | Denial::WrongRecipient
             | Denial::WrongSession
             | Denial::InvocationStale
+            | Denial::InvocationBelowFloor
             | Denial::InvocationSignature
             | Denial::NonceReplayed => 9,
             Denial::ResourceNotCovered | Denial::ActionNotGranted | Denial::EffectExceeded => 10,
@@ -263,6 +271,7 @@ impl Denial {
             Denial::WrongRecipient => "WrongRecipient",
             Denial::WrongSession => "WrongSession",
             Denial::InvocationStale => "InvocationStale",
+            Denial::InvocationBelowFloor => "InvocationBelowFloor",
             Denial::InvocationSignature => "InvocationSignature",
             Denial::NonceReplayed => "NonceReplayed",
             Denial::ResourceNotCovered => "ResourceNotCovered",
@@ -355,6 +364,9 @@ fn check_invocation(
     let too_old = ctx.now.saturating_sub(body.time) > ctx.max_invocation_age_secs;
     if too_new || too_old {
         return Err(Denial::InvocationStale);
+    }
+    if body.time < ledger.low_water() {
+        return Err(Denial::InvocationBelowFloor);
     }
     if !invocation.verify_signature() {
         return Err(Denial::InvocationSignature);
@@ -505,10 +517,8 @@ pub fn verify(
         chain_ids: ids,
         chain_limits,
         chain_expiries,
-        nonce_horizon: ctx
-            .now
-            .saturating_add(skew)
-            .saturating_add(ctx.max_invocation_age_secs),
+        invocation_time: invocation.body.time,
+        floor: ctx.now.saturating_sub(ctx.max_invocation_age_secs),
         invoker: invocation.body.invoker,
         nonce: invocation.body.nonce,
         now: ctx.now,

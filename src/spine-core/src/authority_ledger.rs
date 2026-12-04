@@ -11,10 +11,17 @@
 //!   backend, and only then applies them to memory
 //!   ([`MemoryLedger::commit`]). If a write fails the charge is refused and
 //!   memory is as it was: the ledger fails closed.
-//! * [`DurableLedger::open`] reads the rows back, drops what is past its
-//!   horizon or expiry, and rebuilds the memory ledger exactly.
+//! * [`DurableLedger::open`] reads the rows back, drops what is below the
+//!   low-water mark or past its expiry, and rebuilds the memory ledger exactly.
 //!
 //! # Crash semantics
+//!
+//! The low-water mark (see [`spine_authority::MemoryLedger`]) is written
+//! before anything that relies on it: before a nonce row is deleted, and
+//! before the charge that raised it is carried on with. If writing it fails the
+//! charge is refused. A backward clock step therefore refuses invocations
+//! dated below the mark (fail closed) until the clock catches up, never
+//! replays one, and this holds across a restart.
 //!
 //! The rows are written before the reply, so a crash between the write and
 //! the reply leaves the call charged although the node never ran it. That is
@@ -33,7 +40,10 @@
 //! integers are big-endian.
 //!
 //! * [`NONCE_NAMESPACE`] (`spine-authority-nonces-v1`): key invoker (32 bytes)
-//!   then nonce (16 bytes); value `01` then the horizon (u64): 9 bytes.
+//!   then nonce (16 bytes); value `01` then the invocation's `time` (u64): 9
+//!   bytes.
+//! * [`FLOOR_NAMESPACE`] (`spine-authority-floor-v1`): the one key `floor`;
+//!   value `01` then the low-water mark (u64): 9 bytes.
 //! * [`USAGE_NAMESPACE`] (`spine-authority-usage-v1`): key the grant id (32
 //!   bytes); value `01`, calls, cost, bytes, expires (4 x u64), the number `n`
 //!   of rate-window entries (u16, at most [`MAX_WINDOW_ENTRIES`]), then `n`
@@ -41,18 +51,21 @@
 //!
 //! # What is restored, and what is not
 //!
-//! Everything the memory ledger holds is restored exactly: nonces and their
-//! horizons, and per grant the calls, cost and bytes totals, the expiry and
-//! the whole rate window. A nonce is restored only if its horizon has not
-//! passed, a usage row only if its grant has not expired, both relative to the
+//! Everything the memory ledger holds is restored exactly: nonces with their
+//! invocation times, the low-water mark, and per grant the calls, cost and
+//! bytes totals, the expiry and the whole rate window. A nonce is restored
+//! only if its time is not below the stored mark (the clock does not enter
+//! into it), a usage row only if its grant has not expired relative to the
 //! `now` given to [`DurableLedger::open`].
 //!
 //! Rows that cannot be read are never turned into "unspent":
 //!
 //! * a row whose key has the wrong length refuses the open
 //!   ([`LedgerOpenError::BadKey`]): it cannot be tied to a nonce or a grant;
-//! * a nonce row whose value does not decode is restored with a horizon that
-//!   never passes;
+//! * a nonce row whose value does not decode is restored with a time that is
+//!   never below the mark;
+//! * a floor row that does not decode sets the mark to `u64::MAX`, so every
+//!   invocation is refused until an operator deletes the row;
 //! * a usage row whose value does not decode is restored as exhausted: every
 //!   total at `u64::MAX`, the expiry at `u64::MAX` and a rate window that
 //!   never ages. Only a limit of exactly `u64::MAX` on `cost` or `bytes`, with
@@ -92,6 +105,12 @@ pub const NONCE_NAMESPACE: &str = "spine-authority-nonces-v1";
 
 /// Namespace of the usage rows.
 pub const USAGE_NAMESPACE: &str = "spine-authority-usage-v1";
+
+/// Namespace of the low-water mark row.
+pub const FLOOR_NAMESPACE: &str = "spine-authority-floor-v1";
+
+/// The key of the low-water mark row.
+pub const FLOOR_KEY: &[u8] = b"floor";
 
 /// Most rate-window entries a usage row may hold. A window holds one entry per
 /// second of the last minute under a clock that does not run backwards.
@@ -164,11 +183,15 @@ impl std::error::Error for DurableChargeError {}
 pub struct OpenReport {
     /// Nonce rows restored.
     pub nonces_restored: usize,
-    /// Nonce rows past their horizon, not restored and queued for deletion.
+    /// Nonce rows dated below the stored low-water mark, not restored and
+    /// queued for deletion.
     pub nonces_expired: usize,
-    /// Nonce rows whose value did not decode, restored with a horizon that
-    /// never passes.
+    /// Nonce rows whose value did not decode, restored with a time that is
+    /// never below the mark.
     pub nonces_unreadable: usize,
+    /// The floor row did not decode: the mark is `u64::MAX` and every
+    /// invocation is refused until the row is removed.
+    pub floor_unreadable: bool,
     /// Usage rows restored.
     pub usage_restored: usize,
     /// Usage rows of expired grants, not restored and queued for deletion.
@@ -177,11 +200,20 @@ pub struct OpenReport {
     pub usage_unreadable: usize,
 }
 
-fn encode_nonce(horizon: u64) -> [u8; NONCE_VALUE_LEN] {
+fn encode_nonce(time: u64) -> [u8; NONCE_VALUE_LEN] {
     let mut value = [0u8; NONCE_VALUE_LEN];
     value[0] = ROW_VERSION;
-    value[1..].copy_from_slice(&horizon.to_be_bytes());
+    value[1..].copy_from_slice(&time.to_be_bytes());
     value
+}
+
+/// The value of the floor row: the same layout as a nonce row's.
+fn encode_floor(floor: u64) -> [u8; NONCE_VALUE_LEN] {
+    encode_nonce(floor)
+}
+
+fn decode_floor(value: &[u8]) -> Option<u64> {
+    decode_nonce(value)
 }
 
 fn decode_nonce(value: &[u8]) -> Option<u64> {
@@ -283,6 +315,8 @@ pub struct DurableLedger {
     stale_nonces: BTreeSet<NonceKey>,
     /// Rows of expired grants still in the backend.
     stale_grants: BTreeSet<GrantId>,
+    /// The low-water mark as stored in the backend.
+    stored_floor: u64,
     report: OpenReport,
 }
 
@@ -298,9 +332,10 @@ impl std::fmt::Debug for DurableLedger {
 
 impl DurableLedger {
     /// Opens the ledger kept in `backend`, with the bounds `config`, as of
-    /// time `now` (Unix seconds, the node's clock). Rows past their horizon or
-    /// expiry are not restored; see the module documentation for rows that
-    /// cannot be read.
+    /// time `now` (Unix seconds, the node's clock). Nonce rows below the
+    /// stored low-water mark and usage rows of expired grants are not
+    /// restored; see the module documentation for rows that cannot be read.
+    /// `now` is not used for nonces.
     pub fn open(
         backend: Arc<dyn StorageBackend>,
         config: LedgerConfig,
@@ -310,6 +345,21 @@ impl DurableLedger {
         let mut stale_nonces = BTreeSet::new();
         let mut stale_grants = BTreeSet::new();
         let mut report = OpenReport::default();
+
+        let stored = backend
+            .get(FLOOR_NAMESPACE, FLOOR_KEY)
+            .map_err(|error| LedgerOpenError::Storage(error.to_string()))?;
+        let stored_floor = match stored {
+            None => 0,
+            Some(value) => match decode_floor(&value) {
+                Some(floor) => floor,
+                None => {
+                    report.floor_unreadable = true;
+                    u64::MAX
+                }
+            },
+        };
+        memory.restore_floor(stored_floor);
 
         let rows = backend
             .scan(NONCE_NAMESPACE, None)
@@ -321,21 +371,21 @@ impl DurableLedger {
                     len: key.len(),
                 });
             };
-            let horizon = match decode_nonce(&value) {
-                Some(horizon) => horizon,
+            let time = match decode_nonce(&value) {
+                Some(time) => time,
                 None => {
                     report.nonces_unreadable += 1;
                     u64::MAX
                 }
             };
-            if horizon < now {
+            if time < stored_floor {
                 stale_nonces.insert((invoker, nonce));
                 report.nonces_expired += 1;
             } else {
                 memory.restore_nonce(NonceRecord {
                     invoker,
                     nonce,
-                    horizon,
+                    time,
                 });
                 report.nonces_restored += 1;
             }
@@ -372,6 +422,7 @@ impl DurableLedger {
             backend,
             stale_nonces,
             stale_grants,
+            stored_floor,
             report,
         })
     }
@@ -400,9 +451,25 @@ impl DurableLedger {
     /// writes it to the backend first. On any error nothing was recorded in
     /// memory.
     pub fn charge(&mut self, decision: &Decision) -> Result<(), DurableChargeError> {
-        let expired = self.memory.expire(decision.now);
+        let expired = self.memory.expire(decision.now, decision.floor);
         self.stale_nonces.extend(expired.nonces);
         self.stale_grants.extend(expired.grants);
+
+        // The mark is written before anything relies on it: before any nonce
+        // row it made stale is deleted (see `prune`), and before this charge
+        // goes on. If the write fails the charge is refused; memory already
+        // holds the higher mark, which only refuses more.
+        let floor = self.memory.floor();
+        if floor > self.stored_floor {
+            if let Err(error) = self
+                .backend
+                .put(FLOOR_NAMESPACE, FLOOR_KEY, &encode_floor(floor))
+            {
+                log::error!("authority ledger: writing the low-water mark failed: {error}");
+                return Err(DurableChargeError::Storage);
+            }
+            self.stored_floor = floor;
+        }
 
         let plan = self
             .memory
@@ -450,7 +517,10 @@ impl DurableLedger {
     /// for a later call.
     pub fn prune(&mut self, budget: usize) -> usize {
         let mut deleted = 0usize;
-        while deleted < budget {
+        // A nonce row is deleted only once the mark that made it stale is in
+        // the backend; until then the row is the only record of the nonce.
+        let floor_is_durable = self.stored_floor >= self.memory.floor();
+        while deleted < budget && floor_is_durable {
             let Some(key) = self.stale_nonces.iter().next().copied() else {
                 break;
             };
@@ -494,6 +564,10 @@ impl UsageLedger for DurableLedger {
 
     fn spent(&self, id: &GrantId, now: u64) -> Option<Spent> {
         self.memory.spent(id, now)
+    }
+
+    fn low_water(&self) -> u64 {
+        self.memory.floor()
     }
 }
 
@@ -578,7 +652,8 @@ mod tests {
             chain_ids: vec![[id; 32]],
             chain_limits: vec![limits],
             chain_expiries: vec![now + 1_000],
-            nonce_horizon: now + 60,
+            invocation_time: now,
+            floor: now.saturating_sub(60),
             invoker: INVOKER,
             nonce: [nonce; 16],
             now,
@@ -725,7 +800,11 @@ mod tests {
         assert_eq!(rows(&backend), (10, 10));
         drop(ledger);
 
-        // Horizon 160, grant expiry 1100.
+        // A mark of 101 was stored (by a charge whose deletes failed, say):
+        // the nonces dated 100 are below it. Grant expiry is 1100.
+        backend
+            .put(FLOOR_NAMESPACE, FLOOR_KEY, &encode_floor(101))
+            .unwrap();
         let mut reopened = open_on(&backend, 161);
         assert_eq!(reopened.nonce_count(), 0);
         assert_eq!(reopened.grant_count(), 10);
@@ -760,13 +839,16 @@ mod tests {
     }
 
     #[test]
-    fn a_nonce_used_again_after_its_horizon_is_not_deleted_by_the_old_delete() {
+    fn a_nonce_used_again_after_the_mark_passed_it_is_not_deleted_by_the_old_delete() {
         let backend = Arc::new(FlakyBackend::new());
         let mut ledger = open_on(&backend, 100);
         ledger
             .charge(&decision(1, 1, 100, Limits::default()))
             .unwrap();
         drop(ledger);
+        backend
+            .put(FLOOR_NAMESPACE, FLOOR_KEY, &encode_floor(101))
+            .unwrap();
         let mut reopened = open_on(&backend, 200);
         assert_eq!(reopened.pending_deletes(), 1);
         // The same invoker and nonce, past the old horizon: accepted again.
@@ -806,8 +888,8 @@ mod tests {
     fn a_failure_between_the_rows_errs_on_the_side_of_having_charged() {
         let backend = Arc::new(FlakyBackend::new());
         let mut ledger = open_on(&backend, 100);
-        // The nonce row is written, the usage row is not.
-        backend.allow_puts(1);
+        // The floor row and the nonce row are written, the usage row is not.
+        backend.allow_puts(2);
         assert_eq!(
             ledger.charge(&decision(1, 1, 100, calls(1))),
             Err(DurableChargeError::Storage)
@@ -929,6 +1011,82 @@ mod tests {
             over.charge(&decision(1, 9, 201, calls(5))),
             Err(DurableChargeError::Charge(ChargeError::LedgerFull))
         );
+    }
+
+    #[test]
+    fn the_low_water_mark_is_durable_and_a_replay_after_a_clock_step_back_is_refused_across_a_reload() {
+        let backend = Arc::new(FlakyBackend::new());
+        let mut ledger = open_on(&backend, 1_000);
+        ledger
+            .charge(&decision(1, 1, 1_000, Limits::default()))
+            .unwrap();
+        // The clock runs on: the mark passes the first invocation's time and
+        // its nonce is forgotten, in memory and in the backend.
+        ledger
+            .charge(&decision(1, 2, 1_500, Limits::default()))
+            .unwrap();
+        assert!(!ledger.nonce_seen(&INVOKER, &[1u8; 16]));
+        assert_eq!(ledger.low_water(), 1_440);
+        assert_eq!(rows(&backend).0, 1);
+        // The clock steps back to the first invocation's time: refused.
+        assert_eq!(
+            ledger.charge(&decision(1, 1, 1_000, Limits::default())),
+            Err(DurableChargeError::Charge(ChargeError::NonceReplayed))
+        );
+        assert_eq!(ledger.low_water(), 1_440);
+        drop(ledger);
+
+        // A restart with the clock still back at 1000: the mark is read back
+        // and the forgotten nonce is still refused.
+        let mut reopened = open_on(&backend, 1_000);
+        assert_eq!(reopened.low_water(), 1_440);
+        assert!(!reopened.nonce_seen(&INVOKER, &[1u8; 16]));
+        assert_eq!(
+            reopened.charge(&decision(1, 1, 1_000, Limits::default())),
+            Err(DurableChargeError::Charge(ChargeError::NonceReplayed))
+        );
+        assert_eq!(rows(&backend).0, 1);
+        // Past the mark again, a new invocation is accepted.
+        reopened
+            .charge(&decision(1, 3, 1_501, Limits::default()))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_of_the_mark_refuses_the_charge_and_keeps_the_nonce_rows() {
+        let backend = Arc::new(FlakyBackend::new());
+        let mut ledger = open_on(&backend, 100);
+        ledger
+            .charge(&decision(1, 1, 100, Limits::default()))
+            .unwrap();
+        // The next charge raises the mark but cannot write it.
+        backend.allow_puts(0);
+        assert_eq!(
+            ledger.charge(&decision(1, 2, 500, Limits::default())),
+            Err(DurableChargeError::Storage)
+        );
+        backend.fail_deletes(false);
+        // The old nonce row is still in the backend: it is the only durable
+        // record of the nonce until the mark is.
+        assert_eq!(ledger.prune(100), 0);
+        assert_eq!(rows(&backend).0, 1);
+        drop(ledger);
+        let reopened = open_on(&backend, 500);
+        assert!(reopened.nonce_seen(&INVOKER, &[1u8; 16]));
+    }
+
+    #[test]
+    fn an_unreadable_floor_row_refuses_every_invocation() {
+        let backend = Arc::new(FlakyBackend::new());
+        backend.put(FLOOR_NAMESPACE, FLOOR_KEY, b"garbage").unwrap();
+        let mut ledger = open_on(&backend, 100);
+        assert!(ledger.open_report().floor_unreadable);
+        assert_eq!(ledger.low_water(), u64::MAX);
+        assert_eq!(
+            ledger.charge(&decision(1, 1, 100, Limits::default())),
+            Err(DurableChargeError::Charge(ChargeError::NonceReplayed))
+        );
+        assert_eq!(rows(&backend), (0, 0));
     }
 
     #[test]
