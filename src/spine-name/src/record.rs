@@ -9,9 +9,17 @@
 //!
 //! Records are signed by the `did:` key that names them, so verification needs
 //! no certificate authority — the name *is* the key.
+//!
+//! Two key types (spec 02-names.md 2.2, 3.4): ECDSA P-384 with SHA-384, the
+//! default for new names, and Ed25519, which existing names keep and which is
+//! verified as an explicit fallback with a diagnostic
+//! ([`NameRecord::cnsa_notice`]). The key type is fixed by the name, so the
+//! signed bytes (layout v2) are the same for both and an algorithm cannot be
+//! substituted without changing the name. All cryptography is IronCrypto's,
+//! through `spine-iron`.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use spine_iron::ed25519::{Signature, Signer, SigningKey, VerifyingKey};
 use std::collections::BTreeMap;
 
 use crate::link::Link;
@@ -105,7 +113,9 @@ pub struct NameRecord {
     /// Free-form metadata (title, description, protocol versions).
     #[serde(default)]
     pub meta: BTreeMap<String, String>,
-    /// Ed25519 signature over [`NameRecord::signing_bytes`].
+    /// Signature over [`NameRecord::signing_bytes`]: 64 bytes of Ed25519 for
+    /// an Ed25519 name, 96 bytes of ECDSA P-384 (`r || s`, low `s`) for a
+    /// P-384 name.
     #[serde(default, with = "sig_bytes")]
     pub signature: Vec<u8>,
 }
@@ -114,7 +124,7 @@ impl NameRecord {
     /// A new unsigned record for `name`. Returns an error unless `name` has a
     /// `did:` authority, since nothing else can produce a verifiable signature.
     pub fn new(name: SpineUri, seq: u64, published_at: u64) -> Result<Self, NameError> {
-        if !matches!(name.authority(), Authority::Did(_)) {
+        if !matches!(name.authority(), Authority::Did(_) | Authority::DidP384(_)) {
             return Err(NameError::NotSignable(name.to_string()));
         }
         Ok(Self {
@@ -215,6 +225,28 @@ impl NameRecord {
         record.published_at = now;
         record.ttl_secs = ttl_secs;
         record.sign(key)?;
+        Ok(record)
+    }
+
+    /// [`NameRecord::renewed`] for a P-384 name.
+    pub fn renewed_p384(
+        &self,
+        key: &spine_iron::p384::SigningKey,
+        now: u64,
+        ttl_secs: u32,
+    ) -> Result<Self, NameError> {
+        self.verify()?;
+        if self.is_tombstone() {
+            return Err(NameError::Revoked(self.name.to_string()));
+        }
+        let mut record = self.clone();
+        record.seq = record
+            .seq
+            .checked_add(1)
+            .ok_or(NameError::SequenceExhausted)?;
+        record.published_at = now;
+        record.ttl_secs = ttl_secs;
+        record.sign_p384(key)?;
         Ok(record)
     }
 
@@ -340,6 +372,10 @@ impl NameRecord {
     /// [`MAX_RECORD_TTL_SECS`] or a malformed tombstone: no honest signer
     /// produces a record every verifier will refuse.
     pub fn sign(&mut self, key: &SigningKey) -> Result<(), NameError> {
+        // An Ed25519 key is never the key of a P-384 name.
+        if self.name.p384_public_key().is_some() {
+            return Err(NameError::KeyMismatch);
+        }
         let expected = self
             .name
             .public_key()
@@ -353,6 +389,80 @@ impl NameRecord {
         Ok(())
     }
 
+    /// Sign with an ECDSA P-384 key: SHA-384, an RFC 6979 nonce, the low-`s`
+    /// form, 96 bytes. The name must be the P-384 `did:` name of `key`
+    /// (`KeyMismatch` otherwise, including for an Ed25519 name), and the
+    /// lifetime rules apply as for [`NameRecord::sign`]. A record carrying a
+    /// key-succession claim is refused (`NotSignable`): succession (spec 10)
+    /// is defined for Ed25519 names only.
+    pub fn sign_p384(&mut self, key: &spine_iron::p384::SigningKey) -> Result<(), NameError> {
+        let expected = match self.name.authority() {
+            Authority::DidP384(k) => *k,
+            Authority::Did(_) => return Err(NameError::KeyMismatch),
+            _ => return Err(NameError::NotSignable(self.name.to_string())),
+        };
+        if key.verifying_key().to_bytes() != expected {
+            return Err(NameError::KeyMismatch);
+        }
+        if self.meta.contains_key(crate::SUCCESSION_META_KEY) {
+            return Err(NameError::NotSignable(self.name.to_string()));
+        }
+        self.validate_lifetime()?;
+        let sig = key
+            .sign(&self.signing_bytes())
+            .map_err(|_| NameError::BadSignature)?;
+        self.signature = sig.to_vec();
+        Ok(())
+    }
+
+    /// Sign a P-384 name's record through a key provider: the IronKeys
+    /// interface (`spine_iron::keys::Signer`), so the key may live in an HSM,
+    /// a TPM or a key service as well as in memory
+    /// (`spine_iron::keys::software_p384`, the default). The same rules as
+    /// [`NameRecord::sign_p384`]; the provider's key must be the name's.
+    pub fn sign_with(&mut self, signer: &dyn spine_iron::keys::Signer) -> Result<(), NameError> {
+        let expected = match self.name.authority() {
+            Authority::DidP384(k) => *k,
+            Authority::Did(_) => return Err(NameError::KeyMismatch),
+            _ => return Err(NameError::NotSignable(self.name.to_string())),
+        };
+        if spine_iron::keys::p384_public_key(signer) != Some(expected) {
+            return Err(NameError::KeyMismatch);
+        }
+        if self.meta.contains_key(crate::SUCCESSION_META_KEY) {
+            return Err(NameError::NotSignable(self.name.to_string()));
+        }
+        self.validate_lifetime()?;
+        let sig = spine_iron::keys::sign_p384(signer, &self.signing_bytes())
+            .map_err(|e| NameError::KeyProvider(e.to_string()))?;
+        self.signature = sig.to_vec();
+        Ok(())
+    }
+
+    /// The signature algorithm of this record, fixed by its name.
+    pub fn signature_algorithm(&self) -> Option<spine_iron::SignatureAlgorithm> {
+        self.name.signature_algorithm()
+    }
+
+    /// The D6 diagnostic for a record that verified without CNSA: `Some` for
+    /// an Ed25519 record (accepted as the explicit fallback), `None` for a
+    /// P-384 record or a name that cannot carry a signature. Callers that
+    /// report a verification (the CLI, the agent client) print it.
+    pub fn cnsa_notice(&self) -> Option<spine_iron::CnsaNotice> {
+        match self.signature_algorithm()? {
+            spine_iron::SignatureAlgorithm::EcdsaP384Sha384 => None,
+            spine_iron::SignatureAlgorithm::Ed25519 => Some(spine_iron::CnsaNotice {
+                used: "name record signed with Ed25519".to_string(),
+                reason: "the name's key is Ed25519, which is classical and outside CNSA 2.0; \
+                         it is verified as an explicit fallback"
+                    .to_string(),
+                recommendation: "Publish under a P-384 name (`spine name create`, the default \
+                                 since 2026-12-03), whose records are ECDSA P-384 with SHA-384."
+                    .to_string(),
+            }),
+        }
+    }
+
     /// Verify the signature against the public key embedded in the name. No
     /// external trust anchor is consulted, and none is needed.
     ///
@@ -363,11 +473,33 @@ impl NameRecord {
     /// the bound on `published_at` does, and is made by
     /// [`NameRecord::validate`].
     pub fn verify(&self) -> Result<(), NameError> {
+        if let Authority::DidP384(key) = self.name.authority() {
+            return self.verify_p384(key);
+        }
         let pk_bytes = self
             .name
             .public_key()
             .ok_or_else(|| NameError::NotSignable(self.name.to_string()))?;
         self.verify_with(pk_bytes)
+    }
+
+    /// ECDSA P-384 verification against the name's key, then the lifetime
+    /// rules. `BadSignature` unless the signature is exactly 96 bytes, `r` and
+    /// `s` are canonical, non-zero and `s` is low, and it verifies over the
+    /// signed bytes with SHA-384. A record carrying a succession claim is
+    /// `NotSignable` (succession is Ed25519-only), never accepted.
+    fn verify_p384(&self, key: &[u8; 49]) -> Result<(), NameError> {
+        if self.meta.contains_key(crate::SUCCESSION_META_KEY) {
+            return Err(NameError::NotSignable(self.name.to_string()));
+        }
+        if self.signature.len() != spine_iron::p384::SIGNATURE_LENGTH {
+            return Err(NameError::BadSignature);
+        }
+        let vk =
+            spine_iron::p384::VerifyingKey::from_bytes(key).map_err(|_| NameError::BadSignature)?;
+        vk.verify(&self.signing_bytes(), &self.signature)
+            .map_err(|_| NameError::BadSignature)?;
+        self.validate_lifetime()
     }
 
     /// Verify the signature against `key` instead of the key in the name, then
@@ -593,7 +725,7 @@ impl NameRecord {
 mod tests {
     use super::*;
     use crate::link::{Link, Rel};
-    use ed25519_dalek::SigningKey;
+    use spine_iron::ed25519::SigningKey;
 
     fn keypair(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])

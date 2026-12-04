@@ -4,13 +4,13 @@
 mod common;
 
 use common::*;
-use sha2::{Digest, Sha256};
 use spine_authority::{
     Action, Broadening, Caveat, Chain, DecodeError, Effect, Grant, GrantBody, GrantSpec,
     IssueError, Limits, Malformation, ResourcePattern, GRANT_DOMAIN, GRANT_ID_DOMAIN,
     INVOCATION_DOMAIN, MAX_CHAIN_DEPTH, MAX_GRANT_BYTES,
 };
 use spine_cbor::CborError;
+use spine_iron::sha2::{Digest, Sha256};
 
 fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
     let mut out = Vec::new();
@@ -77,10 +77,10 @@ fn the_id_is_sha256_over_its_domain_and_the_whole_encoding() {
     let mut h = Sha256::new();
     h.update(GRANT_ID_DOMAIN);
     h.update(encoded.as_slice());
-    let expected: [u8; 32] = h.finalize().into();
+    let expected: [u8; 32] = h.finalize();
     assert_eq!(g.id().unwrap(), expected);
     // Domain separation: not the plain hash.
-    let plain: [u8; 32] = Sha256::digest(encoded.as_slice()).into();
+    let plain: [u8; 32] = Sha256::digest(encoded.as_slice());
     assert_ne!(g.id().unwrap(), plain);
     // Three different domains.
     assert_ne!(GRANT_DOMAIN, GRANT_ID_DOMAIN);
@@ -553,7 +553,7 @@ fn invocations_are_bounded_and_canonical() {
 // issuing
 // ---------------------------------------------------------------------------
 
-fn spec_from(b: &GrantBody, aud: &ed25519_dalek::SigningKey) -> GrantSpec {
+fn spec_from(b: &GrantBody, aud: &spine_iron::ed25519::SigningKey) -> GrantSpec {
     GrantSpec {
         aud: public(aud),
         role: b.role.clone(),

@@ -57,10 +57,10 @@
 
 use std::collections::BTreeMap;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use spine_cbor::CborError;
+use spine_iron::ed25519::{Signature, Signer, SigningKey, VerifyingKey};
+use spine_iron::sha2::{Digest, Sha256};
 
 use crate::grant::{Chain, DecodeError, GrantId, PublicKey};
 use crate::state::RevocationView;
@@ -182,7 +182,7 @@ impl Revocation {
         let mut hasher = Sha256::new();
         hasher.update(REVOCATION_ID_DOMAIN);
         hasher.update(encoded.as_slice());
-        let digest: [u8; 32] = hasher.finalize().into();
+        let digest: [u8; 32] = hasher.finalize();
         Ok(digest)
     }
 
@@ -338,7 +338,7 @@ pub fn feed_digest(ids: &[RevocationId]) -> [u8; 32] {
     for id in &sorted {
         hasher.update(id.as_slice());
     }
-    hasher.finalize().into()
+    hasher.finalize()
 }
 
 fn ids_of(revocations: &[Revocation]) -> Result<Vec<RevocationId>, CborError> {

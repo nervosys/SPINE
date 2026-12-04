@@ -338,6 +338,10 @@ pub struct TlsConfig {
     pub acme_email: String,
     /// Use ACME staging environment
     pub acme_staging: bool,
+    /// TLS profile: "default" (CNSA 2.0 first, post-quantum hybrid fallback)
+    /// or "cnsa2" (CNSA 2.0 only: SecP384r1MLKEM1024, AES-256-GCM, ECDSA
+    /// P-384 peers). See `spine_iron::tls`.
+    pub profile: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,6 +412,7 @@ impl Default for TlsConfig {
             acme_domains: Vec::new(),
             acme_email: String::new(),
             acme_staging: true,
+            profile: "default".to_string(),
         }
     }
 }

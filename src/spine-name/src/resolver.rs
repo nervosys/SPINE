@@ -620,7 +620,7 @@ impl Resolver for LocalResolver {
 mod tests {
     use super::*;
     use crate::record::Endpoint;
-    use ed25519_dalek::SigningKey;
+    use spine_iron::ed25519::SigningKey;
 
     fn signed(seed: u8, now: u64, ttl: u32, caps: &[&str], endpoints: usize) -> NameRecord {
         let key = SigningKey::from_bytes(&[seed; 32]);
@@ -652,8 +652,8 @@ mod tests {
         let mut over = NameRecord::new(name, 1, 1_000)
             .unwrap()
             .with_ttl(crate::MAX_RECORD_TTL_SECS + 1);
-        let sig: ed25519_dalek::Signature =
-            ed25519_dalek::Signer::sign(&key, &over.signing_bytes());
+        let sig: spine_iron::ed25519::Signature =
+            spine_iron::ed25519::Signer::sign(&key, &over.signing_bytes());
         over.signature = sig.to_bytes().to_vec();
         assert!(matches!(
             r.publish(over.clone()),

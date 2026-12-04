@@ -11,7 +11,6 @@
 
 use std::path::Path;
 
-use ed25519_dalek::SigningKey;
 use serde_json::Value;
 use spine_authority::{
     verify_encoded, Chain, ChargeError, Decision, Denial, Effect, FeedCheck, FeedError, FeedHead,
@@ -24,6 +23,7 @@ use spine_authority::{
     MAX_RECEIPT_BYTES, MAX_RESOURCES, MAX_REVOCATION_BYTES, MAX_ROLE_LEN, MAX_SEGMENT_LEN,
     RECEIPT_DOMAIN, REVOCATION_DOMAIN, REVOCATION_ID_DOMAIN,
 };
+use spine_iron::ed25519::SigningKey;
 
 fn load() -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))

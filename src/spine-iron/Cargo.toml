@@ -1,0 +1,47 @@
+[package]
+name = "spine-iron"
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+version.workspace = true
+readme = "README.md"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "SPINE's binding to the IronSecurity stack: IronCrypto hashes, Ed25519 and ECDSA P-384, the CNSA-first rustls profile over ic-rustls, and IronPKI certificates"
+
+[features]
+default = []
+# The rustls profiles (ic-rustls) and their diagnostics.
+tls = ["dep:rustls", "dep:ic-rustls", "dep:ic-mlkem", "dep:ironpki"]
+# Development certificates issued with IronPKI, and PEM through ic-pkix.
+pki = ["dep:ironpki", "dep:pki-core", "dep:pki-sig", "dep:pki-drbg", "dep:pki-pkix"]
+
+[dependencies]
+ic-core.workspace = true
+ic-hash.workspace = true
+ic-mac.workspace = true
+ic-kdf.workspace = true
+ic-ec.workspace = true
+ic-drbg.workspace = true
+ic-pkix.workspace = true
+# The IronKeys provider interface and IronCrypto's software provider.
+ic-sig.workspace = true
+ic-mlkem = { workspace = true, optional = true }
+ic-rustls = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+# IronPKI 0.5.0 is built on IronCrypto 0.4, so issuance speaks that version's
+# traits. Only bytes (DER, PKCS#8) cross between the two.
+ironpki = { workspace = true, optional = true }
+pki-core = { package = "ic-core", version = "0.4.0", optional = true, features = ["std"] }
+pki-sig = { package = "ic-sig", version = "0.4.0", optional = true, features = ["std"] }
+pki-drbg = { package = "ic-drbg", version = "0.4.0", optional = true, features = ["std"] }
+pki-pkix = { package = "ic-pkix", version = "0.4.0", optional = true, features = ["std"] }
+
+[[test]]
+name = "tls_profile"
+required-features = ["tls", "pki"]
+
+[[example]]
+name = "tls_probe"
+required-features = ["tls", "pki"]

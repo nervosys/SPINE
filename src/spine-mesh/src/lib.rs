@@ -3,8 +3,8 @@
 //! The production agent-mesh stack: Ed25519 agent identities ([`identity`]),
 //! the signed mesh envelope and node ([`mesh`]), the signed name-record layer
 //! ([`naming`]) and its mesh RPC ([`naming_mesh`]), and the authenticated TCP
-//! and WebSocket transports ([`mesh_tcp`], [`mesh_ws`]) and the QUIC transport
-//! ([`mesh_quic`]).
+//! and WebSocket transports ([`mesh_tcp`], [`mesh_ws`]) and, with the `quic`
+//! feature, the QUIC transport (`mesh_quic`).
 //!
 //! `spine-protocol` is used without its `research` feature, so no research
 //! crate is in this crate's dependency tree. `spine-agentic` re-exports
@@ -15,12 +15,13 @@
 #![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use spine_iron::sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub mod identity;
 pub mod logbook_store;
 pub mod mesh;
+#[cfg(feature = "quic")]
 pub mod mesh_quic;
 pub mod mesh_tcp;
 pub mod mesh_ws;

@@ -73,13 +73,12 @@
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use hkdf::Hkdf;
 use ml_kem::kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey};
 use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
 use rand::rngs::OsRng;
 use rand::{CryptoRng, RngCore};
-use sha2::{Digest, Sha256};
+use spine_iron::ed25519::{Signature, Signer, SigningKey, VerifyingKey};
+use spine_iron::sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Domain separator. Changing it makes old and new implementations refuse to
@@ -155,7 +154,7 @@ fn take_field<'a>(buf: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], Handsha
 fn transcript_hash(bytes: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(bytes);
-    h.finalize().into()
+    h.finalize()
 }
 
 fn verifying_key(bytes: &[u8]) -> Result<VerifyingKey, HandshakeError> {
@@ -442,11 +441,18 @@ impl Session {
         transcript.extend_from_slice(msg2);
         let salt = transcript_hash(&transcript);
 
-        let hk = Hkdf::<Sha256>::new(Some(&salt), shared);
+        // HKDF-SHA256 (RFC 5869) from IronCrypto. The salt is never empty and
+        // both outputs are 32 bytes, well inside RFC 5869's bound, so this
+        // cannot fail on its inputs; only IronCrypto's module error state
+        // (a failed self-test) makes it fail.
         let mut i2r = [0u8; 32];
         let mut r2i = [0u8; 32];
-        hk.expand(INFO_I2R, &mut i2r).expect("HKDF expand");
-        hk.expand(INFO_R2I, &mut r2i).expect("HKDF expand");
+        spine_iron::hkdf::sha256(
+            &salt,
+            shared,
+            &mut [(INFO_I2R, &mut i2r[..]), (INFO_R2I, &mut r2i[..])],
+        )
+        .expect("HKDF-SHA256 with a 32-byte salt and 32-byte outputs");
 
         let (tx_key, rx_key) = match role {
             Role::Initiator => (i2r, r2i),

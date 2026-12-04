@@ -9,8 +9,8 @@
 
 use std::path::Path;
 
-use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde_json::Value;
+use spine_iron::ed25519::{Signature, Signer, SigningKey};
 use spine_name::{
     base32, content_hash, detect_equivocation, record_authorised, resource_id, verify_resource,
     Authority, Current, NameError, NameKey, NameRecord, RecordAuthority, Rel, SpineUri, Succession,

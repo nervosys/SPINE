@@ -1907,7 +1907,7 @@ impl NameService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
+    use spine_iron::ed25519::SigningKey;
     use spine_name::Endpoint;
 
     fn record(seed: u8, seq: u64, now: u64, caps: &[&str]) -> NameRecord {

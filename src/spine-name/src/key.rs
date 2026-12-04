@@ -7,7 +7,7 @@
 //! monotonic progress and lookups converge in O(log n) hops.
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use spine_iron::sha2::{Digest, Sha256};
 use std::fmt;
 
 use crate::base32;
@@ -22,7 +22,7 @@ impl NameKey {
     pub fn of(bytes: &[u8]) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(bytes);
-        NameKey(hasher.finalize().into())
+        NameKey(hasher.finalize())
     }
 
     /// Wrap raw bytes that are already a key (e.g. an Ed25519 public key used

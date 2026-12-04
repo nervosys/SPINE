@@ -2367,7 +2367,7 @@ mod tests {
         let mut channel = good.clone();
         channel.channel = vec![7; 32];
         let message = crate::identify::signed_message(&t, &channel.channel, &channel.key);
-        channel.sig = ed25519_dalek::Signer::sign(&key, &message).to_bytes();
+        channel.sig = spine_iron::ed25519::Signer::sign(&key, &message).to_bytes();
 
         // The identity point as a key: a small-order key, refused by strict
         // verification.

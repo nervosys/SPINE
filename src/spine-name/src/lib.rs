@@ -37,7 +37,7 @@
 //! ## Example: publish a name, then resolve it
 //!
 //! ```
-//! use ed25519_dalek::SigningKey;
+//! use spine_iron::ed25519::SigningKey;
 //! use spine_name::{Endpoint, LocalResolver, NameRecord, Resolver, SpineUri};
 //!
 //! # tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -101,13 +101,13 @@ pub use succession::{
 };
 pub use uri::{Authority, SpineUri, SCHEME};
 
-use sha2::{Digest, Sha256};
+use spine_iron::sha2::{Digest, Sha256};
 
 /// SHA-256 over bytes — the hash behind `blob:` names and content validators.
 pub fn content_hash(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    hasher.finalize().into()
+    hasher.finalize()
 }
 
 /// Domain-separation prefix of a resource id. It is hashed first, so a resource
@@ -153,7 +153,7 @@ pub fn resource_id(content_type: &str, bytes: &[u8]) -> Result<[u8; 32], NameErr
     hasher.update(content_type.as_bytes());
     hasher.update((bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
-    Ok(hasher.finalize().into())
+    Ok(hasher.finalize())
 }
 
 /// Check that `content_type` and `bytes` are exactly what `id` commits to.
@@ -182,6 +182,12 @@ pub enum NameError {
 
     #[error("name storage failed: {0}")]
     Storage(String),
+
+    /// A key provider (`spine_iron::keys::Signer`) could not sign: a device
+    /// or service unreachable or refusing, or a key that does not sign ECDSA
+    /// P-384.
+    #[error("key provider failed: {0}")]
+    KeyProvider(String),
 
     #[error("name record store is full")]
     Capacity,
@@ -286,7 +292,7 @@ pub enum NameError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
+    use spine_iron::ed25519::SigningKey;
 
     #[test]
     fn content_hash_is_stable_and_distinguishing() {

@@ -788,11 +788,14 @@ fn check_ed25519_strict(v: &Value) -> Result<(), String> {
     let want = get(v, "strict")?
         .as_bool()
         .ok_or_else(|| "field \"strict\" is not a boolean".to_string())?;
-    let got = ed25519_dalek::VerifyingKey::from_bytes(&public)
+    let got = spine_iron::ed25519::VerifyingKey::from_bytes(&public)
         .ok()
         .is_some_and(|key| {
-            key.verify_strict(&message, &ed25519_dalek::Signature::from_bytes(&signature))
-                .is_ok()
+            key.verify_strict(
+                &message,
+                &spine_iron::ed25519::Signature::from_bytes(&signature),
+            )
+            .is_ok()
         });
     if got == want {
         Ok(())

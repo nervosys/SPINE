@@ -79,7 +79,11 @@ pub mod workflow;
 // The production mesh stack lives in `spine-mesh`; re-exported so the existing
 // `spine_agentic::mesh::..` and `spine_agentic::AgentId` paths keep resolving.
 pub use spine_mesh::AgentId;
-pub use spine_mesh::{identity, mesh, mesh_quic, mesh_tcp, mesh_ws, naming, naming_mesh};
+pub use spine_mesh::{identity, mesh, mesh_tcp, mesh_ws, naming, naming_mesh};
+// QUIC is opt-in in spine-mesh (quinn's rustls integration needs ring or
+// aws-lc-rs, which the default build does not link).
+#[cfg(feature = "quic")]
+pub use spine_mesh::mesh_quic;
 
 use dashmap::DashMap;
 use petgraph::graph::{DiGraph, NodeIndex};

@@ -10,7 +10,16 @@ license.workspace = true
 authors.workspace = true
 description = "The SPINE agent mesh: Ed25519 identities, signed envelopes, signed name records, and authenticated TCP/WebSocket transports"
 
+[features]
+default = []
+# The experimental mesh QUIC transport (`mesh_quic`). Off by default: quinn
+# links ring for its packet protection, so enabling this brings ring back
+# into the build. TODO: a quinn crypto adapter over ic-rustls's QUIC support
+# would remove that; until then QUIC stays opt-in.
+quic = ["dep:quinn", "dep:spine-protocol", "spine-protocol/quic", "spine-transport/quic"]
+
 [dependencies]
+spine-iron = { workspace = true }
 tracing = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -18,8 +27,6 @@ anyhow.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 rand.workspace = true
-sha2.workspace = true
-ed25519-dalek.workspace = true
 zeroize = { version = "1.8", features = ["derive"] }
 
 # Internal dependencies
@@ -28,13 +35,17 @@ spine-name = { path = "../spine-name", version = "2.0.2" }
 spine-session = { path = "../spine-session", version = "2.0.2" }
 spine-transport = { path = "../spine-transport", version = "2.0.2" }
 # Without the `research` feature: the wire types, codec and QUIC endpoint builder
-# only, so spine-mesh never reaches spine-neural or spine-crypto.
-spine-protocol = { path = "../spine-protocol", version = "2.0.2", default-features = false, features = ["quic"] }
+# only, so spine-mesh never reaches spine-neural or spine-crypto. Only
+# `mesh_quic` uses it, so it comes with the `quic` feature.
+spine-protocol = { path = "../spine-protocol", version = "2.0.2", default-features = false, optional = true }
 
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 dashmap.workspace = true
 futures = "0.3"
 async-trait = "0.1"
-quinn = "0.11"
+# Optional since 2026-12-03: quinn's rustls integration needs ring or
+# aws-lc-rs (quinn-proto gates it on them), so QUIC is not in the default
+# IronCrypto build. See the `quic` feature.
+quinn = { version = "0.11", optional = true }
 rustls.workspace = true

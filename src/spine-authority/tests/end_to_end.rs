@@ -4,12 +4,12 @@
 mod common;
 
 use common::*;
-use ed25519_dalek::SigningKey;
 use spine_authority::{
     verify, Action, Chain, ChargeError, Denial, Effect, FeedCheck, FeedError, FeedHead, Grant,
     GrantSpec, Limits, MemoryLedger, Receipt, ReceiptError, Revocation, RevocationBounds,
     RevocationFeed, UsageLedger,
 };
+use spine_iron::ed25519::SigningKey;
 
 fn calls(n: u64) -> Limits {
     Limits {

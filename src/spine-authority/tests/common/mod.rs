@@ -2,12 +2,12 @@
 //! helper.
 #![allow(dead_code)]
 
-use ed25519_dalek::SigningKey;
 use spine_authority::{
     Action, Caveat, Chain, Effect, Grant, GrantBody, GrantId, Invocation, InvocationBody, Limits,
     MemoryLedger, PublicKey, ResourceName, ResourcePattern, RevocationSet, VerifyContext,
     GRANT_VERSION, INVOCATION_VERSION,
 };
+use spine_iron::ed25519::SigningKey;
 use spine_name::SpineUri;
 
 /// The verifier's clock in the standard scenario.

@@ -1,6 +1,4 @@
-use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
-use rustls::ClientConfig;
 use rustls::RootCertStore;
 use spine_parser::UnifiedRepresentation;
 use spine_protocol::connection::Connection;
@@ -48,6 +46,9 @@ pub struct AgentClient<S> {
     /// When the handshake finished: `HELLO_ACK.time` plus the time since is
     /// the server's clock now, which is what an invocation is stamped with.
     connected_at: std::time::Instant,
+    /// What the TLS handshake negotiated, judged against CNSA 2.0, for a
+    /// connection made with [`AgentClient::connect_tls`]; `None` otherwise.
+    tls_report: Option<spine_iron::tls::TlsReport>,
 }
 
 impl AgentClient<TcpStream> {
@@ -124,21 +125,48 @@ impl AgentClient<TcpStream> {
 }
 
 impl AgentClient<tokio_rustls::client::TlsStream<TcpStream>> {
-    /// Connect to a SPINE server using TLS (optionally with mTLS)
+    /// Connect to a SPINE server using TLS (optionally with mTLS), in the
+    /// default TLS profile, client role: CNSA 2.0 first (SecP384r1MLKEM1024,
+    /// AES-256-GCM), the other post-quantum hybrids next, and classical P-384,
+    /// X25519 or P-256 (TLS 1.3, else TLS 1.2 ECDHE with an AEAD) only for a
+    /// server that offers no hybrid (`spine_iron::tls`, owner decision D5a).
+    /// [`AgentClient::tls_report`] says what was negotiated; a warning is
+    /// logged when CNSA 2.0 was not reached, and a classical connection is
+    /// reported as not quantum-safe.
     pub async fn connect_tls(
         addr: &str,
         domain: &str,
         ca_path: Option<&std::path::Path>,
         client_cert: Option<(&std::path::Path, &std::path::Path)>,
     ) -> anyhow::Result<Self> {
+        Self::connect_tls_with_profile(
+            addr,
+            domain,
+            ca_path,
+            client_cert,
+            spine_iron::tls::Profile::CnsaFirst,
+        )
+        .await
+    }
+
+    /// [`AgentClient::connect_tls`] in an explicit TLS profile.
+    /// `Profile::Cnsa2` refuses any server that does not offer
+    /// SecP384r1MLKEM1024, AES-256-GCM and an ECDSA P-384 certificate.
+    pub async fn connect_tls_with_profile(
+        addr: &str,
+        domain: &str,
+        ca_path: Option<&std::path::Path>,
+        client_cert: Option<(&std::path::Path, &std::path::Path)>,
+        profile: spine_iron::tls::Profile,
+    ) -> anyhow::Result<Self> {
+        use spine_iron::pem;
         let mut root_store = RootCertStore::empty();
 
         if let Some(ca) = ca_path {
-            let certs: Vec<_> = CertificateDer::pem_reader_iter(std::fs::File::open(ca)?)
-                .filter_map(Result::ok)
-                .collect();
-            for cert in certs {
-                root_store.add(cert)?;
+            // PEM through IronCrypto's ic-pkix; a section that does not
+            // parse is skipped, as before.
+            for der in pem::decode_all(pem::CERTIFICATE, &std::fs::read(ca)?) {
+                root_store.add(CertificateDer::from(der))?;
             }
         } else {
             // Fallback to system certs if no CA provided
@@ -158,26 +186,24 @@ impl AgentClient<tokio_rustls::client::TlsStream<TcpStream>> {
             }
         }
 
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = if let Some((cert_path, key_path)) = client_cert {
             let certs: Vec<CertificateDer<'static>> =
-                CertificateDer::pem_reader_iter(std::fs::File::open(cert_path)?)
-                    .filter_map(Result::ok)
+                pem::decode_all(pem::CERTIFICATE, &std::fs::read(cert_path)?)
+                    .into_iter()
+                    .map(CertificateDer::from)
                     .collect();
 
-            let key: PrivateKeyDer<'static> =
-                PrivatePkcs8KeyDer::pem_reader_iter(std::fs::File::open(key_path)?)
-                    .find_map(Result::ok)
-                    .ok_or_else(|| anyhow::anyhow!("No key"))?
-                    .into();
+            let key: PrivateKeyDer<'static> = PrivatePkcs8KeyDer::from(
+                pem::decode_first(pem::PRIVATE_KEY, &std::fs::read(key_path)?)
+                    .ok_or_else(|| anyhow::anyhow!("No key"))?,
+            )
+            .into();
 
-            ClientConfig::builder_with_provider(provider.clone())
-                .with_safe_default_protocol_versions()?
+            spine_iron::tls::client_config_builder(profile)?
                 .with_root_certificates(root_store)
                 .with_client_auth_cert(certs, key)?
         } else {
-            ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()?
+            spine_iron::tls::client_config_builder(profile)?
                 .with_root_certificates(root_store)
                 .with_no_client_auth()
         };
@@ -195,7 +221,21 @@ impl AgentClient<tokio_rustls::client::TlsStream<TcpStream>> {
         .await
         .map_err(|_| anyhow::anyhow!("native TLS handshake deadline exceeded"))??;
 
-        Self::over(tls_stream).await
+        let report = spine_iron::tls::assess_connection(tls_stream.get_ref().1);
+        if report.notices.is_empty() {
+            tracing::info!(tls = %report.summary(), "TLS established");
+        } else {
+            tracing::warn!(tls = %report.summary(), "TLS established without CNSA 2.0");
+        }
+        let mut client = Self::over(tls_stream).await?;
+        client.tls_report = Some(report);
+        Ok(client)
+    }
+
+    /// What the TLS handshake negotiated and whether it reached CNSA 2.0,
+    /// with a reason and a recommendation for each shortfall.
+    pub fn tls_report(&self) -> Option<&spine_iron::tls::TlsReport> {
+        self.tls_report.as_ref()
     }
 
     /// Connect to a SPINE server over TLS with automatic retry and exponential backoff.
@@ -258,6 +298,7 @@ where
             conn,
             ping_counter: 0,
             connected_at: std::time::Instant::now(),
+            tls_report: None,
         })
     }
 
@@ -277,6 +318,7 @@ where
             conn,
             ping_counter: 0,
             connected_at: std::time::Instant::now(),
+            tls_report: None,
         })
     }
 

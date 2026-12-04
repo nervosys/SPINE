@@ -19,6 +19,7 @@ default = []
 research = ["dep:spine-agentic"]
 
 [dependencies]
+spine-iron = { workspace = true, features = ["tls"] }
 spine-name = { path = "../spine-name", version = "2.0.2" }
 spine-authority = { path = "../spine-authority", version = "2.0.2" }
 spine-protocol = { path = "../spine-protocol", version = "2.0.2", default-features = false }

@@ -1,8 +1,8 @@
 //! Namespace commands use signed records; renewal keys remain on the owner's machine.
 use anyhow::{ensure, Context, Result};
 use clap::Subcommand;
-use ed25519_dalek::SigningKey;
 use spine_agent::AgentClient;
+use spine_iron::ed25519::SigningKey;
 use spine_name::{
     authorise_record, log_inception_key, log_within_bounds, publication_value, resource_id,
     Current, Endpoint, NameRecord, SpineUri, SuccessionLog, SuccessionState, MAX_RECORD_TTL_SECS,
@@ -13,14 +13,128 @@ use std::{
 };
 use tokio::net::TcpStream;
 
+/// The key type of a name's owner key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum KeyAlgorithm {
+    /// ECDSA P-384 with SHA-384: the default.
+    P384,
+    /// Ed25519: classical, verified as an explicit fallback.
+    Ed25519,
+}
+
+/// A name's owner key, of either type.
+enum OwnerKey {
+    P384(spine_iron::p384::SigningKey),
+    Ed25519(SigningKey),
+}
+
+impl OwnerKey {
+    fn uri(&self) -> SpineUri {
+        match self {
+            OwnerKey::P384(k) => SpineUri::did_p384(k.verifying_key().to_bytes()),
+            OwnerKey::Ed25519(k) => SpineUri::did(k.verifying_key().to_bytes()),
+        }
+    }
+
+    fn sign(&self, record: &mut NameRecord) -> Result<()> {
+        match self {
+            // Through the IronKeys provider interface, with the software
+            // provider: the same bytes as `sign_p384`, and the seam where a
+            // device or service key would plug in.
+            OwnerKey::P384(k) => record.sign_with(&spine_iron::keys::software_p384(k)?)?,
+            OwnerKey::Ed25519(k) => record.sign(k)?,
+        }
+        Ok(())
+    }
+
+    fn renew(&self, record: &NameRecord, now: u64, ttl: u32) -> Result<NameRecord> {
+        Ok(match self {
+            OwnerKey::P384(k) => record.renewed_p384(k, now, ttl)?,
+            OwnerKey::Ed25519(k) => record.renewed(k, now, ttl)?,
+        })
+    }
+
+    /// The Ed25519 key, for what is defined only for Ed25519 names (key
+    /// succession, signed deletion).
+    fn ed25519(self, what: &str) -> Result<SigningKey> {
+        match self {
+            OwnerKey::Ed25519(k) => Ok(k),
+            OwnerKey::P384(_) => anyhow::bail!("{what} is defined for Ed25519 names only"),
+        }
+    }
+}
+
+/// Write a new owner key of `algorithm` to `path` (mode 0600 on Unix).
+fn new_owner_key(path: &Path, algorithm: KeyAlgorithm) -> Result<()> {
+    match algorithm {
+        KeyAlgorithm::P384 => {
+            let key = spine_iron::p384::SigningKey::generate()?;
+            create_file(path, hex(&key.to_bytes()[..]).as_bytes(), true)
+        }
+        KeyAlgorithm::Ed25519 => {
+            let seed = spine_iron::rng::secret_array::<32>()?;
+            create_file(path, hex(&seed[..]).as_bytes(), true)
+        }
+    }
+}
+
+/// Read an owner key file: 96 hexadecimal characters are a P-384 scalar, 64
+/// an Ed25519 seed. The decoded P-384 scalar is wiped when this returns; the
+/// file text is not (as with [`read_key`]).
+fn read_owner_key(path: &Path) -> Result<OwnerKey> {
+    let text = std::fs::read_to_string(path)?;
+    let value = text.trim();
+    match value.len() {
+        64 => Ok(OwnerKey::Ed25519(read_key(path)?)),
+        96 => {
+            let mut scalar = spine_iron::Zeroizing::new([0u8; 48]);
+            decode_hex(value, &mut scalar[..])?;
+            Ok(OwnerKey::P384(
+                spine_iron::p384::SigningKey::from_bytes(&scalar)
+                    .map_err(|_| anyhow::anyhow!("not a P-384 private key"))?,
+            ))
+        }
+        _ => anyhow::bail!("key must be 96 (P-384) or 64 (Ed25519) hexadecimal characters"),
+    }
+}
+
+fn decode_hex(value: &str, out: &mut [u8]) -> Result<()> {
+    ensure!(value.len() == out.len() * 2, "invalid key encoding");
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(
+            value
+                .get(i * 2..i * 2 + 2)
+                .context("invalid key encoding")?,
+            16,
+        )?;
+    }
+    Ok(())
+}
+
+/// The D6 note for a record verified as the Ed25519 fallback, on stderr.
+fn note_fallback(record: &NameRecord) {
+    if let Some(notice) = record.cnsa_notice() {
+        eprintln!("note: {notice}");
+    }
+}
+
 #[derive(Subcommand)]
 pub enum NameAction {
     /// Inspect local identity, mesh peers, and namespace connectivity
     Status,
-    /// Make a signed record and an owner key if the key path does not exist
+    /// Make a signed record and an owner key if the key path does not exist.
+    ///
+    /// A new key is ECDSA P-384 (records signed with SHA-384), the default
+    /// since 2026-12-03; `--algorithm ed25519` makes an Ed25519 key instead.
+    /// An existing key file keeps its type: 96 hexadecimal characters are a
+    /// P-384 scalar, 64 an Ed25519 seed.
     Create {
         #[arg(long)]
         key: PathBuf,
+        /// Key type for a new key: `p384` (default, follows CNSA) or
+        /// `ed25519` (classical, outside CNSA 2.0; needed for key succession).
+        #[arg(long, value_enum)]
+        algorithm: Option<KeyAlgorithm>,
         #[arg(long)]
         output: PathBuf,
         #[arg(long)]
@@ -190,6 +304,7 @@ fn read_record(path: &Path, state: Option<&SuccessionState>) -> Result<NameRecor
         Some(state) => authorise_record(&record, Some(state))?,
         None => spine_agent::resources::authorise_without_log(&record)?,
     }
+    note_fallback(&record);
     Ok(record)
 }
 
@@ -224,8 +339,9 @@ fn key_or_new(path: &Path) -> Result<(SigningKey, Option<String>)> {
     if path.exists() {
         return Ok((read_key(path)?, None));
     }
-    let seed: [u8; 32] = rand::random();
-    Ok((SigningKey::from_bytes(&seed), Some(hex(&seed))))
+    // From IronCrypto's OS-seeded DRBG, never raw OS bytes.
+    let seed = spine_iron::rng::secret_array::<32>()?;
+    Ok((SigningKey::from_bytes(&seed), Some(hex(&seed[..]))))
 }
 
 /// The state of a log as the lines `rotate`, `retire` and `verify` print.
@@ -247,6 +363,11 @@ fn print_state(state: &SuccessionState) {
 fn read_key(path: &Path) -> Result<SigningKey> {
     let value = std::fs::read_to_string(path)?;
     let value = value.trim();
+    ensure!(
+        value.len() != 96,
+        "this is a P-384 key; this command is defined for Ed25519 names only \
+         (key succession and signed deletion have no P-384 form yet)"
+    );
     ensure!(value.len() == 64, "key must be 64 hexadecimal characters");
     let mut seed = [0; 32];
     for (i, byte) in seed.iter_mut().enumerate() {
@@ -279,6 +400,7 @@ fn create_file(path: &Path, bytes: &[u8], secret: bool) -> Result<()> {
 pub async fn run(addr: String, action: NameAction) -> Result<()> {
     if let NameAction::Create {
         key,
+        algorithm,
         output,
         endpoint,
         path,
@@ -299,18 +421,31 @@ pub async fn run(addr: String, action: NameAction) -> Result<()> {
             // A rotated name's current key came from `rotate`; a new one here
             // would simply not be its key.
             ensure!(key.exists(), "the current key file does not exist");
+            ensure!(
+                algorithm != Some(KeyAlgorithm::P384),
+                "key succession is defined for Ed25519 names only"
+            );
         } else if !key.exists() {
-            let seed: [u8; 32] = rand::random();
-            create_file(&key, hex(&seed).as_bytes(), true)?;
+            new_owner_key(&key, algorithm.unwrap_or(KeyAlgorithm::P384))?;
         }
-        let signing = read_key(&key)?;
+        let owner = read_owner_key(&key)?;
+        let actual = match owner {
+            OwnerKey::P384(_) => KeyAlgorithm::P384,
+            OwnerKey::Ed25519(_) => KeyAlgorithm::Ed25519,
+        };
+        ensure!(
+            algorithm.is_none_or(|a| a == actual),
+            "{} holds a {actual:?} key, not the {:?} key --algorithm asked for",
+            key.display(),
+            algorithm.unwrap_or(actual)
+        );
         // The name is always the inception key's: after a rotation that is not
         // the key that signs.
-        let authority = match &logged {
-            Some((_, state)) => *state.inception_key(),
-            None => signing.verifying_key().to_bytes(),
+        let name = match &logged {
+            Some((_, state)) => SpineUri::did(*state.inception_key()),
+            None => owner.uri(),
         };
-        let mut record = NameRecord::new(SpineUri::did(authority).with_path(&path), 1, now()?)?
+        let mut record = NameRecord::new(name.with_path(&path), 1, now()?)?
             .with_ttl(ttl)
             .with_endpoint(Endpoint::new("tcp", endpoint));
         for term in capability {
@@ -321,11 +456,12 @@ pub async fn run(addr: String, action: NameAction) -> Result<()> {
                 record.with_content_hash(resource_id(&content_type, &std::fs::read(resource)?)?);
         }
         match &logged {
-            Some((_, state)) => record.sign_current(&signing, state)?,
-            None => record.sign(&signing)?,
+            Some((_, state)) => record.sign_current(&owner.ed25519("key succession")?, state)?,
+            None => owner.sign(&mut record)?,
         }
         create_file(&output, &serde_json::to_vec_pretty(&record)?, false)?;
         println!("{}", record.name);
+        note_fallback(&record);
         return Ok(());
     }
     if let NameAction::Rotate {
@@ -437,13 +573,13 @@ pub async fn run(addr: String, action: NameAction) -> Result<()> {
             .seq
             .checked_add(1)
             .context("record sequence is exhausted")?;
-        let signing = read_key(&key)?;
+        let owner = read_owner_key(&key)?;
         let mut tombstone = NameRecord::tombstone(current.name.clone(), seq, now()?)?;
         // A tombstone of a rotated name is signed by the current key and carries
         // no head claim (its shape is exact); it travels with the log.
         match &logged {
-            Some((_, state)) => tombstone.sign_current(&signing, state)?,
-            None => tombstone.sign(&signing)?,
+            Some((_, state)) => tombstone.sign_current(&owner.ed25519("key succession")?, state)?,
+            None => owner.sign(&mut tombstone)?,
         }
         create_file(&output, &serde_json::to_vec_pretty(&tombstone)?, false)?;
         println!("{}", tombstone.name);
@@ -460,6 +596,9 @@ pub async fn run(addr: String, action: NameAction) -> Result<()> {
             // missing one, and evidence that does not verify fails the command.
             let verified = spine_agent::names::verify_resolution(&name, answer.clone())?;
             eprintln!("verified: {}", verified.outcome());
+            if let Some(notice) = verified.cnsa_notice() {
+                eprintln!("note: {notice}");
+            }
             serde_json::to_value(answer)?
         }
         NameAction::Providers { capability } => client.find_providers(&capability, None).await?,
@@ -485,10 +624,15 @@ pub async fn run(addr: String, action: NameAction) -> Result<()> {
             );
             let logged = read_optional_log(log.as_deref())?;
             let current = read_record(&record, logged.as_ref().map(|(_, state)| state))?;
-            let signing = read_key(&key)?;
+            let owner = read_owner_key(&key)?;
             let renewed = match &logged {
-                Some((_, state)) => current.renewed_current(&signing, state, now()?, ttl)?,
-                None => current.renewed(&signing, now()?, ttl)?,
+                Some((_, state)) => current.renewed_current(
+                    &owner.ed25519("key succession")?,
+                    state,
+                    now()?,
+                    ttl,
+                )?,
+                None => owner.renew(&current, now()?, ttl)?,
             };
             // Save before publishing so a network failure cannot lose the new
             // sequence. The saved record can be re-published idempotently.

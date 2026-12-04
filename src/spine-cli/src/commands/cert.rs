@@ -3,8 +3,6 @@
 use anyhow::Result;
 use colored::Colorize;
 use std::path::PathBuf;
-use tokio_rustls::rustls::pki_types::pem::PemObject;
-use tokio_rustls::rustls::pki_types::CertificateDer;
 
 use crate::CertAction;
 
@@ -44,8 +42,10 @@ async fn generate(output: PathBuf) -> Result<()> {
 }
 
 async fn info(path: PathBuf) -> Result<()> {
+    use spine_iron::tls::PeerKey;
     let pem_data = std::fs::read(&path)?;
-    let certs: Vec<_> = CertificateDer::pem_slice_iter(&pem_data).collect();
+    // PEM through IronCrypto's ic-pkix; the key algorithm through IronPKI.
+    let certs = spine_iron::pem::decode_all(spine_iron::pem::CERTIFICATE, &pem_data);
 
     if certs.is_empty() {
         eprintln!(
@@ -56,25 +56,21 @@ async fn info(path: PathBuf) -> Result<()> {
         return Ok(());
     }
 
-    for (i, cert_result) in certs.iter().enumerate() {
-        match cert_result {
-            Ok(cert) => {
-                eprintln!(
-                    "{} Certificate {} ({} bytes DER)",
-                    "▸".green().bold(),
-                    i + 1,
-                    cert.as_ref().len()
-                );
-            }
-            Err(e) => {
-                eprintln!(
-                    "{} Certificate {} parse error: {}",
-                    "✗".red().bold(),
-                    i + 1,
-                    e
-                );
-            }
-        }
+    for (i, der) in certs.iter().enumerate() {
+        let key = match spine_iron::tls::peer_key_of(der) {
+            PeerKey::EcdsaP384 => "ECDSA P-384 (the CNSA profile's key)".to_string(),
+            PeerKey::Classical(id) => format!(
+                "{id}: not ECDSA P-384; TLS profile `cnsa2` refuses it, `spine cert generate` issues P-384"
+            ),
+            PeerKey::Unreadable => "unreadable certificate".to_string(),
+        };
+        eprintln!(
+            "{} Certificate {} ({} bytes DER), key {}",
+            "▸".green().bold(),
+            i + 1,
+            der.len(),
+            key
+        );
     }
 
     Ok(())

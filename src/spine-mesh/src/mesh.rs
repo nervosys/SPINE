@@ -1575,7 +1575,7 @@ mod tests {
     // ───────────────── Envelope signature v3 (deterministic CBOR) ─────────────────
 
     fn name_record() -> spine_name::NameRecord {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let key = spine_iron::ed25519::SigningKey::from_bytes(&[9u8; 32]);
         let name = spine_name::SpineUri::did(key.verifying_key().to_bytes());
         let mut rec = spine_name::NameRecord::new(name, 3, 1_700_000_000)
             .unwrap()
@@ -1607,9 +1607,9 @@ mod tests {
     /// A succession log for the name of [`name_record`]: its inception key
     /// rotates once.
     fn name_log() -> spine_name::SuccessionLog {
-        let inception = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
-        let reveal = ed25519_dalek::SigningKey::from_bytes(&[10u8; 32]);
-        let next = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let inception = spine_iron::ed25519::SigningKey::from_bytes(&[9u8; 32]);
+        let reveal = spine_iron::ed25519::SigningKey::from_bytes(&[10u8; 32]);
+        let next = spine_iron::ed25519::SigningKey::from_bytes(&[11u8; 32]);
         spine_name::SuccessionLog::default()
             .rotated(
                 &inception.verifying_key().to_bytes(),
@@ -2019,8 +2019,8 @@ mod tests {
     #[test]
     fn announcing_a_rotated_record_needs_its_log() {
         let node = MeshNode::new(test_identity("v3-ann"), test_config());
-        let inception = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
-        let reveal = ed25519_dalek::SigningKey::from_bytes(&[10u8; 32]);
+        let inception = spine_iron::ed25519::SigningKey::from_bytes(&[9u8; 32]);
+        let reveal = spine_iron::ed25519::SigningKey::from_bytes(&[10u8; 32]);
         let log = name_log();
         let state = log.verify(&inception.verifying_key().to_bytes()).unwrap();
         let mut rec = spine_name::NameRecord::new(

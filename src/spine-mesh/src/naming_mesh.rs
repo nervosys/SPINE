@@ -1770,7 +1770,7 @@ mod tests {
     use super::*;
     use crate::identity::SigningIdentity;
     use crate::mesh::MeshConfig;
-    use ed25519_dalek::SigningKey;
+    use spine_iron::ed25519::SigningKey;
     use spine_name::Endpoint;
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
@@ -2841,8 +2841,8 @@ mod tests {
         let mut over = NameRecord::new(name.clone(), 1, NOW)
             .unwrap()
             .with_ttl(spine_name::MAX_RECORD_TTL_SECS + 1);
-        let sig: ed25519_dalek::Signature =
-            ed25519_dalek::Signer::sign(&key, &over.signing_bytes());
+        let sig: spine_iron::ed25519::Signature =
+            spine_iron::ed25519::Signer::sign(&key, &over.signing_bytes());
         over.signature = sig.to_bytes().to_vec();
         let mut ahead =
             NameRecord::new(name, 1, NOW + spine_name::MAX_CLOCK_SKEW_SECS + 1).unwrap();

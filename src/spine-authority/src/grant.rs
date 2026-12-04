@@ -37,10 +37,10 @@
 //! value it decodes to: non-deterministic CBOR, an unknown or missing field, a
 //! number where bytes belong, and inputs over the bounds below.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha256};
 use spine_cbor::CborError;
+use spine_iron::ed25519::{Signature, Signer, SigningKey, VerifyingKey};
+use spine_iron::sha2::{Digest, Sha256};
 
 use crate::attenuation::{body_is_attenuation_of, Broadening};
 use crate::scope::ResourcePattern;
@@ -517,7 +517,7 @@ impl Grant {
         let mut hasher = Sha256::new();
         hasher.update(GRANT_ID_DOMAIN);
         hasher.update(encoded.as_slice());
-        let digest: [u8; 32] = hasher.finalize().into();
+        let digest: [u8; 32] = hasher.finalize();
         Ok(digest)
     }
 

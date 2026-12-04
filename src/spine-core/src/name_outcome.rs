@@ -233,7 +233,7 @@ pub fn from_mesh(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
+    use spine_iron::ed25519::SigningKey;
     use spine_name::{Endpoint, Resolver, SuccessionState};
 
     const NOW: u64 = 1_700_000_000;

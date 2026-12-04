@@ -23,6 +23,7 @@ members = [
     "src/spine-name",
     "src/spine-authority",
     "src/spine-web",
+    "src/spine-iron",
 ]
 exclude = ["src/spine-python", "src/spine-js", "research"]
 resolver = "2"
@@ -74,11 +75,46 @@ thiserror = "1.0"
 log = "0.4"
 env_logger = "0.11"
 reqwest = { version = "0.12", features = ["json"] }
-wasmtime = "36"
+# Without wasmtime's `cache` feature, whose on-disk compilation cache
+# (wasmtime-internal-cache) hashes with RustCrypto's sha2. SPINE never
+# enabled that cache (no `Config::cache`), so nothing is lost; the rest of
+# wasmtime's defaults are listed as they were.
+wasmtime = { version = "36", default-features = false, features = [
+    "async",
+    "gc",
+    "gc-drc",
+    "gc-null",
+    "wat",
+    "profiling",
+    "parallel-compilation",
+    "cranelift",
+    "pooling-allocator",
+    "demangle",
+    "addr2line",
+    "coredump",
+    "debug-builtins",
+    "runtime",
+    "component-model",
+    "threads",
+    "stack-switching",
+    "std",
+] }
 wat = "1"
 rand = "0.8"
-sha2 = "0.10"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+# Cryptography comes from IronCrypto (the IronSecurity stack), through
+# spine-iron. sha2 and ed25519-dalek were removed on 2026-12-03.
+ic-core = { version = "0.5.0", features = ["std"] }
+ic-hash = { version = "0.5.0", features = ["std"] }
+ic-mac = { version = "0.5.0", features = ["std"] }
+ic-kdf = { version = "0.5.0", features = ["std"] }
+ic-ec = { version = "0.5.0", features = ["std"] }
+ic-drbg = { version = "0.5.0", features = ["std"] }
+ic-pkix = { version = "0.5.0", features = ["std"] }
+ic-sig = { version = "0.5.0", features = ["std"] }
+ic-mlkem = { version = "0.5.0", features = ["std"] }
+ic-rustls = "0.5.0"
+ironpki = "0.5.0"
+spine-iron = { path = "src/spine-iron", version = "2.0.2" }
 tracing = "0.1"
 # Consolidated here on 2026-08-25. Eight crates had been declaring this
 # independently as "5", "5.5" and "6", so the lock carried 5.5.3 and 6.2.1
@@ -93,8 +129,10 @@ opentelemetry-otlp = { version = "0.31", features = ["grpc-tonic"] }
 opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
 prometheus = "0.14"
 lazy_static = "1.4"
-rustls = { version = "0.23", default-features = false, features = [
-    "ring",
-    "std",
-] }
-tokio-rustls = "0.26"
+# No crypto feature: the provider is IronCrypto's ic-rustls, so neither ring
+# nor aws-lc-rs is linked.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "logging"] }
+# Without tokio-rustls's default `aws_lc_rs` feature, which would turn on
+# rustls's AWS-LC provider; the TLS 1.2 code stays for the client's last
+# resort (spine_iron::tls, D5a).
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }

@@ -50,7 +50,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 
-use ed25519_dalek::SigningKey;
+use spine_iron::ed25519::SigningKey;
 use spine_session::handshake::{
     HandshakeError, Initiator, Responder, Session, MAX_HANDSHAKE_BYTES,
 };
@@ -1458,7 +1458,7 @@ mod tests {
     use crate::identity::SigningIdentity;
     use crate::mesh::{MeshConfig, MeshNode, MeshPayload};
     use crate::naming::ResolveQuery;
-    use ed25519_dalek::SigningKey;
+    use spine_iron::ed25519::SigningKey;
     use spine_name::{Endpoint, NameRecord, SpineUri};
     use std::time::Duration;
 
@@ -2309,7 +2309,7 @@ mod secure_tests {
     use super::*;
     use crate::identity::SigningIdentity;
     use crate::mesh::{MeshConfig, MeshNode};
-    use ed25519_dalek::SigningKey;
+    use spine_iron::ed25519::SigningKey;
     use spine_name::{Endpoint, NameRecord, SpineUri};
     use std::time::Duration;
 

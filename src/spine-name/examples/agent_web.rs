@@ -8,7 +8,7 @@
 //! seen, and walk the resulting graph — with no certificate authority, no
 //! registrar, and no central index anywhere in the path.
 
-use ed25519_dalek::SigningKey;
+use spine_iron::ed25519::SigningKey;
 use spine_name::{
     CrawlBudget, CrawlFrontier, Endpoint, Link, LocalResolver, NameRecord, Rel, Resolver, SpineUri,
 };

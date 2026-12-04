@@ -19,7 +19,7 @@
 //! - `Enforced`: Reject connections without valid SCTs from trusted logs
 
 use base64::Engine;
-use sha2::{Digest, Sha256};
+use spine_iron::sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -96,7 +96,7 @@ impl CtLog {
     pub fn new(name: &str, operator: &str, public_key_der: &[u8], url: &str) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(public_key_der);
-        let log_id: [u8; 32] = hasher.finalize().into();
+        let log_id: [u8; 32] = hasher.finalize();
 
         Self {
             name: name.to_string(),
@@ -469,7 +469,7 @@ impl CtPolicy {
     pub fn compute_log_id(public_key_der: &[u8]) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(public_key_der);
-        hasher.finalize().into()
+        hasher.finalize()
     }
 }
 

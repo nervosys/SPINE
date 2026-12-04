@@ -11,10 +11,12 @@ authors.workspace = true
 description = "Low-latency communication protocols for SPINE"
 
 [features]
-default = ["quic"]
+# `quic` is opt-in since 2026-12-03: quinn needs ring or aws-lc-rs.
+default = []
 quic = ["dep:quinn", "dep:rcgen", "dep:rustls-pki-types", "dep:webpki-roots"]
 
 [dependencies]
+spine-iron = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
@@ -32,8 +34,6 @@ rustls.workspace = true
 # Session identity (docs/spec/00-wire.md 6.6): the per-connection binding value,
 # the SHA-256 of the handshake bodies and the Ed25519 proof of IDENTIFY.
 rand.workspace = true
-sha2.workspace = true
-ed25519-dalek.workspace = true
 
 # QUIC transport (optional, for fallback/0-RTT connections)
 quinn = { version = "0.11", optional = true }

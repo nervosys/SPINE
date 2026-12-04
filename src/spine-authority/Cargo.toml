@@ -11,11 +11,10 @@ authors.workspace = true
 description = "SPINE authority layer, part one: signed capability grants, delegation chains with attenuation, and the eleven-step verification of docs/spec/03-authority.md (a pure library: no I/O, no clock)"
 
 [dependencies]
+spine-iron = { workspace = true }
 spine-name = { path = "../spine-name", version = "2.0.2" }
 spine-cbor = { path = "../spine-cbor", version = "2.0.2" }
 serde.workspace = true
-ed25519-dalek.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

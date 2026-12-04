@@ -20,9 +20,9 @@
 
 use crate::AgentId;
 use chrono::{DateTime, Utc};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use spine_iron::ed25519::{Signature, Signer, SigningKey, VerifyingKey};
+use spine_iron::sha2::{Digest, Sha256};
 
 /// Ed25519 seed length (32 bytes).
 const ED25519_SEED_LEN: usize = 32;
@@ -38,7 +38,7 @@ const ED25519_SIG_LEN: usize = 64;
 ///
 /// ## Memory safety
 ///
-/// `ed25519_dalek::SigningKey` derives `ZeroizeOnDrop` since v2.0, so
+/// `spine_iron::ed25519::SigningKey` derives `ZeroizeOnDrop` since v2.0, so
 /// the secret seed is zeroed when the inner key is dropped. The
 /// explicit `Drop` impl below also scrubs the cached public-key bytes
 /// — they are not a secret, but clearing them keeps the post-drop
@@ -67,10 +67,13 @@ impl std::fmt::Debug for Ed25519Keypair {
     }
 }
 impl Ed25519Keypair {
-    /// Generate a new random keypair using a CSPRNG.
+    /// Generate a new random keypair from IronCrypto's OS-seeded DRBG.
+    ///
+    /// Panics only if the operating system cannot seed the DRBG, which no
+    /// input can cause.
     pub fn generate() -> Self {
-        let mut csprng = rand::thread_rng();
-        let signing_key = SigningKey::generate(&mut csprng);
+        let signing_key =
+            SigningKey::generate().expect("operating system entropy for IronCrypto's DRBG");
         let cached_pub = signing_key.verifying_key().to_bytes();
         Self {
             signing_key,

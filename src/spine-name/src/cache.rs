@@ -277,7 +277,7 @@ impl ResolverCache {
 mod tests {
     use super::*;
     use crate::record::NameRecord;
-    use ed25519_dalek::SigningKey;
+    use spine_iron::ed25519::SigningKey;
 
     fn record(seed: u8, now: u64, ttl: u32) -> NameRecord {
         let key = SigningKey::from_bytes(&[seed; 32]);

@@ -54,6 +54,21 @@ pub async fn run(
             mode,
             latency
         );
+        if let Some(report) = client.tls_report() {
+            eprintln!(
+                "  {} {} {}",
+                report.protocol, report.key_exchange, report.cipher_suite
+            );
+            if report.notices.is_empty() {
+                eprintln!(
+                    "  {} CNSA 2.0 key establishment and cipher",
+                    "✓".green().bold()
+                );
+            }
+            for notice in &report.notices {
+                eprintln!("  {} {}", "⚠".yellow().bold(), notice);
+            }
+        }
         interactive_session_tls(&mut client).await
     } else {
         let mut client = AgentClient::<TcpStream>::connect(&addr).await?;

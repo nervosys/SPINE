@@ -1,8 +1,8 @@
 //! Bounded, content-addressed resource transfer. Resolution remains a separate
 //! operation; offsets allow callers to stop between chunks without an upload or
 //! download queue remaining active on the server.
-use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use spine_iron::ed25519::{Signature, Signer, VerifyingKey};
 
 pub use crate::identify::SigningKey;
 

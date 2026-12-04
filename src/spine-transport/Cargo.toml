@@ -11,7 +11,8 @@ authors.workspace = true
 description = "High-performance zero-copy transport layer for SPINE"
 
 [features]
-default = ["tcp", "quic"]
+# `quic` is opt-in since 2026-12-03: quinn needs ring or aws-lc-rs.
+default = ["tcp"]
 tcp = []
 quic = ["dep:quinn"]
 io-uring = ["dep:io-uring"]

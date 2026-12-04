@@ -557,8 +557,9 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Response {
 // ---------------------------------------------------------------------------
 
 /// Install the FIPS-shaped rustls `CryptoProvider` when the `fips`
-/// feature is enabled at compile time. With `fips` off this is a
-/// no-op and rustls keeps using the default `ring` backend.
+/// feature is enabled at compile time. That feature is an explicit opt-in
+/// that leaves IronCrypto for AWS-LC as rustls's process default; SPINE's own
+/// server configuration names IronCrypto's provider either way.
 ///
 /// The actual FIPS-validated module is provided by AWS-LC compiled
 /// with `AWS_LC_FIPS=1`; this function only wires the integration
@@ -582,8 +583,21 @@ fn install_fips_provider() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Without `fips`, install IronCrypto's provider in SPINE's default profile,
+/// server role (CNSA 2.0 first, post-quantum hybrid fallback, never
+/// classical-only; `spine_iron::tls`) as the process default, so a rustls
+/// configuration that names no provider still gets IronCrypto and fails
+/// closed. SPINE's own configurations name their provider and role
+/// explicitly anyway.
 #[cfg(not(feature = "fips"))]
 fn install_fips_provider() -> anyhow::Result<()> {
+    // Already installed (for instance by an embedding process) is not an
+    // error: SPINE's own configurations do not depend on the default.
+    let _ = spine_iron::tls::provider(
+        spine_iron::tls::Profile::CnsaFirst,
+        spine_iron::tls::Role::Server,
+    )
+    .install_default();
     Ok(())
 }
 

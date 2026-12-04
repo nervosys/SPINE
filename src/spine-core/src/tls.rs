@@ -1,8 +1,8 @@
-use std::fs::File;
+use spine_iron::pem;
+use spine_iron::tls::Profile;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
-use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{
     CertificateDer, CertificateRevocationListDer, PrivateKeyDer, PrivatePkcs8KeyDer,
 };
@@ -10,23 +10,24 @@ use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::{RootCertStore, ServerConfig};
 use tokio_rustls::TlsAcceptor;
 
+/// Read every certificate in a PEM file. PEM is decoded by IronCrypto's
+/// ic-pkix (through `spine_iron::pem`); a section that does not parse is
+/// skipped, as it always was.
 pub fn load_certs(path: &Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
-    let certfile = File::open(path)?;
-    // A section that does not parse is skipped, as it always was.
-    let certs = CertificateDer::pem_reader_iter(certfile)
-        .filter_map(Result::ok)
-        .collect();
-    Ok(certs)
+    let text = std::fs::read(path)?;
+    Ok(pem::decode_all(pem::CERTIFICATE, &text)
+        .into_iter()
+        .map(CertificateDer::from)
+        .collect())
 }
 
 pub fn load_private_key(path: &Path) -> anyhow::Result<PrivateKeyDer<'static>> {
-    let keyfile = File::open(path)?;
+    let text = std::fs::read(path)?;
     // Only PKCS#8 ("PRIVATE KEY") sections count, RSA and EC sections are
     // skipped, a section that does not parse is skipped, and the first key wins.
-    let key = PrivatePkcs8KeyDer::pem_reader_iter(keyfile)
-        .find_map(Result::ok)
+    let key = pem::decode_first(pem::PRIVATE_KEY, &text)
         .ok_or_else(|| anyhow::anyhow!("No private key found"))?;
-    Ok(key.into())
+    Ok(PrivatePkcs8KeyDer::from(key).into())
 }
 
 pub fn create_tls_acceptor(
@@ -66,12 +67,38 @@ pub fn configured_acceptor(cfg: &crate::config::TlsConfig) -> anyhow::Result<Opt
     } else {
         Some(Path::new(&cfg.crl_path))
     };
-    let config = build_server_config(Path::new(&cfg.cert_path), Path::new(&cfg.key_path), ca, crl)?;
+    let profile = Profile::parse(&cfg.profile).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown TLS profile {:?}: expected \"default\" or \"cnsa2\"",
+            cfg.profile
+        )
+    })?;
+    let config = build_server_config_for(
+        profile,
+        Path::new(&cfg.cert_path),
+        Path::new(&cfg.key_path),
+        ca,
+        crl,
+    )?;
     Ok(Some(TlsAcceptor::from(Arc::new(config))))
 }
 
-/// Build a rustls `ServerConfig` with optional mTLS and CRL.
+/// Build a rustls `ServerConfig` with optional mTLS and CRL, in the default
+/// TLS profile (CNSA 2.0 first, PQ hybrid fallback; see
+/// `spine_iron::tls`).
 pub fn build_server_config(
+    cert_path: &Path,
+    key_path: &Path,
+    ca_path: Option<&Path>,
+    crl_path: Option<&Path>,
+) -> anyhow::Result<ServerConfig> {
+    build_server_config_for(Profile::CnsaFirst, cert_path, key_path, ca_path, crl_path)
+}
+
+/// [`build_server_config`] in an explicit profile: `Profile::Cnsa2` offers
+/// and accepts only SecP384r1MLKEM1024, AES-256-GCM and ECDSA P-384.
+pub fn build_server_config_for(
+    profile: Profile,
     cert_path: &Path,
     key_path: &Path,
     ca_path: Option<&Path>,
@@ -80,9 +107,9 @@ pub fn build_server_config(
     let certs = load_certs(cert_path)?;
     let key = load_private_key(key_path)?;
 
-    // Dependency feature unification can enable both Ring and AWS-LC. Select
-    // the provider explicitly instead of relying on a process-global default.
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    // The provider is chosen explicitly, never a process-global default:
+    // IronCrypto's ic-rustls, with SPINE's profile selection.
+    let provider = spine_iron::tls::arc_provider(profile, spine_iron::tls::Role::Server);
     let config = if let Some(ca_path) = ca_path {
         let ca_certs = load_certs(ca_path)?;
         let mut roots = RootCertStore::empty();
@@ -95,8 +122,24 @@ pub fn build_server_config(
         if let Some(crl_path) = crl_path {
             let crl_data = std::fs::read(crl_path)?;
             let crls = if crl_data.starts_with(b"-----BEGIN") {
-                CertificateRevocationListDer::pem_slice_iter(&crl_data)
-                    .collect::<Result<Vec<_>, _>>()?
+                // Unlike certificates, a CRL block that does not decode is an
+                // error, as it was before: skipping it would quietly drop a
+                // revocation.
+                let decoded = pem::decode_all(pem::X509_CRL, &crl_data);
+                let blocks = crl_data
+                    .windows(b"-----BEGIN ".len())
+                    .filter(|w| *w == b"-----BEGIN ")
+                    .count();
+                if decoded.is_empty() || decoded.len() != blocks {
+                    anyhow::bail!(
+                        "CRL file {} has a PEM block that is not a valid X509 CRL",
+                        crl_path.display()
+                    );
+                }
+                decoded
+                    .into_iter()
+                    .map(CertificateRevocationListDer::from)
+                    .collect::<Vec<_>>()
             } else {
                 vec![CertificateRevocationListDer::from(crl_data)]
             };
@@ -108,12 +151,18 @@ pub fn build_server_config(
         }
         let client_auth = builder.build()?;
         ServerConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()?
+            .with_protocol_versions(spine_iron::tls::protocol_versions(
+                profile,
+                spine_iron::tls::Role::Server,
+            ))?
             .with_client_cert_verifier(client_auth)
             .with_single_cert(certs, key)?
     } else {
         ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
+            .with_protocol_versions(spine_iron::tls::protocol_versions(
+                profile,
+                spine_iron::tls::Role::Server,
+            ))?
             .with_no_client_auth()
             .with_single_cert(certs, key)?
     };
@@ -269,40 +318,67 @@ pub fn generate_self_signed(
     cert_out: &Path,
     key_out: &Path,
 ) -> anyhow::Result<()> {
-    let mut distinguished_name = rcgen::DistinguishedName::new();
-    distinguished_name.push(rcgen::DnType::CommonName, &params.cn);
-    distinguished_name.push(rcgen::DnType::OrganizationName, "SPINE");
-
-    let mut cert_params = rcgen::CertificateParams::new(params.sans.clone())?;
-    cert_params.distinguished_name = distinguished_name;
     anyhow::ensure!(
         params.validity_days > 0,
         "certificate validity must be positive"
     );
-    let now = SystemTime::now();
-    cert_params.not_before = (now - std::time::Duration::from_secs(300)).into();
-    cert_params.not_after =
-        (now + std::time::Duration::from_secs(u64::from(params.validity_days) * 86400)).into();
-
-    if params.is_ca {
-        cert_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        cert_params
-            .key_usages
-            .push(rcgen::KeyUsagePurpose::KeyCertSign);
-        cert_params.key_usages.push(rcgen::KeyUsagePurpose::CrlSign);
-    }
-
-    let key_pair = rcgen::KeyPair::generate()?;
-    let cert = cert_params.self_signed(&key_pair)?;
+    let (not_before, not_after) = validity(u64::from(params.validity_days))?;
+    let usage = if params.is_ca {
+        Vec::new()
+    } else {
+        vec![spine_iron::pki::Purpose::TlsServer]
+    };
+    // An ECDSA P-384 key, issued by IronPKI (D3: ECDSA P-384 is what SPINE
+    // generates while no post-quantum certificate format is released).
+    let issued = spine_iron::pki::self_signed(&spine_iron::pki::Request {
+        cn: params.cn.clone(),
+        sans: params.sans.clone(),
+        not_before,
+        not_after,
+        is_ca: params.is_ca,
+        usage,
+    })?;
 
     // Write PEM files
     if let Some(parent) = cert_out.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(cert_out, cert.pem())?;
-    std::fs::write(key_out, key_pair.serialize_pem())?;
+    std::fs::write(cert_out, &issued.cert_pem)?;
+    write_secret(key_out, &issued.key_pem)?;
 
     Ok(())
+}
+
+/// `(now - 300 s, now + days)`, in Unix seconds.
+fn validity(days: u64) -> anyhow::Result<(u64, u64)> {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|_| anyhow::anyhow!("system clock is before 1970"))?
+        .as_secs();
+    Ok((now.saturating_sub(300), now.saturating_add(days * 86400)))
+}
+
+/// Write a private key, readable by its owner only where the platform has
+/// such permissions.
+fn write_secret(path: &Path, pem: &str) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(pem.as_bytes())?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, pem)?;
+        Ok(())
+    }
 }
 
 /// Generate a CA + server certificate pair for development.
@@ -310,63 +386,41 @@ pub fn generate_self_signed(
 /// Creates:
 ///   - `dir/ca.pem` / `dir/ca-key.pem` — CA certificate
 ///   - `dir/cert.pem` / `dir/key.pem` — Server certificate signed by the CA
+///   - `dir/client-cert.pem` / `dir/client-key.pem` — client certificate
+///
+/// Every key is ECDSA P-384 and every certificate is issued by IronPKI, so a
+/// development deployment can run the `cnsa2` TLS profile end to end.
 pub fn generate_dev_certs(dir: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
 
-    // Generate CA
-    let mut ca_dn = rcgen::DistinguishedName::new();
-    ca_dn.push(rcgen::DnType::CommonName, "SPINE Dev CA");
-    ca_dn.push(rcgen::DnType::OrganizationName, "SPINE");
+    let (nb, ca_na) = validity(3650)?;
+    let ca = spine_iron::pki::DevCa::new("SPINE Dev CA", nb, ca_na)?;
+    std::fs::write(dir.join("ca.pem"), &ca.ca.cert_pem)?;
+    write_secret(&dir.join("ca-key.pem"), &ca.ca.key_pem)?;
 
-    let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new())?;
-    ca_params.distinguished_name = ca_dn;
-    ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    ca_params
-        .key_usages
-        .push(rcgen::KeyUsagePurpose::KeyCertSign);
-    ca_params.key_usages.push(rcgen::KeyUsagePurpose::CrlSign);
-    let now = SystemTime::now();
-    ca_params.not_before = (now - std::time::Duration::from_secs(300)).into();
-    ca_params.not_after = (now + std::time::Duration::from_secs(3650 * 86400)).into();
+    let (nb, na) = validity(365)?;
+    let server = ca.issue(&spine_iron::pki::Request {
+        cn: "spine-server".to_string(),
+        sans: vec!["localhost".to_string(), "127.0.0.1".to_string()],
+        not_before: nb,
+        not_after: na,
+        is_ca: false,
+        usage: vec![spine_iron::pki::Purpose::TlsServer],
+    })?;
+    std::fs::write(dir.join("cert.pem"), &server.cert_pem)?;
+    write_secret(&dir.join("key.pem"), &server.key_pem)?;
 
-    let ca_key = rcgen::KeyPair::generate()?;
-    let ca_cert = ca_params.self_signed(&ca_key)?;
-
-    std::fs::write(dir.join("ca.pem"), ca_cert.pem())?;
-    std::fs::write(dir.join("ca-key.pem"), ca_key.serialize_pem())?;
-
-    // Generate server cert signed by CA
-    let mut server_dn = rcgen::DistinguishedName::new();
-    server_dn.push(rcgen::DnType::CommonName, "spine-server");
-
-    let server_sans = vec!["localhost".to_string(), "127.0.0.1".to_string()];
-    let mut server_params = rcgen::CertificateParams::new(server_sans)?;
-    server_params.distinguished_name = server_dn;
-    let now = SystemTime::now();
-    server_params.not_before = (now - std::time::Duration::from_secs(300)).into();
-    server_params.not_after = (now + std::time::Duration::from_secs(365 * 86400)).into();
-
-    let server_key = rcgen::KeyPair::generate()?;
-    let server_cert = server_params.signed_by(&server_key, &ca_cert, &ca_key)?;
-
-    std::fs::write(dir.join("cert.pem"), server_cert.pem())?;
-    std::fs::write(dir.join("key.pem"), server_key.serialize_pem())?;
-
-    // Generate client cert signed by same CA (for mTLS testing)
-    let mut client_dn = rcgen::DistinguishedName::new();
-    client_dn.push(rcgen::DnType::CommonName, "spine-agent");
-
-    let mut client_params = rcgen::CertificateParams::new(Vec::<String>::new())?;
-    client_params.distinguished_name = client_dn;
-    let now = SystemTime::now();
-    client_params.not_before = (now - std::time::Duration::from_secs(300)).into();
-    client_params.not_after = (now + std::time::Duration::from_secs(365 * 86400)).into();
-
-    let client_key = rcgen::KeyPair::generate()?;
-    let client_cert = client_params.signed_by(&client_key, &ca_cert, &ca_key)?;
-
-    std::fs::write(dir.join("client-cert.pem"), client_cert.pem())?;
-    std::fs::write(dir.join("client-key.pem"), client_key.serialize_pem())?;
+    // Client cert signed by the same CA (for mTLS testing)
+    let client = ca.issue(&spine_iron::pki::Request {
+        cn: "spine-agent".to_string(),
+        sans: Vec::new(),
+        not_before: nb,
+        not_after: na,
+        is_ca: false,
+        usage: vec![spine_iron::pki::Purpose::TlsClient],
+    })?;
+    std::fs::write(dir.join("client-cert.pem"), &client.cert_pem)?;
+    write_secret(&dir.join("client-key.pem"), &client.key_pem)?;
 
     Ok(())
 }
@@ -425,17 +479,14 @@ impl AcmeCertManager {
 
     /// Get the certificate expiry time by reading the PEM and extracting Not After.
     ///
-    /// Returns `None` if the certificate can't be read or parsed.
+    /// Returns `None` if the certificate can't be read or parsed. PEM is
+    /// decoded by IronCrypto's ic-pkix and the certificate parsed by IronPKI.
     fn cert_expiry(&self) -> Option<SystemTime> {
         let cert_path = self.cert_dir.join("acme-cert.pem");
         let pem_data = std::fs::read(&cert_path).ok()?;
-        // Parse the first certificate from PEM
-        let cert_der = CertificateDer::pem_slice_iter(&pem_data).find_map(Result::ok)?;
-        // Use the cert to validate it exists; actual expiry parsed from x509 would need
-        // a dedicated parser. For simplicity, estimate from file modification time + 90 days.
-        let _ = cert_der;
-        let modified = std::fs::metadata(&cert_path).ok()?.modified().ok()?;
-        Some(modified + std::time::Duration::from_secs(90 * 86400))
+        let cert_der = pem::decode_first(pem::CERTIFICATE, &pem_data)?;
+        let not_after = spine_iron::pki::not_after(&cert_der)?;
+        Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(not_after))
     }
 
     /// Get the path where the ACME cert is stored.
@@ -489,7 +540,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn install_crypto_provider() {
-        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        // Nothing to install: every config here names IronCrypto's provider.
     }
 
     #[test]
@@ -602,6 +653,61 @@ mod tests {
         // mTLS config should have been built successfully with client cert verifier
         // In rustls 0.23, client auth is configured by passing a verifier at build time
         assert!(config.alpn_protocols.is_empty()); // just verify the config is valid
+    }
+
+    #[test]
+    fn a_pem_crl_block_that_does_not_decode_is_an_error() {
+        // Skipping it would drop a revocation without a word.
+        let dir = tempfile::tempdir().unwrap();
+        generate_dev_certs(dir.path()).unwrap();
+        let crl = dir.path().join("bad.crl");
+        std::fs::write(
+            &crl,
+            "-----BEGIN X509 CRL-----
+!!!!
+-----END X509 CRL-----
+",
+        )
+        .unwrap();
+        let error = build_server_config(
+            &dir.path().join("cert.pem"),
+            &dir.path().join("key.pem"),
+            Some(&dir.path().join("ca.pem")),
+            Some(&crl),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not a valid X509 CRL"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn dev_certificates_are_p384_and_the_default_server_is_pq_only() {
+        let dir = tempfile::tempdir().unwrap();
+        generate_dev_certs(dir.path()).unwrap();
+        for name in ["ca.pem", "cert.pem", "client-cert.pem"] {
+            let der = load_certs(&dir.path().join(name)).unwrap().remove(0);
+            assert_eq!(
+                spine_iron::tls::peer_key_of(der.as_ref()),
+                spine_iron::tls::PeerKey::EcdsaP384,
+                "{name}"
+            );
+        }
+        let config = build_server_config(
+            &dir.path().join("cert.pem"),
+            &dir.path().join("key.pem"),
+            None,
+            None,
+        )
+        .unwrap();
+        let groups: Vec<u16> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| u16::from(g.name()))
+            .collect();
+        assert_eq!(groups, vec![0x11ED, 0x11EC]);
     }
 
     #[test]

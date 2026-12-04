@@ -11,6 +11,7 @@ authors.workspace = true
 description = "Core engine for the SPINE bioinspired agentic browser"
 
 [dependencies]
+spine-iron = { workspace = true, features = ["tls", "pki"] }
 spine-authority = { path = "../spine-authority", version = "2.0.2" }
 spine-name = { path = "../spine-name", version = "2.0.2", features = ["storage"] }
 spine-storage = { path = "../spine-storage", version = "2.0.2" }
@@ -42,13 +43,10 @@ axum = "0.7"
 toml = "0.8"
 rustls.workspace = true
 tokio-rustls.workspace = true
-rcgen = "0.13"
-sha2 = "0.10"
 base64 = "0.22"
 futures = "0.3"
 async-trait = "0.1"
 tempfile = "3"
-ed25519-dalek.workspace = true
 zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
@@ -63,4 +61,4 @@ research = [
     "dep:spine-cluster",
     "dep:spine-human",
 ]
-quic = ["spine-protocol/quic"]
+quic = ["spine-protocol/quic", "spine-transport/quic"]

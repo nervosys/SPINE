@@ -24,7 +24,7 @@ use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
-use ed25519_dalek::SigningKey;
+use spine_iron::ed25519::SigningKey;
 use spine_transport::websocket::{
     WebSocketBridge, WebSocketClientStream, WebSocketServerBridge, WebSocketStream,
 };

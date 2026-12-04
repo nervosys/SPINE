@@ -10,12 +10,12 @@
 mod common;
 
 use common::*;
-use ed25519_dalek::SigningKey;
 use spine_authority::{
     verify, Action, Chain, Effect, Grant, GrantBody, GrantSpec, IssueError, LimitKind, Limits,
     MemoryLedger, ResourceName, ResourcePattern, RevocationSet, VerifyContext, GRANT_VERSION,
     INVOCATION_VERSION, MAX_CHAIN_DEPTH,
 };
+use spine_iron::ed25519::SigningKey;
 
 const ALPHABET: [&str; 3] = ["a", "b", "c"];
 const ALL_ACTIONS: [Action; 4] = [Action::Read, Action::Invoke, Action::Publish, Action::Admin];

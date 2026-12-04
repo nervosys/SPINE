@@ -1,6 +1,6 @@
 //! Acceptance test over separate core processes and real encrypted mesh sockets.
-use ed25519_dalek::SigningKey;
 use spine_agent::AgentClient;
+use spine_iron::ed25519::SigningKey;
 use spine_name::{
     content_hash, publication_value, resource_id, Endpoint, NameRecord, SpineUri, SuccessionLog,
     SUCCESSION_META_KEY,
@@ -1090,7 +1090,13 @@ async fn configured_mutual_tls_protects_tcp_and_websocket_origins() {
         TlsConnector,
     };
     tokio::time::timeout(Duration::from_secs(30), async {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        // The raw connectors below name no provider: give them IronCrypto's,
+        // in SPINE's default profile, client role.
+        let _ = spine_iron::tls::provider(
+            spine_iron::tls::Profile::CnsaFirst,
+            spine_iron::tls::Role::Client,
+        )
+        .install_default();
         let dir = tempfile::tempdir().unwrap();
         let certs = dir.path().join("certs");
         spine_core::tls::generate_dev_certs(&certs).unwrap();
@@ -1123,6 +1129,14 @@ async fn configured_mutual_tls_protects_tcp_and_websocket_origins() {
             Some((&certs.join("client-cert.pem"), &certs.join("client-key.pem"))),
         ).await.unwrap_or_else(|error| panic!("TLS origin failed: {error}; {}",
             std::fs::read_to_string(dir.path().join("server.log")).unwrap()));
+        // Both ends are IronCrypto in the default profile and the dev
+        // certificates are P-384, so the connection reaches CNSA 2.0 key
+        // establishment and cipher with nothing to report.
+        let report = agent.tls_report().expect("a TLS connection has a report").clone();
+        assert_eq!(report.key_exchange, "SecP384r1MLKEM1024", "{report:?}");
+        assert_eq!(report.cipher_suite, "TLS13_AES_256_GCM_SHA384", "{report:?}");
+        assert_eq!(report.peer_key, Some(spine_iron::tls::PeerKey::EcdsaP384));
+        assert!(report.cnsa2 && report.quantum_safe && report.notices.is_empty(), "{report:?}");
         assert_eq!(agent.capabilities().await.unwrap().capabilities.len(), 2);
         agent.ping().await.unwrap();
         drop(agent);

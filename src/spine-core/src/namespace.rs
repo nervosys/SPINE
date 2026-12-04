@@ -414,7 +414,7 @@ fn rotated_error(name: &str) -> anyhow::Error {
 /// A retired or compromised name has no admitted record and is never listed.
 pub fn plan_owned_renewals(
     names: &spine_name::LocalResolver,
-    signing: &ed25519_dalek::SigningKey,
+    signing: &spine_iron::ed25519::SigningKey,
     now: u64,
     window: u64,
 ) -> Result<RenewalPlan> {
@@ -469,7 +469,7 @@ pub fn plan_owned_renewals(
 #[cfg(test)]
 pub fn owned_renewals(
     names: &spine_name::LocalResolver,
-    signing: &ed25519_dalek::SigningKey,
+    signing: &spine_iron::ed25519::SigningKey,
     now: u64,
     window: u64,
 ) -> Result<Vec<spine_name::NameRecord>> {
@@ -486,7 +486,7 @@ pub fn owned_renewals(
 async fn renew_pass(
     names: &spine_name::LocalResolver,
     mesh: Option<&MeshNameResolver>,
-    signing: &ed25519_dalek::SigningKey,
+    signing: &spine_iron::ed25519::SigningKey,
     window: u64,
     budget: usize,
     counters: &NamespaceCounters,
@@ -633,20 +633,20 @@ fn warn_if_key_is_exposed(path: &Path) {
 }
 
 /// The signing key of a node-key seed in hex, or `None` if the text is not
-/// one. The key zeroizes its secret when dropped (the `zeroize` feature of
-/// `ed25519-dalek`, on by default), and the decoded seed array is a
-/// [`Zeroizing`] wiped when this function returns.
+/// one. The key wipes its seed and expanded key when dropped
+/// (`spine_iron::ed25519::SigningKey`, over IronCrypto's `Ed25519Key`), and the
+/// decoded seed array is a [`Zeroizing`] wiped when this function returns.
 ///
 /// This is best effort, not a guarantee: the caller still owns the hex text
 /// (see [`load_or_create_key`]), and copies the compiler leaves in registers or
 /// stack slots, the allocator, the operating system (page cache, swap, core
 /// dumps) and any other crate's types cannot be reached from here.
-fn signing_key_from_hex(text: &str) -> Option<ed25519_dalek::SigningKey> {
+fn signing_key_from_hex(text: &str) -> Option<spine_iron::ed25519::SigningKey> {
     let mut seed = Zeroizing::new([0u8; 32]);
     if !decode_hex_into(text, &mut seed) {
         return None;
     }
-    Some(ed25519_dalek::SigningKey::from_bytes(&seed))
+    Some(spine_iron::ed25519::SigningKey::from_bytes(&seed))
 }
 
 /// Read the node's key, creating one on first run.
@@ -661,7 +661,7 @@ fn signing_key_from_hex(text: &str) -> Option<ed25519_dalek::SigningKey> {
 /// the buffer `read_to_string` grows may leave earlier, shorter allocations
 /// behind, and copies made by the allocator, the operating system or the file
 /// system are out of reach. The key file itself is plain text on disk.
-pub fn load_or_create_key(path: &str) -> Result<ed25519_dalek::SigningKey> {
+pub fn load_or_create_key(path: &str) -> Result<spine_iron::ed25519::SigningKey> {
     let path = Path::new(path);
 
     if path.exists() {
@@ -675,7 +675,9 @@ pub fn load_or_create_key(path: &str) -> Result<ed25519_dalek::SigningKey> {
         return Ok(key);
     }
 
-    let seed: Zeroizing<[u8; 32]> = Zeroizing::new(rand::random());
+    // From IronCrypto's OS-seeded DRBG, never raw OS bytes.
+    let seed = spine_iron::rng::secret_array::<32>()
+        .map_err(|e| anyhow::anyhow!("generating the node key: {e}"))?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -704,7 +706,7 @@ pub fn load_or_create_key(path: &str) -> Result<ed25519_dalek::SigningKey> {
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
     info!(key = %path.display(), "generated a new node identity");
-    Ok(ed25519_dalek::SigningKey::from_bytes(&seed))
+    Ok(spine_iron::ed25519::SigningKey::from_bytes(&seed))
 }
 
 /// Lowercase hex, built in place: no per-byte temporary strings, so the only
@@ -753,12 +755,12 @@ mod tests {
         use spine_storage::StorageBackend;
         let backend = Arc::new(spine_storage::InMemoryBackend::new());
         let store = Arc::new(BackendLogBookStore::new(backend.clone()));
-        let signer = ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]);
+        let signer = spine_iron::ed25519::SigningKey::from_bytes(&[1u8; 32]);
         let inception = signer.verifying_key().to_bytes();
-        let reveal = ed25519_dalek::SigningKey::from_bytes(&[2u8; 32])
+        let reveal = spine_iron::ed25519::SigningKey::from_bytes(&[2u8; 32])
             .verifying_key()
             .to_bytes();
-        let next = ed25519_dalek::SigningKey::from_bytes(&[3u8; 32])
+        let next = spine_iron::ed25519::SigningKey::from_bytes(&[3u8; 32])
             .verifying_key()
             .to_bytes();
         let log = spine_name::SuccessionLog::default()
@@ -826,10 +828,10 @@ mod tests {
     #[tokio::test]
     async fn a_renewal_pass_counts_what_it_renewed_and_what_it_skipped() {
         use spine_name::{NameRecord, SpineUri, SuccessionLog};
-        let inception = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
-        let current = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
-        let next = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
-        let other = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
+        let inception = spine_iron::ed25519::SigningKey::from_bytes(&[1; 32]);
+        let current = spine_iron::ed25519::SigningKey::from_bytes(&[2; 32]);
+        let next = spine_iron::ed25519::SigningKey::from_bytes(&[3; 32]);
+        let other = spine_iron::ed25519::SigningKey::from_bytes(&[4; 32]);
         let names = spine_name::LocalResolver::persistent(
             || 200,
             Arc::new(spine_storage::InMemoryBackend::new()),
@@ -972,8 +974,8 @@ mod tests {
     #[test]
     fn renewal_extends_only_records_owned_by_the_configured_key() {
         use spine_name::{NameRecord, SpineUri};
-        let signing = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
-        let foreign = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
+        let signing = spine_iron::ed25519::SigningKey::from_bytes(&[1; 32]);
+        let foreign = spine_iron::ed25519::SigningKey::from_bytes(&[2; 32]);
         let names = spine_name::LocalResolver::persistent(
             || 200,
             Arc::new(spine_storage::InMemoryBackend::new()),
@@ -999,10 +1001,10 @@ mod tests {
     #[test]
     fn renewal_refuses_a_rotated_name_instead_of_signing_with_a_superseded_key() {
         use spine_name::{NameRecord, SpineUri, SuccessionLog};
-        let inception = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
-        let current = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
-        let next = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
-        let other = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
+        let inception = spine_iron::ed25519::SigningKey::from_bytes(&[1; 32]);
+        let current = spine_iron::ed25519::SigningKey::from_bytes(&[2; 32]);
+        let next = spine_iron::ed25519::SigningKey::from_bytes(&[3; 32]);
+        let other = spine_iron::ed25519::SigningKey::from_bytes(&[4; 32]);
         let names = spine_name::LocalResolver::persistent(
             || 200,
             Arc::new(spine_storage::InMemoryBackend::new()),
@@ -1062,11 +1064,11 @@ mod tests {
     #[test]
     fn renewal_signs_a_rotated_name_when_the_node_key_is_its_current_key() {
         use spine_name::{NameRecord, SpineUri, SuccessionLog, SUCCESSION_META_KEY};
-        let inception = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
-        let node = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
-        let next = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
-        let after = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
-        let bystander = ed25519_dalek::SigningKey::from_bytes(&[5; 32]);
+        let inception = spine_iron::ed25519::SigningKey::from_bytes(&[1; 32]);
+        let node = spine_iron::ed25519::SigningKey::from_bytes(&[2; 32]);
+        let next = spine_iron::ed25519::SigningKey::from_bytes(&[3; 32]);
+        let after = spine_iron::ed25519::SigningKey::from_bytes(&[4; 32]);
+        let bystander = spine_iron::ed25519::SigningKey::from_bytes(&[5; 32]);
         let name_key = inception.verifying_key().to_bytes();
         let node_key = node.verifying_key().to_bytes();
         let names = spine_name::LocalResolver::persistent(
@@ -1146,7 +1148,7 @@ mod tests {
     #[test]
     fn renewal_does_not_resurrect_a_revoked_name_and_stays_within_the_maximum_ttl() {
         use spine_name::{NameRecord, SpineUri};
-        let signing = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let signing = spine_iron::ed25519::SigningKey::from_bytes(&[1; 32]);
         let name = SpineUri::did(signing.verifying_key().to_bytes());
         let names = spine_name::LocalResolver::persistent(
             || 200,

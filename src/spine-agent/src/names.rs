@@ -141,6 +141,21 @@ fn name_key(name: &str, outcome: &'static str) -> anyhow::Result<Option<[u8; 32]
     Ok(uri.public_key().copied())
 }
 
+/// Whether `name` is a P-384 `did:` name, which has no succession log (spec
+/// 02-names.md 9, item 11).
+fn is_p384_name(name: &str, outcome: &'static str) -> anyhow::Result<bool> {
+    let uri = SpineUri::parse(name).map_err(|e| invalid(outcome, name, e))?;
+    Ok(uri.p384_public_key().is_some())
+}
+
+/// Whether `record` is for the authority of `name`: the whole authority is
+/// compared, so two P-384 names (which have no Ed25519 key) never match each
+/// other by both lacking one.
+fn same_authority(record: &NameRecord, name: &str, outcome: &'static str) -> anyhow::Result<bool> {
+    let uri = SpineUri::parse(name).map_err(|e| invalid(outcome, name, e))?;
+    Ok(record.name.authority() == uri.authority())
+}
+
 /// A log read from the wire's JSON entries and replayed from `key`. Over the
 /// size bounds, not a log, or an entry that does not verify is an error.
 fn verified_log(
@@ -212,7 +227,7 @@ pub fn verify_resolution_at(
             let outcome = "resolved";
             let record = read_record(outcome, name, record)?;
             let key = name_key(name, outcome)?;
-            if record.name.public_key() != key.as_ref() {
+            if !same_authority(&record, name, outcome)? {
                 return Err(invalid(outcome, name, "the record is for another name"));
             }
             let log = match key {
@@ -274,11 +289,31 @@ pub fn verify_resolution_at(
         } => {
             let outcome = "revoked";
             let record = read_record(outcome, name, record)?;
-            let key = name_key(name, outcome)?
-                .ok_or_else(|| invalid(outcome, name, "a name with no key has no tombstone"))?;
-            if record.name.public_key() != Some(&key) {
+            if !same_authority(&record, name, outcome)? {
                 return Err(invalid(outcome, name, "the tombstone is for another name"));
             }
+            if is_p384_name(name, outcome)? {
+                // No log exists for a P-384 name: the name's key signs.
+                if !log.is_empty() {
+                    return Err(invalid(outcome, name, "a P-384 name has no succession log"));
+                }
+                if !record.is_tombstone() {
+                    return Err(invalid(outcome, name, "the record is not a tombstone"));
+                }
+                if record.is_expired(now) {
+                    return Err(invalid(outcome, name, "the tombstone has lapsed"));
+                }
+                record
+                    .verify()
+                    .map_err(|e| invalid(outcome, name, format!("the tombstone: {e}")))?;
+                return Ok(VerifiedResolution::Revoked {
+                    record,
+                    provenance,
+                    log: SuccessionLog::default(),
+                });
+            }
+            let key = name_key(name, outcome)?
+                .ok_or_else(|| invalid(outcome, name, "a name with no key has no tombstone"))?;
             if !record.is_tombstone() {
                 return Err(invalid(outcome, name, "the record is not a tombstone"));
             }
@@ -332,6 +367,17 @@ pub fn combine_logs(
 }
 
 impl VerifiedResolution {
+    /// The D6 diagnostic for the verified record, if it was verified as the
+    /// Ed25519 fallback rather than under a P-384 name (see
+    /// [`NameRecord::cnsa_notice`]). `None` for an outcome with no record.
+    pub fn cnsa_notice(&self) -> Option<spine_iron::CnsaNotice> {
+        match self {
+            VerifiedResolution::Resolved { record, .. }
+            | VerifiedResolution::Revoked { record, .. } => record.cnsa_notice(),
+            _ => None,
+        }
+    }
+
     /// The wire name of the outcome (`docs/spec/00-wire.md` 12.5): `resolved`,
     /// `unchanged`, `not_found`, `invalid`, `unavailable`, `retired`,
     /// `compromised` or `revoked`.
@@ -563,6 +609,83 @@ mod tests {
             verified,
             VerifiedResolution::Resolved { ref log, .. } if log.entries.is_empty()
         ));
+    }
+
+    fn p384_signed(key: &spine_iron::p384::SigningKey, tombstone: bool) -> NameRecord {
+        let uri = SpineUri::did_p384(key.verifying_key().to_bytes());
+        let mut record = if tombstone {
+            NameRecord::tombstone(uri, 2, NOW).unwrap()
+        } else {
+            NameRecord::new(uri, 1, NOW).unwrap()
+        };
+        record.sign_p384(key).unwrap();
+        record
+    }
+
+    #[test]
+    fn a_p384_name_resolves_with_no_log_and_no_fallback_notice() {
+        let owner = spine_iron::p384::SigningKey::generate().unwrap();
+        let record = p384_signed(&owner, false);
+        let answer = NameResolution::Resolved {
+            record: serde_json::to_value(&record).unwrap(),
+            provenance: NameProvenance::Local,
+            log: Vec::new(),
+        };
+        let verified = verify_resolution_at(&record.name.to_string(), answer, NOW).unwrap();
+        assert_eq!(verified.outcome(), "resolved");
+        assert!(verified.cnsa_notice().is_none());
+    }
+
+    #[test]
+    fn a_record_for_another_p384_name_is_refused() {
+        // Neither P-384 name has an Ed25519 key, so comparing those keys alone
+        // would match the two names; the whole authority is compared.
+        let asked = spine_iron::p384::SigningKey::generate().unwrap();
+        let other = spine_iron::p384::SigningKey::generate().unwrap();
+        let name = SpineUri::did_p384(asked.verifying_key().to_bytes()).to_string();
+        for tombstone in [false, true] {
+            let record = p384_signed(&other, tombstone);
+            let value = serde_json::to_value(&record).unwrap();
+            let answer = if tombstone {
+                NameResolution::Revoked {
+                    record: value,
+                    provenance: NameProvenance::Network,
+                    log: Vec::new(),
+                }
+            } else {
+                NameResolution::Resolved {
+                    record: value,
+                    provenance: NameProvenance::Network,
+                    log: Vec::new(),
+                }
+            };
+            let error = verify_resolution_at(&name, answer, NOW).unwrap_err();
+            assert!(error.to_string().contains("another name"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_p384_tombstone_is_revoked_and_an_ed25519_record_carries_the_notice() {
+        let owner = spine_iron::p384::SigningKey::generate().unwrap();
+        let tombstone = p384_signed(&owner, true);
+        let answer = NameResolution::Revoked {
+            record: serde_json::to_value(&tombstone).unwrap(),
+            provenance: NameProvenance::Network,
+            log: Vec::new(),
+        };
+        let verified = verify_resolution_at(&tombstone.name.to_string(), answer, NOW).unwrap();
+        assert_eq!(verified.outcome(), "revoked");
+
+        let inception = key(31);
+        let mut record = NameRecord::new(SpineUri::did(public(&inception)), 1, NOW).unwrap();
+        record.sign(&inception).unwrap();
+        let answer = NameResolution::Resolved {
+            record: serde_json::to_value(&record).unwrap(),
+            provenance: NameProvenance::Local,
+            log: Vec::new(),
+        };
+        let verified = verify_resolution_at(&record.name.to_string(), answer, NOW).unwrap();
+        assert!(verified.cnsa_notice().is_some());
     }
 
     #[test]

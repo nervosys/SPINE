@@ -36,7 +36,17 @@ pub const SCHEME: &str = "spine://";
 pub enum Authority {
     /// An Ed25519 public key. The name is self-certifying: a [`crate::NameRecord`]
     /// published under it verifies against the authority with no external trust.
+    /// Ed25519 is classical and outside CNSA 2.0: such names keep resolving,
+    /// and their records are verified as an explicit fallback with a
+    /// diagnostic ([`crate::NameRecord::cnsa_notice`]).
     Did([u8; 32]),
+    /// An ECDSA P-384 public key, SEC1 compressed (49 bytes, first byte 0x02
+    /// or 0x03, a point on the curve). Self-certifying exactly like
+    /// [`Authority::Did`]; records under it are signed with ECDSA P-384 and
+    /// SHA-384. The default for new names since 2026-12-03 (owner decision
+    /// D3). Spelled `did:` like an Ed25519 key: the decoded length (32 or 49
+    /// bytes) says which.
+    DidP384([u8; 49]),
     /// A SHA-256 content hash. Immutable by construction, so it never needs
     /// revalidation and can be cached forever.
     Blob([u8; 32]),
@@ -53,7 +63,10 @@ impl Authority {
     /// Whether a record under this authority can be verified against the name
     /// itself, with no certificate authority or external trust anchor.
     pub fn is_self_certifying(&self) -> bool {
-        matches!(self, Authority::Did(_) | Authority::Blob(_))
+        matches!(
+            self,
+            Authority::Did(_) | Authority::DidP384(_) | Authority::Blob(_)
+        )
     }
 
     /// Whether the named bytes can never change, making the name safe to cache
@@ -66,6 +79,7 @@ impl Authority {
     pub fn as_canonical(&self) -> String {
         match self {
             Authority::Did(k) => format!("did:{}", base32::encode(k)),
+            Authority::DidP384(k) => format!("did:{}", base32::encode(k)),
             Authority::Blob(h) => format!("blob:{}", base32::encode(h)),
             Authority::Capability(t) => format!("cap:{t}"),
             Authority::Host { host, port } => match port {
@@ -81,9 +95,23 @@ impl Authority {
             .ok_or_else(|| NameError::InvalidAuthority(raw.to_string()))?;
 
         match tag.to_ascii_lowercase().as_str() {
-            "did" => base32::decode_key(rest)
-                .map(Authority::Did)
-                .ok_or_else(|| NameError::InvalidAuthority(raw.to_string())),
+            "did" => match base32::decode(rest) {
+                Some(bytes) if bytes.len() == 32 => {
+                    let mut key = [0u8; 32];
+                    key.copy_from_slice(&bytes);
+                    Ok(Authority::Did(key))
+                }
+                // A P-384 key must be a compressed point on the curve, so a
+                // 49-byte string that is not one names nothing.
+                Some(bytes) if bytes.len() == 49 => {
+                    let mut key = [0u8; 49];
+                    key.copy_from_slice(&bytes);
+                    spine_iron::p384::VerifyingKey::from_bytes(&key)
+                        .map(|_| Authority::DidP384(key))
+                        .map_err(|_| NameError::InvalidAuthority(raw.to_string()))
+                }
+                _ => Err(NameError::InvalidAuthority(raw.to_string())),
+            },
             "blob" => base32::decode_key(rest)
                 .map(Authority::Blob)
                 .ok_or_else(|| NameError::InvalidAuthority(raw.to_string())),
@@ -161,6 +189,13 @@ impl SpineUri {
     /// Name an Ed25519 public key.
     pub fn did(public_key: [u8; 32]) -> Self {
         Self::new(Authority::Did(public_key))
+    }
+
+    /// Name an ECDSA P-384 public key (SEC1 compressed), the default key type
+    /// for new names. The caller holds the key, so it is not re-checked here;
+    /// a record under a name whose bytes are not a curve point never verifies.
+    pub fn did_p384(public_key: [u8; 49]) -> Self {
+        Self::new(Authority::DidP384(public_key))
     }
 
     /// Name a SHA-256 content hash.
@@ -297,6 +332,48 @@ impl SpineUri {
     pub fn public_key(&self) -> Option<&[u8; 32]> {
         match &self.authority {
             Authority::Did(k) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// The ECDSA P-384 key this name is, if it is a P-384 `did:` name.
+    pub fn p384_public_key(&self) -> Option<&[u8; 49]> {
+        match &self.authority {
+            Authority::DidP384(k) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a `did:` name of either key type.
+    pub fn is_did(&self) -> bool {
+        matches!(self.authority, Authority::Did(_) | Authority::DidP384(_))
+    }
+
+    /// The signature algorithm records under this name use, if it is a `did:`
+    /// name.
+    pub fn signature_algorithm(&self) -> Option<spine_iron::SignatureAlgorithm> {
+        match &self.authority {
+            Authority::Did(_) => Some(spine_iron::SignatureAlgorithm::Ed25519),
+            Authority::DidP384(_) => Some(spine_iron::SignatureAlgorithm::EcdsaP384Sha384),
+            _ => None,
+        }
+    }
+
+    /// A 32-byte identity for the owner of a `did:` name: the Ed25519 key
+    /// itself, or for a P-384 name SHA-256 over
+    /// `"spine-owner-p384-v1" 0x00 || key`. The domain prefix keeps a P-384
+    /// owner from equalling any Ed25519 key or any other hash SPINE computes,
+    /// so code that compares owners fails closed. `None` for other kinds.
+    pub fn owner_id(&self) -> Option<[u8; 32]> {
+        use spine_iron::sha2::{Digest, Sha256};
+        match &self.authority {
+            Authority::Did(k) => Some(*k),
+            Authority::DidP384(k) => {
+                let mut h = Sha256::new();
+                h.update(b"spine-owner-p384-v1\0");
+                h.update(k);
+                Some(h.finalize())
+            }
             _ => None,
         }
     }

@@ -36,8 +36,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use ed25519_dalek::SigningKey;
 use spine_authority::{Invocation, PublicKey};
+use spine_iron::ed25519::SigningKey;
 use spine_protocol::auth::{result_digest, AuthRequest};
 use spine_protocol::body::{
     ERR_AUTHORITY_NOT_ENABLED, ERR_AUTHORITY_REQUIRED, ERR_AUTHORITY_STEP_1, ERR_AUTHORITY_STEP_10,

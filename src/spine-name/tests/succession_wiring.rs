@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use ed25519_dalek::SigningKey;
+use spine_iron::ed25519::SigningKey;
 use spine_name::{
     log_within_bounds, publication_log, publication_value, Endpoint, LocalResolver, LogBook,
     LogChange, LogOffer, NameError, NameRecord, PutOutcome, RecordStore, Resolver, SpineUri,
@@ -53,7 +53,8 @@ fn current(
 /// Sign whatever the record holds, with any key, bypassing every check `sign` and
 /// `sign_current` make: what an attacker or an old client would send.
 fn raw_sign(mut r: NameRecord, key: &SigningKey) -> NameRecord {
-    let sig: ed25519_dalek::Signature = ed25519_dalek::Signer::sign(key, &r.signing_bytes());
+    let sig: spine_iron::ed25519::Signature =
+        spine_iron::ed25519::Signer::sign(key, &r.signing_bytes());
     r.signature = sig.to_bytes().to_vec();
     r
 }

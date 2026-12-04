@@ -30,9 +30,9 @@
 //! trusting either side: the grants are signed, the invocation is signed and
 //! the receipt names the invocation by hash.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use spine_cbor::CborError;
+use spine_iron::ed25519::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::grant::{DecodeError, Effect, GrantId, PublicKey};
 use crate::invocation::{Invocation, InvocationId};

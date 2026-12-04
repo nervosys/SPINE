@@ -7,7 +7,7 @@
 //!
 //! Time is always a parameter here: nothing sleeps.
 
-use ed25519_dalek::SigningKey;
+use spine_iron::ed25519::SigningKey;
 use spine_name::{
     Endpoint, NameKey, NameRecord, PutOutcome, RecordStore, SpineUri, MAX_RECORD_TTL_SECS,
 };

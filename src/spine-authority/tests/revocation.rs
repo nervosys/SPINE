@@ -4,8 +4,6 @@
 mod common;
 
 use common::*;
-use ed25519_dalek::SigningKey;
-use sha2::{Digest, Sha256};
 use spine_authority::{
     feed_digest, verify, Chain, Decision, DecodeError, Denial, Effect, FeedCheck, FeedError,
     FeedHead, FeedHeadBody, Grant, GrantId, Revocation, RevocationBody, RevocationBounds,
@@ -13,6 +11,8 @@ use spine_authority::{
     MAX_FEED_REVOCATIONS, MAX_REVOCATION_BYTES, REVOCATION_DOMAIN, REVOCATION_ID_DOMAIN,
     REVOCATION_VERSION,
 };
+use spine_iron::ed25519::SigningKey;
+use spine_iron::sha2::{Digest, Sha256};
 
 fn publisher() -> SigningKey {
     key(30)
@@ -104,7 +104,7 @@ fn a_revocation_round_trips_and_has_the_documented_domains() {
     let mut hasher = Sha256::new();
     hasher.update(REVOCATION_ID_DOMAIN);
     hasher.update(bytes.as_slice());
-    let expected: [u8; 32] = hasher.finalize().into();
+    let expected: [u8; 32] = hasher.finalize();
     assert_eq!(r.id().unwrap(), expected);
 }
 

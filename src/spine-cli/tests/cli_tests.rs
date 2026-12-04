@@ -122,8 +122,102 @@ fn name_create_refuses_a_ttl_over_the_maximum_and_revoke_signs_a_tombstone() {
     );
 }
 
-/// The public key of a key file as `name create` and `name rotate` write it: 64
-/// hexadecimal digits of the seed.
+/// `name create` makes a P-384 name by default, signed through the IronKeys
+/// provider interface; `--algorithm ed25519` makes the old form, which is
+/// reported as the fallback; an existing key file keeps its type; and a
+/// P-384 key is refused, with the reason, by what is Ed25519-only.
+#[test]
+fn name_create_defaults_to_p384_and_reports_the_ed25519_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_spine"))
+            .current_dir(dir.path())
+            .arg("name")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let create = |key: &str, output: &str, extra: &[&str]| {
+        let mut args = vec![
+            "create",
+            "--key",
+            key,
+            "--output",
+            output,
+            "--endpoint",
+            "127.0.0.1:8080",
+        ];
+        args.extend_from_slice(extra);
+        run(&args)
+    };
+    let record = |file: &str| -> spine_name::NameRecord {
+        serde_json::from_slice(&std::fs::read(dir.path().join(file)).unwrap()).unwrap()
+    };
+
+    let out = create("p384.key", "p384.json", &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let key_text = std::fs::read_to_string(dir.path().join("p384.key")).unwrap();
+    assert_eq!(
+        key_text.trim().len(),
+        96,
+        "a P-384 key file is 96 hex digits"
+    );
+    let p384 = record("p384.json");
+    p384.verify().unwrap();
+    assert!(p384.name.p384_public_key().is_some());
+    assert_eq!(p384.signature.len(), 96);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("CNSA 2.0 not reached"));
+
+    let out = create("ed.key", "ed.json", &["--algorithm", "ed25519"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ed = record("ed.json");
+    ed.verify().unwrap();
+    assert!(ed.name.public_key().is_some());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("CNSA 2.0 not reached"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The existing Ed25519 key keeps its type; asking for P-384 with it is
+    // refused rather than ignored.
+    let out = create("ed.key", "ed2.json", &[]);
+    assert!(out.status.success());
+    assert!(record("ed2.json").name.public_key().is_some());
+    assert!(!create("ed.key", "ed3.json", &["--algorithm", "p384"])
+        .status
+        .success());
+
+    // Key succession is Ed25519-only, and says so.
+    let out = run(&[
+        "rotate",
+        "--key",
+        "p384.key",
+        "--reveal-key",
+        "r.key",
+        "--next-key",
+        "n.key",
+        "--output",
+        "log.json",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Ed25519 names only"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The public key of an Ed25519 key file as `name create --algorithm ed25519`
+/// and `name rotate` write it: 64 hexadecimal digits of the seed.
 fn key_file_public(path: &std::path::Path) -> [u8; 32] {
     let text = std::fs::read_to_string(path).unwrap();
     let text = text.trim();
@@ -132,7 +226,7 @@ fn key_file_public(path: &std::path::Path) -> [u8; 32] {
     for (i, byte) in seed.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).unwrap();
     }
-    ed25519_dalek::SigningKey::from_bytes(&seed)
+    spine_iron::ed25519::SigningKey::from_bytes(&seed)
         .verifying_key()
         .to_bytes()
 }
@@ -191,8 +285,11 @@ fn name_rotate_and_retire_round_trip_offline() {
             "--endpoint",
             "127.0.0.1:8080",
         ];
-        if let Some(log) = log {
-            args.extend(["--log", log]);
+        match log {
+            Some(log) => args.extend(["--log", log]),
+            // Key succession is defined for Ed25519 names, which are no
+            // longer the default: ask for one.
+            None => args.extend(["--algorithm", "ed25519"]),
         }
         run(&args)
     };

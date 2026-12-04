@@ -102,10 +102,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Semaphore};
 
-use ed25519_dalek::SigningKey;
 use quinn::{Connection, Endpoint};
 use rustls::pki_types::CertificateDer;
 use rustls::RootCertStore;
+use spine_iron::ed25519::SigningKey;
 use spine_protocol::QuicEndpointBuilder;
 use spine_transport::websocket::QuicStream;
 

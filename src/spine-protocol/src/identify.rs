@@ -14,11 +14,11 @@
 //! nothing ties the signature to the byte stream (no channel binding), so a
 //! relay that forwards the handshake frames unchanged is not detected.
 
-use ed25519_dalek::{Signature, Signer, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use spine_iron::ed25519::{Signature, Signer, VerifyingKey};
+use spine_iron::sha2::{Digest, Sha256};
 
-pub use ed25519_dalek::SigningKey;
+pub use spine_iron::ed25519::SigningKey;
 
 use crate::cbor::CborError;
 use crate::frame::{Frame, FrameType};
@@ -34,7 +34,7 @@ pub const MAX_CHANNEL_LEN: usize = 32;
 
 /// SHA-256 of `bytes`.
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(bytes).into()
+    Sha256::digest(bytes)
 }
 
 /// The hashes of the two handshake bodies that `IDENTIFY` signs: `hello` is

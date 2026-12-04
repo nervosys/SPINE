@@ -45,14 +45,14 @@
 
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use ed25519_dalek::SigningKey;
-use sha2::{Digest, Sha256};
 use spine_authority::{
     verify_encoded_with_invocation, Action, ChargeError, Decision, Denial, Effect, Grant, GrantId,
     GrantSpec, Invocation, IssueError, LedgerConfig, Limits, MemoryLedger, PublicKey, Receipt,
     ReceiptError, ResourceName, ResourcePattern, RevocationBounds, RevocationSet, Spent,
     UsageLedger, VerifyContext, MAX_CHAIN_DEPTH, MAX_CLOCK_SKEW_SECS,
 };
+use spine_iron::ed25519::SigningKey;
+use spine_iron::sha2::{Digest, Sha256};
 use spine_protocol::BrowserCommand;
 use spine_storage::StorageBackend;
 
@@ -250,7 +250,7 @@ pub fn node_tree(node: PublicKey) -> ResourcePattern {
 /// which a decoded body always is, those are also the bytes of the decoded
 /// command's one encoding.
 pub fn operation_hash(command_body: &[u8]) -> [u8; 32] {
-    Sha256::digest(command_body).into()
+    Sha256::digest(command_body)
 }
 
 /// Verification policy of an [`AuthorityGate`].

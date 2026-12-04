@@ -4,12 +4,12 @@
 mod common;
 
 use common::*;
-use sha2::{Digest, Sha256};
 use spine_authority::{
     verify, Chain, Decision, DecodeError, Denial, Effect, Invocation, NoRevocationData, Receipt,
     ReceiptBody, ReceiptError, INVOCATION_ID_DOMAIN, MAX_RECEIPT_BYTES, RECEIPT_DOMAIN,
     RECEIPT_VERSION,
 };
+use spine_iron::sha2::{Digest, Sha256};
 
 const RESULT: [u8; 32] = [0xcd; 32];
 
@@ -82,7 +82,7 @@ fn the_invocation_id_is_a_domain_separated_hash_of_the_signed_invocation() {
     let mut hasher = Sha256::new();
     hasher.update(INVOCATION_ID_DOMAIN);
     hasher.update(f.inv.encode().unwrap().as_slice());
-    let expected: [u8; 32] = hasher.finalize().into();
+    let expected: [u8; 32] = hasher.finalize();
     assert_eq!(f.inv.id().unwrap(), expected);
 }
 

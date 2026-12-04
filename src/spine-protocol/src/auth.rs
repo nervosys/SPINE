@@ -28,7 +28,7 @@ use std::fmt;
 
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
-use sha2::{Digest, Sha256};
+use spine_iron::sha2::{Digest, Sha256};
 
 use crate::cbor::{self, CborError};
 use crate::native::{classify_request_error, decode_command, RequestError};
@@ -72,14 +72,14 @@ pub fn result_digest(body: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(RESULT_DOMAIN);
     hasher.update(body);
-    hasher.finalize().into()
+    hasher.finalize()
 }
 
 /// The `op` of an invocation for a command: the SHA-256 of the deterministic
 /// encoding of the command item (`native::encode_command`), which are the
 /// bytes a plain `REQUEST` for it would carry.
 pub fn command_op(command_bytes: &[u8]) -> [u8; 32] {
-    Sha256::digest(command_bytes).into()
+    Sha256::digest(command_bytes)
 }
 
 /// 16 bytes from the operating system's random source, for an invocation's
@@ -590,9 +590,9 @@ mod tests {
         let mut hasher = Sha256::new();
         hasher.update(b"spine-wire-result-v1\0");
         hasher.update(body);
-        let expected: [u8; 32] = hasher.finalize().into();
+        let expected: [u8; 32] = hasher.finalize();
         assert_eq!(digest, expected);
-        assert_ne!(digest, <[u8; 32]>::from(Sha256::digest(body)));
+        assert_ne!(digest, Sha256::digest(body));
         assert_ne!(result_digest(&body), result_digest(&[0xa0]));
     }
 

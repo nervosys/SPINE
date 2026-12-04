@@ -484,7 +484,7 @@ impl RecordStore {
 mod tests {
     use super::*;
     use crate::record::Endpoint;
-    use ed25519_dalek::SigningKey;
+    use spine_iron::ed25519::SigningKey;
 
     /// The store clock in these tests; every record is published at 1_000.
     const NOW: u64 = 1_000;
@@ -531,8 +531,8 @@ mod tests {
         let mut over = NameRecord::new(name, 1, NOW)
             .unwrap()
             .with_ttl(crate::MAX_RECORD_TTL_SECS + 1);
-        let sig: ed25519_dalek::Signature =
-            ed25519_dalek::Signer::sign(&key, &over.signing_bytes());
+        let sig: spine_iron::ed25519::Signature =
+            spine_iron::ed25519::Signer::sign(&key, &over.signing_bytes());
         over.signature = sig.to_bytes().to_vec();
         assert!(matches!(s.put(over, NOW), Err(NameError::TtlTooLong(_))));
 

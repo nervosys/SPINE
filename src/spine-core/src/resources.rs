@@ -57,9 +57,11 @@ const VERIFIED_CAPACITY: usize = 256;
 pub const LOCAL_OWNER: [u8; 32] = [0; 32];
 
 /// The signing key that a record is published under, usable as the publisher
-/// identity. Falls back to `LOCAL_OWNER` for a record with no key authority.
+/// identity: the Ed25519 key, or for a P-384 name its domain-separated
+/// 32-byte owner id (`SpineUri::owner_id`), which equals no Ed25519 key.
+/// Falls back to `LOCAL_OWNER` for a record with no key authority.
 pub fn publisher_of(record: &NameRecord) -> [u8; 32] {
-    record.name.public_key().copied().unwrap_or(LOCAL_OWNER)
+    record.name.owner_id().unwrap_or(LOCAL_OWNER)
 }
 
 fn now() -> u64 {
@@ -726,7 +728,7 @@ impl ResourceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
+    use spine_iron::ed25519::SigningKey;
     use spine_name::{resource_id, SpineUri};
     use std::sync::atomic::Ordering;
 

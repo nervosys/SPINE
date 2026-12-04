@@ -72,20 +72,21 @@ fn the_same_chain_verifies_when_issued_through_the_builders() {
     use spine_authority::GrantSpec;
     let w = World::new();
     let k = &w.keys;
-    let spec =
-        |aud: &ed25519_dalek::SigningKey, role: &str, b: &spine_authority::GrantBody| GrantSpec {
-            aud: public(aud),
-            role: role.to_string(),
-            res: b.res.clone(),
-            act: b.act.clone(),
-            effect: b.effect,
-            delegable: b.delegable,
-            nbf: b.nbf,
-            exp: b.exp,
-            limits: b.limits,
-            caveats: Vec::new(),
-            nonce: b.nonce,
-        };
+    let spec = |aud: &spine_iron::ed25519::SigningKey,
+                role: &str,
+                b: &spine_authority::GrantBody| GrantSpec {
+        aud: public(aud),
+        role: role.to_string(),
+        res: b.res.clone(),
+        act: b.act.clone(),
+        effect: b.effect,
+        delegable: b.delegable,
+        nbf: b.nbf,
+        exp: b.exp,
+        limits: b.limits,
+        caveats: Vec::new(),
+        nonce: b.nonce,
+    };
     let g1 = Grant::issue_root(&k[0], spec(&k[1], "principal", &w.bodies[0])).unwrap();
     let g2 = Grant::delegate(&k[1], &g1, spec(&k[2], "operator", &w.bodies[1])).unwrap();
     let g3 = Grant::delegate(&k[2], &g2, spec(&k[3], "agent", &w.bodies[2])).unwrap();
@@ -160,7 +161,7 @@ fn step_1_an_empty_chain() {
 #[test]
 fn step_1_a_chain_longer_than_the_limit() {
     let mut w = World::new();
-    let keys: Vec<ed25519_dalek::SigningKey> = (1u8..=10).map(key).collect();
+    let keys: Vec<spine_iron::ed25519::SigningKey> = (1u8..=10).map(key).collect();
     let mut bodies = Vec::new();
     for i in 0..9usize {
         bodies.push(body(
@@ -176,7 +177,7 @@ fn step_1_a_chain_longer_than_the_limit() {
             i as u8 + 1,
         ));
     }
-    let refs: Vec<&ed25519_dalek::SigningKey> = keys.iter().take(9).collect();
+    let refs: Vec<&spine_iron::ed25519::SigningKey> = keys.iter().take(9).collect();
     let grants = sign_chain(&bodies, &refs);
     assert_eq!(grants.len(), spine_authority::MAX_CHAIN_DEPTH + 1);
     w.inv.invoker = public(&keys[9]);

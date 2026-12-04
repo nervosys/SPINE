@@ -49,6 +49,8 @@ async-trait = "0.1"
 default = ["wasm-exec"]
 # Run Action::Execute as real, fuel-metered, sandboxed WASM (via spine-wasm).
 wasm-exec = ["dep:spine-wasm"]
+# Re-export spine-mesh's QUIC transport (opt-in there; brings ring).
+quic = ["spine-mesh/quic"]
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }

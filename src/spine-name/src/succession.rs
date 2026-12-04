@@ -25,9 +25,9 @@
 //! record with the current key). Holding logs and admitting records against
 //! them is [`crate::logbook`]; the stores, the resolver and the mesh call it.
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use spine_iron::ed25519::{Signature, Signer, SigningKey, VerifyingKey};
+use spine_iron::sha2::{Digest, Sha256};
 
 use crate::record::NameRecord;
 use crate::NameError;
@@ -54,7 +54,7 @@ pub fn key_commitment(key: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(SUCCESSION_COMMITMENT_DOMAIN);
     hasher.update(key);
-    hasher.finalize().into()
+    hasher.finalize()
 }
 
 /// What an entry does.
@@ -153,7 +153,7 @@ impl Succession {
         hasher.update(SUCCESSION_ENTRY_DOMAIN);
         hasher.update(self.signing_bytes());
         hasher.update(self.signature.as_slice());
-        hasher.finalize().into()
+        hasher.finalize()
     }
 
     /// Sign with `key`. This does not check that `key` is authorised to sign
@@ -727,6 +727,17 @@ pub enum RecordAuthority {
 /// exposure ends with the record's lifetime, at most
 /// [`crate::MAX_RECORD_TTL_SECS`].
 pub fn record_authorised(record: &NameRecord, log: Option<&State>) -> RecordAuthority {
+    // Succession is defined for Ed25519 names only. A P-384 name has no log:
+    // with none held its record is judged by its own key (and a record that
+    // claims a log head is refused there); a log offered for it cannot be
+    // its log.
+    if record.name.p384_public_key().is_some() {
+        return match (log, record.verify()) {
+            (None, Ok(())) => RecordAuthority::Authorised,
+            (None, Err(error)) => RecordAuthority::Refused(Refusal::Record(error)),
+            (Some(_), _) => RecordAuthority::Refused(Refusal::WrongName),
+        };
+    }
     let Some(name_key) = record.name.public_key() else {
         return RecordAuthority::Refused(Refusal::Record(NameError::NotSignable(
             record.name.to_string(),
