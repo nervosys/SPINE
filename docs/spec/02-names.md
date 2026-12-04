@@ -45,7 +45,7 @@ The authority is split at the first `:` into tag and rest. The tag is lowercased
 
 | Kind | Grammar of `rest` | Canonical form | Source | Rejected |
 | --- | --- | --- | --- | --- |
-| `did` | base32 (2.5) decoding to exactly 32 bytes; an Ed25519 public key | `did:` + 52 lowercase symbols | uri.rs:84-86, 68 | any decode failure or length other than 32 bytes: `InvalidAuthority` |
+| `did` | base32 (2.5) decoding to exactly 32 bytes, an Ed25519 public key (`Authority::Did`), or to exactly 49 bytes, an ECDSA P-384 public key in SEC1 compressed form whose first byte is `0x02` or `0x03` and which is a point on the curve (`Authority::DidP384`) | `did:` + 52 lowercase symbols (Ed25519) or 79 (P-384) | uri.rs: `Authority::parse`, `canonical` | any decode failure; a length other than 32 or 49 bytes; 49 bytes that are not a compressed P-384 point: `InvalidAuthority` |
 | `blob` | same as `did`; a SHA-256 hash | `blob:` + 52 lowercase symbols | uri.rs:87-89, 69 | same |
 | `cap` | trim, then lowercase; any string that is non-empty and contains no whitespace and no `/` | `cap:` + term | uri.rs:90-96, 70 | empty; contains whitespace or `/` |
 | `host` | trim; non-empty. If the text after the last `:` is non-empty and all ASCII digits, it is a port (`u16`, must parse) and the part before it must be non-empty. Otherwise the whole text is the host. Host is lowercased | `host:` + host, plus `:port` when present | uri.rs:97-122, 71-74 | empty; port not fitting `u16`; empty host before a port |
@@ -55,7 +55,8 @@ Notes derived from the code:
 - A `cap` term has no further syntax: no check for dots, character set or length (uri.rs:91-95). `Capability(t)` stores whatever passed. `SpineUri::capability` lowercases but does not validate (uri.rs:178-180).
 - A `host` is not validated as a hostname or address. Any non-whitespace-trimmed text is accepted, including spaces inside it and characters that would not form a valid host. Only the final `:digits` suffix is interpreted.
 - Because the host splits on the last colon, `host:fe80::1` parses as host `fe80:` with port 1, not as an IPv6 literal. The comment at uri.rs:102 claims bracketed IPv6 works; `[::1]:9440` does (host `[::1]`, port 9440) but a bare IPv6 address does not.
-- `did` and `blob` have identical syntax and differ only in meaning. `is_self_certifying` is true for both; `is_immutable` is true for `blob` only (uri.rs:55-63).
+- The decoded length says which key type a `did:` name is; the text form has no other marker. P-384 has been the default for new names since 2026-12-03 (owner decision D3, recorded in the CHANGELOG): it follows NSA's CNSA guidance, where Ed25519 is outside CNSA 2.0. Ed25519 names remain valid and verifiable as an explicit fallback (3.4). `SpineUri::public_key` returns the Ed25519 key only; `p384_public_key` returns the P-384 key and `owner_id` a 32-byte owner identity for either (for P-384, SHA-256 over `spine-owner-p384-v1` 0x00 and the key), so code that needs an Ed25519 key fails closed on a P-384 name.
+- `did` (Ed25519 form) and `blob` have identical syntax and differ only in meaning. `is_self_certifying` is true for both; `is_immutable` is true for `blob` only (uri.rs:55-63).
 - Kind semantics: `did` can sign records. `blob` can never have a record (section 3.2). `cap` names a set and cannot be resolved as a single name (resolver.rs:299). `host` resolves to a synthesised unsigned record (section 4.1).
 
 ### 2.3 Path normalisation
@@ -107,7 +108,7 @@ so it commits to the content type as well as the bytes, and the prefix and lengt
 
 | Field | Type | Signed | Notes |
 | --- | --- | --- | --- |
-| `name` | `SpineUri` | yes (canonical string, including query and fragment) | MUST have a `did` authority. |
+| `name` | `SpineUri` | yes (canonical string, including query and fragment) | MUST have a `did` authority, of either key type. |
 | `seq` | `u64` | yes | Version counter. |
 | `ttl_secs` | `u32` | yes | Default 3600 (`DEFAULT_TTL_SECS`). 0 is accepted and means expired at publication. At most `MAX_RECORD_TTL_SECS` (604800, 7 days): `sign` refuses more and `verify` fails with `TtlTooLong` (3.5). |
 | `published_at` | `u64` | yes | Unix seconds, set by the publisher. A verifier with a clock refuses a value more than `MAX_CLOCK_SKEW_SECS` (300) ahead of it (3.5). |
@@ -116,7 +117,7 @@ so it commits to the content type as well as the bytes, and the prefix and lengt
 | `content_hash` | `Option<[u8; 32]>` | yes | A resource id (2.9) of the current representation. |
 | `links` | `Vec<Link>` | yes | Every field of every link is signed: `rel`, `target`, `title` and `capabilities`. |
 | `meta` | `BTreeMap<String, String>` | yes | Signed in byte-wise key order. The key `spine.revoked` is reserved: it marks a tombstone (3.7). |
-| `signature` | `Vec<u8>` | n/a | 64 bytes of Ed25519; JSON form is unpadded lower-case base32. |
+| `signature` | `Vec<u8>` | n/a | 96 bytes of ECDSA P-384 (`r || s`) for a P-384 name, 64 bytes of Ed25519 for an Ed25519 name; JSON form is unpadded lower-case base32. |
 
 `Rel` is `child, parent, peer, provides, requires, alternate, describes, snapshot` or `Other(String)`. Its wire string is the lower-case name, and `Other` carries its own string. Deserialising `Other(s)` where `s` is exactly a built-in name yields the built-in variant (link.rs: `Rel::other`, `From<RelRepr>`), so the alias cannot come out of deserialisation; `Rel::parse` lower-cases and also maps built-in names. `Other("Mirrors")` keeps its case, which is signed. Constructing `Rel::Other("child")` directly in Rust is still possible and signs as `child` (open issue 1).
 
@@ -143,11 +144,24 @@ JSON shape (serde, record.rs and link.rs): an object with `name` (string), `seq`
 
 Everything in the record except `signature` is covered. No field is terminated by a sentinel, so no string content can move a field boundary: the encoding is injective. Endpoints, capabilities, links and link capabilities are signed in stored order, so reordering them invalidates the signature; meta order does not matter. `str(rel)` is the wire string, so `Rel::Other("child")` and `Rel::Child` sign identically. `signing_bytes` is public API. The vectors give the bytes for every record in `records[]`; Python builds them from the structured description in `records[].record`.
 
-### 3.4 Signature and verification (record.rs: `sign`, `verify`)
+### 3.4 Signature and verification (record.rs: `sign`, `sign_p384`, `verify`)
+
+The signature algorithm is fixed by the key type of the `did:` authority of `name` (2.2), never by anything in the record, so an algorithm cannot be substituted without changing the name. The signed bytes (3.3, layout v2) are the same for both. All cryptography is IronCrypto's, through the `spine-iron` crate.
+
+ECDSA P-384 names (the default for new names):
+
+- Algorithm: ECDSA over P-384 with SHA-384 (FIPS 186-5), over exactly the bytes of 3.3. The key is the 49-byte compressed key of the authority. `sign_p384` uses a deterministic RFC 6979 nonce and emits the low-`s` form: 96 bytes, `r` then `s`, each 48 bytes big-endian.
+- `sign_p384` fails with `KeyMismatch` unless the signing key's public key equals the key in the name (including when the name is an Ed25519 name), and with `NotSignable` if the record carries a key-succession claim (10.7): succession is defined for Ed25519 names only. The lifetime rules apply as for `sign`.
+- `verify` MUST fail with `BadSignature` unless the signature is exactly 96 bytes, `r` and `s` are in `[1, n-1]`, `s <= n/2` (low-`s`, so each signature has one encoding) and it verifies under the key in the name. A record of a P-384 name that carries a succession claim fails with `NotSignable`. No published vector covers record bytes; the Rust tests (`spine-name/tests/key_types.rs`) use the RFC 6979 A.2.6 key, and `spine-iron` checks the primitive against RFC 6979 A.2.6's "sample" and "test" signatures.
+
+Ed25519 names (existing names; an explicit fallback):
 
 - Algorithm: Ed25519 over exactly the bytes of 3.3, no prehash, no context. The key is the 32-byte key of the `did:` authority of `name`.
 - `sign` fails with `KeyMismatch` unless the signing key's public key equals the key in the name. It also fails, after that check, if the record breaks the lifetime rules of 3.5 (`TtlTooLong`, `MalformedTombstone`): no honest signer produces a record every verifier refuses.
-- `verify` MUST fail with `BadSignature` unless the signature is exactly 64 bytes and the key in the name is a valid point, and then uses `verify_strict` (`ed25519_dalek::VerifyingKey::verify_strict`): in addition to RFC 8032 verification it rejects a small-order public key or R and a non-canonical S. The reference implementation's strict profile is RFC 8032 section 5.1.7 plus rejecting S >= L and a small-order A or R. `invalid_records[]` includes S + L and an identity public key with R = identity, S = 0 (accepted by non-strict verification).
+- `verify` MUST fail with `BadSignature` unless the signature is exactly 64 bytes and the key in the name is a valid point, and then verifies strictly (IronCrypto's `ic-ec` Ed25519, the profile `ed25519_dalek::VerifyingKey::verify_strict` implemented before 2026-12-03): in addition to RFC 8032 verification it rejects a small-order public key or R and a non-canonical S. The reference implementation's strict profile is RFC 8032 section 5.1.7 plus rejecting S >= L and a small-order A or R. `invalid_records[]` includes S + L and an identity public key with R = identity, S = 0 (accepted by non-strict verification).
+- An Ed25519 record that verifies is accepted, and tools that report a verification (the CLI, the agent client) print the diagnostic of `NameRecord::cnsa_notice`: what was verified, that Ed25519 is outside CNSA 2.0, and that a P-384 name reaches it. The diagnostic never changes the record or any protocol message.
+
+Both key types:
 - After the signature, `verify` applies the clock-free lifetime rules of 3.5 (`validate_lifetime`), so a record that verifies has `ttl_secs <= MAX_RECORD_TTL_SECS` and, if it carries the tombstone marker, is a well-formed tombstone. Every path that verifies untrusted input therefore enforces them.
 - Verification is performed at every ingress (store put, resolver publish and cache, lookup responses, announcements, restore from disk). Signature validity does not depend on time.
 
@@ -201,6 +215,8 @@ Taken for the lifetime and revocation change; each is open to revision, with the
 7. The lifetime bound (clock-free) is part of `verify`; the clock-dependent bound is part of `validate(now)`. Alternative: only in `validate(now)`, which leaves every plain `verify` call site (resource store, mesh envelope builders) unprotected.
 8. `RecordStore::put`, `NameService::publish` and `NameService::accept_announcement` take `now`. Alternative: a clock stored in the store, which is a hidden time source in a pure structure.
 9. A `Lookup` without a clock (`now` = 0) skips the bound on `published_at`, as it already skips expiry. Alternative: refuse every record, which breaks callers that never supply a clock.
+10. (2026-12-03) ECDSA P-384 names as a second `did:` key type, distinguished by decoded length, with the v2 signing layout unchanged, as decision 3 kept v2 for tombstones. Alternative: a v3 layout with an algorithm byte, which invalidates every signed record and the vectors for no gain, since the name already fixes the algorithm. The later ML-DSA-87 composite (CNSA 2.0's signature) is expected to be a third key type by the same rule, once a composite format is settled; it is not defined here.
+11. (2026-12-03) P-384 signatures are refused in the high-`s` form, mirroring the strict Ed25519 profile's single encoding. Alternative: accept both forms, which gives every signature a second valid encoding.
 
 ## 4. Resolution
 
@@ -335,6 +351,8 @@ The vectors for this layer are `docs/spec/02-names.vectors.json`, generated by `
     python scripts/names_v1.py generate > docs/spec/02-names.vectors.json
     python scripts/names_v1.py check docs/spec/02-names.vectors.json
 
+The vector file covers Ed25519 names only: the script implements no P-384. P-384 names are tested in Rust against the RFC 6979 A.2.6 key (3.4).
+
 The script carries its own Ed25519 (RFC 8032 section 6 reference algorithm) and asserts RFC 8032 section 7.1 test vectors 1 to 3 before generating or checking. Generation is deterministic (fixed seeds `0x01`, `0x02`, `0x03` repeated 32 times, sorted keys, LF, no times). CI (the `wire-vectors` job) runs `check` and diffs `generate` against the committed file; the `test` job runs the Rust side.
 
 | Section | Content |
@@ -449,6 +467,7 @@ Each item was checked against the source when this section was written.
 17. Succession: a holder of a superseded key can mint fresh records for any verifier that lacks the superseding entry, for as long as it lacks it; the 7-day bound covers only records signed before the rotation (10.8). Until logs are gossiped (10.11, step 5) nothing makes a verifier find out.
 18. Succession: equivocation at index 1 needs only the inception key and costs the owner the name at every verifier that sees both logs (10.5); this is a denial of service, accepted as the price of failing closed.
 19. Succession: `NameRecord::sign` still accepts only the name's own key, so no code path signs a record with a rotated key yet (10.11, step 4).
+11. (2026-12-03) Only name records have a P-384 form. Node keys (which are also keyspace positions, 4.2), mesh envelopes, the session handshake, authority grants and key succession (section 10) remain Ed25519, so a P-384 name cannot rotate its key, and a record carrying a succession claim on a P-384 name is refused rather than judged. Moving them is a wire change for each and is open; the ML-DSA-87 composite (3.8 decision 10) is the intended destination rather than P-384.
 
 ## 10. Key succession (normative; wired into the store, the resolver, the mesh and the CLI, not yet into the daemon)
 

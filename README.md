@@ -85,7 +85,8 @@ link to, and that an agent can find without already knowing where it lives.
 `spine-name` is that layer.
 
 ```
-spine://did:<52-char base32 ed25519 key>/tools/search   ← self-certifying identity
+spine://did:<79-char base32 P-384 key>/tools/search     ← self-certifying identity (new names)
+spine://did:<52-char base32 ed25519 key>/tools/search   ← the same, for an existing Ed25519 name
 spine://blob:<52-char base32 sha-256>/                  ← immutable, content-addressed
 spine://cap:web.search/                                 ← an ability, not an endpoint
 spine://host:node.example.org:9440/                     ← bootstrap escape hatch
@@ -95,7 +96,7 @@ Three departures from the WWW's URI, each because agents are the users:
 
 | Property | WWW | SPINE |
 |---|---|---|
-| **Trust** | Name says nothing; a CA vouches for it later | The `did:` authority **is** an Ed25519 public key — records verify against the name itself, no CA in the resolution path |
+| **Trust** | Name says nothing; a CA vouches for it later | The `did:` authority **is** a public key — ECDSA P-384 for new names, Ed25519 for existing ones — and records verify against the name itself, no CA in the resolution path |
 | **Discovery** | Names an endpoint; finding one needs a search engine | `cap:` names an *ability* and resolves to ranked providers, federated across nodes |
 | **Caching** | Opaque server-chosen ETag you must trust | `blob:` names are content hashes — immutable by construction, and every record carries a verifiable content-hash validator |
 
@@ -246,7 +247,7 @@ and `CrawlNames`.
 **Resolution traffic on the mesh is encrypted** (the client to daemon native wire is not: it relies on TLS). Records are signed, so they could never be
 forged over a plaintext link — but a plaintext link leaks *what an agent is
 looking for*, which is usually a direct read on its task. `spine-session::handshake`
-gives the mesh an ML-KEM-768 (FIPS 203) + Ed25519 signed-ephemeral handshake with
+gives the mesh an ML-KEM-768 (FIPS 203) + Ed25519 signed-ephemeral handshake (not yet on IronCrypto, and ML-KEM-768 alone rather than CNSA 2.0's hybrid; see [Cryptography](#cryptography-ironcrypto-cnsa-20-first)) with
 AES-256-GCM frames: forward-secret per connection, and mutually authenticated
 against the same Ed25519 key that positions a node in the DHT and signs its
 records — so "the peer I dialed" and "the peer whose records I trust" are one
@@ -644,6 +645,44 @@ The Chameleon key (`research/spine-protocol-research`) uses **Titans Neural Long
 - **Keyed encoding, not a cipher**: the model weights and Titans memory state
   are derived from the shared secret, so the encoding is unreproducible without
   it. It provides no confidentiality; use TLS or the session layer.
+
+## Cryptography: IronCrypto, CNSA 2.0 first
+
+Every cryptographic operation in SPINE comes from [IronCrypto](https://github.com/nervosys/IronCrypto) 0.5.0, through the `spine-iron` crate: TLS through IronCrypto's rustls provider (`ic-rustls`), SHA-2, HKDF, Ed25519, ECDSA P-384 and the DRBG through `ic-hash`, `ic-kdf`, `ic-ec` and `ic-drbg`, and certificates through IronPKI. `ring`, `aws-lc-rs`, `sha2` and `ed25519-dalek` are not in the default build. SPINE implements no primitive of its own.
+
+SPINE is part of the **IronSecurity stack**, and uses these components of it:
+
+| Component | What SPINE uses it for | Status |
+| --- | --- | --- |
+| IronCrypto (`ic-*` crates) | every primitive; the rustls provider `ic-rustls` | 0.5.0, released |
+| IronPKI | development certificates (`spine cert generate`, `[tls] auto_generate`) and certificate parsing | 0.5.0, released (built on IronCrypto 0.4, so both versions are in the build for now) |
+| IronKeys interface | name-record signing goes through IronCrypto's `Signer` trait, which IronKeys re-exports, with the in-memory software provider by default | the `ironkeys` crate is not a dependency yet (`spine_iron::keys`) |
+
+The defaults **follow** NSA's CNSA 2.0 recommendations where a standard form exists, and say so when a connection or record falls short. IronCrypto is **not** CMVP validated, and nothing here is certified or approved by NSA.
+
+| | Default | Opt-in exclusive profile (`[tls] profile = "cnsa2"`) |
+| --- | --- | --- |
+| TLS server (daemon, gateway) | TLS 1.3; key exchange SecP384r1MLKEM1024, then X25519MLKEM768; AES-256-GCM, then ChaCha20-Poly1305; never classical-only key exchange, never AES-128 | TLS 1.3; SecP384r1MLKEM1024 only; AES-256-GCM only; ECDSA P-384 peers only |
+| TLS client (agent, CLI) | the same hybrids first (plus SecP256r1MLKEM768), then classical P-384, X25519, P-256 for a server that offers no hybrid; TLS 1.3, then TLS 1.2 with ECDHE and AES-256-GCM or ChaCha20-Poly1305 only as a last resort; never AES-128, CBC or RSA key transport | as the server |
+| Certificates SPINE issues | ECDSA P-384 | ECDSA P-384 |
+| New name records | ECDSA P-384 with SHA-384 (`spine name create`; `--algorithm ed25519` for the old form) | — |
+
+Every connection is judged after the handshake (`AgentClient::tls_report`, printed by `spine connect --tls` and logged by the agent). A connection that used the post-quantum fallback says so; one that fell back to classical key exchange is reported as **not quantum-safe**, with what was negotiated, why, and how to reach CNSA 2.0. Ed25519 name records still verify, as an explicit fallback with the same kind of note. These are diagnostics only: no protocol message changes.
+
+Not yet moved, and listed in `CHANGELOG.md` with the reasons: the mesh session handshake (`spine-session`) is ML-KEM-768 with Ed25519 on RustCrypto's `ml-kem` and `aes-gcm`; node, mesh, authority and succession keys are Ed25519; QUIC is now an opt-in feature because quinn's rustls integration needs ring or aws-lc-rs; and the ML-DSA-87 composite signature that completes CNSA 2.0 for names comes later.
+
+### Recommended deployment
+
+SPINE's own servers already offer SecP384r1MLKEM1024. To reach CNSA 2.0 end to end, the other side needs it too. These are some ways to get it, not the only ones:
+
+| Role | Recommendation | Status |
+| --- | --- | --- |
+| Web stack | SPINE, in the default profile (or `cnsa2` where every client supports it) | public; this branch (`cnsa-default`) moves it onto IronCrypto, not yet released |
+| Browser | the web browser in Interlinked, our agentic-first desktop command center (in development) | in development; not available |
+| VPN | TUNDRA | private, in development and not yet reviewed; being moved onto IronCrypto |
+| TLS elsewhere | terminate TLS with IronSocketLayer or rustls with IronCrypto's `ic-rustls`; OpenSSL 3.5+ also offers SecP384r1MLKEM1024 | IronSocketLayer 0.8.0 and `ic-rustls` 0.5.0 released |
+
+Today's browsers offer X25519MLKEM768, so they reach a SPINE server over the post-quantum fallback; SecP384r1MLKEM1024 needs a client that offers it. The stack has no IPsec/IKE or WireGuard-compatible VPN.
 
 ## Security
 
@@ -1138,7 +1177,7 @@ The repo now contains an `RdmaTransport` trait (`src/spine-transport/src/rdma.rs
 
 ### Crypto
 
-The native wire has no AEAD layer of its own (the pre-shared-key AES-GCM layer was removed); confidentiality there is TLS. The AEAD comparison in the transport benchmarks measured the `aes-gcm` crate that `rustls` also uses, so per-record overhead is the same as TLS's with that primitive. The mesh handshake (`spine-session`) uses AES-256-GCM too. The Chameleon, X3DH and RLWE code is research, not on the native wire, and is not measured here.
+The native wire has no AEAD layer of its own (the pre-shared-key AES-GCM layer was removed); confidentiality there is TLS. The AEAD comparison in the transport benchmarks measured the `aes-gcm` crate; TLS now runs on IronCrypto's AES-GCM (`ic-rustls`), which these figures do not measure. The mesh handshake (`spine-session`) uses AES-256-GCM too. The Chameleon, X3DH and RLWE code is research, not on the native wire, and is not measured here.
 
 ### Reproduction
 

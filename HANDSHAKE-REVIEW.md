@@ -40,10 +40,10 @@ intended to be one fact rather than three.
 | Role | Primitive |
 |---|---|
 | KEM | ML-KEM-768 (FIPS 203), `ml-kem` 0.2 |
-| Signatures | Ed25519, `ed25519-dalek`; verification uses `verify_strict` (`handshake.rs:165`) |
-| KDF | HKDF-SHA-256 |
+| Signatures | Ed25519, IronCrypto `ic-ec` through `spine-iron` (was `ed25519-dalek`); verification is strict, the profile `verify_strict` implemented (`handshake.rs:165`) |
+| KDF | HKDF-SHA-256, IronCrypto `ic-kdf` through `spine-iron` (was `hkdf`) |
 | AEAD | AES-256-GCM |
-| Transcript hash | SHA-256 |
+| Transcript hash | SHA-256, IronCrypto `ic-hash` (was `sha2`) |
 | Randomness | OS CSPRNG (`rand::rngs::OsRng`) |
 
 No classical/PQ hybrid KEM: ML-KEM-768 is used alone. Authentication is

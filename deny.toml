@@ -70,7 +70,9 @@ allow = [
 ]
 confidence-threshold = 0.8
 
-# `ring` ships a compound license its metadata does not spell out.
+# `ring` ships a compound license its metadata does not spell out. Since
+# 2026-12-03 it is reachable only through the opt-in `quic` features (quinn's
+# rustls integration needs ring or aws-lc-rs); the default build has none.
 [[licenses.clarify]]
 name = "ring"
 expression = "MIT AND ISC AND OpenSSL"
