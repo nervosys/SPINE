@@ -256,7 +256,27 @@ fn a_grant_with_delegable_zero_cannot_have_a_child() {
             Err(Broadening::Delegable),
             "a child of {delegable} under a grant with delegable 0"
         );
-        assert_eq!(run(&longer, &grants), Err(Denial::Broadened));
+        // The invocation is the delegate's own, so the cheap checks pass and the
+        // chain is refused for what is wrong with it.
+        let mut body = longer.inv.clone();
+        body.invoker = public(&delegate);
+        body.time = NOW;
+        body.exp = NOW + 60;
+        body.leaf = grants[3].id().unwrap();
+        let inv = Invocation::sign(&delegate, body).unwrap();
+        let roots = longer.roots();
+        let mut c = ctx(&longer, &roots);
+        c.now = NOW;
+        assert_eq!(
+            verify(
+                &Chain::new(grants.clone()),
+                &inv,
+                &c,
+                &RevocationSet::current(NOW),
+                &MemoryLedger::new(),
+            ),
+            Err(Denial::Broadened)
+        );
     }
 
     // A parent of 1 admits a child of 0, and refuses a child of 1.
