@@ -1,5 +1,5 @@
 //! The credentials every connecting subcommand attaches when a node asks for
-//! authority (`--chain`, `--key`, `--node-key`, or `SPINE_CHAIN`, `SPINE_KEY`,
+//! authority (`--auth-chain`, `--auth-key`, `--auth-node-key`, or `SPINE_CHAIN`, `SPINE_KEY`,
 //! `SPINE_NODE_KEY`).
 //!
 //! Given all three, the CLI sends each command as an `AUTH_REQUEST` signed
@@ -30,7 +30,7 @@ pub fn init(chain: Option<PathBuf>, key: Option<String>, node_key: Option<String
         (None, None, None) => return Ok(()),
         (Some(chain), Some(key), Some(node_key)) => (chain, key, node_key),
         _ => bail!(
-            "--chain, --key and --node-key (or SPINE_CHAIN, SPINE_KEY and SPINE_NODE_KEY) go \
+            "--auth-chain, --auth-key and --auth-node-key (or SPINE_CHAIN, SPINE_KEY and SPINE_NODE_KEY) go \
              together: the grant chain file, the key file of the chain's last audience, and the \
              node's public key"
         ),

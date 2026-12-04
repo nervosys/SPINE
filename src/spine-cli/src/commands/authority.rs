@@ -25,7 +25,7 @@ pub enum AuthorityAction {
         /// The key file to create (readable by its owner only, on Unix)
         #[arg(long)]
         out: PathBuf,
-        /// Also write the public key to this file (what `--node-key` and
+        /// Also write the public key to this file (what `--auth-node-key` and
         /// `--to` accept)
         #[arg(long)]
         public_out: Option<PathBuf>,

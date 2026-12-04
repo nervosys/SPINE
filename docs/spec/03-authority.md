@@ -259,7 +259,7 @@ Run on the node's machine by the operator, with access to the node key file (`[n
 
 **Whoever can read the node key file is the root of authority of that node**: it can issue a grant for any scope and any recipient. Guard it as the node's private key.
 
-A client holds a chain file, its own key file and the node's public key, and passes them as `--chain`, `--key`, `--node-key` (or `SPINE_CHAIN`, `SPINE_KEY`, `SPINE_NODE_KEY`) to any CLI subcommand, or builds `Credentials` and calls `AgentClient::with_credentials`.
+A client holds a chain file, its own key file and the node's public key, and passes them as `--auth-chain`, `--auth-key`, `--auth-node-key` (or `SPINE_CHAIN`, `SPINE_KEY`, `SPINE_NODE_KEY`) to any CLI subcommand, or builds `Credentials` and calls `AgentClient::with_credentials`.
 
 ### Revocation source
 

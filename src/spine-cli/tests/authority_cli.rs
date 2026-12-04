@@ -210,6 +210,6 @@ fn issue_delegate_inspect_and_revoke_work_on_files() {
 fn half_a_set_of_credentials_stops_the_command() {
     let dir = tempfile::tempdir().unwrap();
     let chain = dir.path().join("none.chain");
-    let stderr = fails(&["--chain", chain.to_str().unwrap(), "query", "ping"]);
+    let stderr = fails(&["--auth-chain", chain.to_str().unwrap(), "query", "ping"]);
     assert!(stderr.contains("go together"), "{stderr}");
 }
