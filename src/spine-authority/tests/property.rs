@@ -289,6 +289,7 @@ fn nothing_that_verifies_conveys_more_than_its_root() {
                 session,
                 nonce: [round as u8; 16],
                 time: now,
+                exp: now + 60,
                 res: vec![resource.clone()],
                 act: action,
                 effect,

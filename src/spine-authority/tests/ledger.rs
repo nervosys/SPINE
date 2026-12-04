@@ -325,12 +325,12 @@ fn eviction_pressure_never_lets_a_replay_inside_the_window_through() {
     // Still inside the freshness window (the invocation is dated NOW): the
     // replay is a replay.
     assert_eq!(replay_at(NOW + 30, &ledger), Err(Denial::NonceReplayed));
-    // Last second of the window: the nonce must still be there after a charge
+    // Last second of the window (the invocation expires at NOW + 60): the nonce must still be there after a charge
     // evicts everything past its horizon.
     ledger
         .charge(&nonce_only(20, NOW + 60, NOW + 60))
         .unwrap_err();
-    assert_eq!(replay_at(NOW + 60, &ledger), Err(Denial::NonceReplayed));
+    assert_eq!(replay_at(NOW + 59, &ledger), Err(Denial::NonceReplayed));
 
     // One second later the nonce is evicted, and the same bytes are refused
     // as stale at step 9, not accepted.

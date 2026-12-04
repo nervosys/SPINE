@@ -157,6 +157,7 @@ impl World {
             session,
             nonce: [7u8; 16],
             time: NOW,
+            exp: NOW + 60,
             res: vec![name(k(0), "/data/reports/q3")],
             act: Action::Invoke,
             effect: Effect::Reversible,
@@ -201,6 +202,7 @@ impl World {
     pub fn clone_inv_at(&self, time: u64) -> InvocationBody {
         let mut b = self.inv.clone();
         b.time = time;
+        b.exp = time + 60;
         b
     }
 

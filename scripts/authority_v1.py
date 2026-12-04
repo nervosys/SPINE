@@ -541,7 +541,7 @@ def keys_are(d, names):
 
 GRANT_BODY_KEYS = ["v", "iss", "aud", "parent", "role", "res", "act", "effect", "delegable",
                    "nbf", "exp", "limits", "caveats", "nonce"]
-INVOCATION_BODY_KEYS = ["v", "invoker", "recipient", "session", "nonce", "time", "res", "act",
+INVOCATION_BODY_KEYS = ["v", "invoker", "recipient", "session", "nonce", "time", "exp", "res", "act",
                         "effect", "op", "leaf", "cost", "bytes"]
 
 
@@ -625,6 +625,7 @@ def invocation_shape_ok(i):
         return False
     if not (is_uint(b["v"], U64_MAX) and is_bytes(b["invoker"], 32) and is_bytes(b["recipient"], 32)
             and is_bytes(b["session"], 32) and is_bytes(b["nonce"], 16) and is_uint(b["time"], U64_MAX)
+            and is_uint(b["exp"], U64_MAX)
             and is_bytes(b["op"], 32) and is_bytes(b["leaf"], 32) and is_uint(b["cost"], U64_MAX)
             and is_uint(b["bytes"], U64_MAX)):
         return False
@@ -817,7 +818,8 @@ def verify_inner(c):
         deny("RevocationDataStale")
 
     # Step 9
-    if ib["v"] != INVOCATION_VERSION or not ib["res"] or any(not segments_ok(r["path"]) for r in ib["res"]):
+    if (ib["v"] != INVOCATION_VERSION or ib["time"] >= ib["exp"] or not ib["res"]
+            or any(not segments_ok(r["path"]) for r in ib["res"])):
         deny("InvocationMalformed")
     if ib["leaf"] != ids[-1]:
         deny("ChainMismatch")
@@ -827,7 +829,8 @@ def verify_inner(c):
         deny("WrongRecipient")
     if ib["session"] != bytes.fromhex(c["session"]):
         deny("WrongSession")
-    if ib["time"] > now or max(now - ib["time"], 0) > MAX_INVOCATION_AGE_SECS:
+    if (ib["time"] > now or max(now - ib["time"], 0) > MAX_INVOCATION_AGE_SECS
+            or now >= ib["exp"] or ib["exp"] - ib["time"] > MAX_INVOCATION_AGE_SECS):
         deny("InvocationStale")
     if ib["time"] < c.get("low_water", 0):
         deny("InvocationBelowFloor")
@@ -1264,10 +1267,11 @@ def build_chain(bodies, signers):
 
 
 def ibody(invoker, recipient, nonce_byte, time, res, act, effect, leaf, cost, nbytes,
-          session=SESSION, v=INVOCATION_VERSION):
+          session=SESSION, v=INVOCATION_VERSION, exp=None):
     return {
         "v": v, "invoker": pub(invoker), "recipient": pub(recipient), "session": session,
-        "nonce": bytes([nonce_byte]) * 16, "time": time, "res": res, "act": act,
+        "nonce": bytes([nonce_byte]) * 16, "time": time, "exp": time + 60 if exp is None else exp,
+        "res": res, "act": act,
         "effect": effect, "op": bytes([0xAB]) * 32, "leaf": leaf, "cost": cost, "bytes": nbytes,
     }
 
@@ -1646,7 +1650,29 @@ def make_cases():
     c, _, _ = chain_case("invocation-sixty-one-seconds-old", "one more than the maximum age",
                          refused("InvocationStale"), inv={"time": NOW - 61})
     add(c)
-    c, _, _ = chain_case("invocation-sixty-seconds-old", "exactly the maximum age", ok(), inv={"time": NOW - 60})
+    c, _, _ = chain_case("invocation-fifty-nine-seconds-old", "the oldest that has not reached its exp (NOW + 1)", ok(),
+                         inv={"time": NOW - 59})
+    add(c)
+    c, _, _ = chain_case("invocation-sixty-seconds-old", "exp = time + 60 = now: refused from exp on",
+                         refused("InvocationStale"), inv={"time": NOW - 60})
+    add(c)
+    c, _, _ = chain_case("invocation-expired-before-the-maximum-age", "time NOW - 30, exp NOW",
+                         refused("InvocationStale"), inv={"time": NOW - 30, "exp": NOW})
+    add(c)
+    c, _, _ = chain_case("invocation-one-second-before-its-exp", "time NOW - 30, exp NOW + 1", ok(),
+                         inv={"time": NOW - 30, "exp": NOW + 1})
+    add(c)
+    c, _, _ = chain_case("invocation-lifetime-sixty-one-seconds", "exp - time is one more than the maximum age",
+                         refused("InvocationStale"), inv={"exp": NOW + 61})
+    add(c)
+    c, _, _ = chain_case("invocation-lifetime-sixty-seconds", "exp - time equals the maximum age", ok(),
+                         inv={"exp": NOW + 60})
+    add(c)
+    c, _, _ = chain_case("invocation-exp-equals-time", "an invocation that expires when it starts",
+                         refused("InvocationMalformed"), inv={"exp": NOW})
+    add(c)
+    c, _, _ = chain_case("invocation-exp-before-time", "exp is before time", refused("InvocationMalformed"),
+                         inv={"exp": NOW - 1})
     add(c)
     c, _, _ = chain_case("invocation-from-the-future", "one second ahead with no skew allowed",
                          refused("InvocationStale"), inv={"time": NOW + 1})
@@ -2354,8 +2380,8 @@ CONVENTIONS = [
     "Regenerate: python scripts/authority_v1.py generate > docs/spec/03-authority.vectors.json. Check: python scripts/authority_v1.py check docs/spec/03-authority.vectors.json.",
     "All 'hex' strings are lowercase, no spaces or prefix. 'seed' and 'public' are Ed25519 key bytes (32 bytes).",
     "grants: 'body' is the structured description (every byte string as hex, 'parent' null in a root). 'signed_bytes' = domains.grant followed by the deterministic CBOR of the body; 'signature' is Ed25519 over them; 'encoded' is the deterministic CBOR of {body, sig}; 'id' = SHA-256(domains.grant_id || encoded).",
-    "invocations: same shape; 'signed_bytes' = domains.invocation || CBOR of the body; 'encoded' is CBOR of {body, sig}.",
-    "cases: run the invocation against the chain as encoded bytes (the entries of 'chain', root first), with: 'now' (Unix seconds), 'recipient' (the verifier's own key), 'session' (its session binding), 'trusted_roots', 'revoked' (grant ids), 'revocation_as_of' (the time the revocation data is complete as of, or null for none), 'seen_nonces' (invoker/nonce pairs already used), 'low_water' (the ledger's low-water mark: step 9 refuses an invocation dated below it, InvocationBelowFloor, after the freshness check) and 'preload' (totals already charged to grant ids). Policy: no clock skew, invocations at most 60 seconds old, revocation data must be as of now or later (bound 0 for every effect class), no other state.",
+    "invocations: same shape; 'exp' is the invocation's own deadline: step 9 refuses it when now >= exp, when exp - time is more than the maximum age (InvocationStale), and refuses exp <= time as malformed (InvocationMalformed); 'signed_bytes' = domains.invocation || CBOR of the body; 'encoded' is CBOR of {body, sig}.",
+    "cases: run the invocation against the chain as encoded bytes (the entries of 'chain', root first), with: 'now' (Unix seconds), 'recipient' (the verifier's own key), 'session' (its session binding), 'trusted_roots', 'revoked' (grant ids), 'revocation_as_of' (the time the revocation data is complete as of, or null for none), 'seen_nonces' (invoker/nonce pairs already used), 'low_water' (the ledger's low-water mark: step 9 refuses an invocation dated below it, InvocationBelowFloor, after the freshness check) and 'preload' (totals already charged to grant ids). Policy: no clock skew, invocations at most 60 seconds old and at most 60 seconds of lifetime (exp - time), revocation data must be as of now or later (bound 0 for every effect class), no other state.",
     "cases[].expect is {ok: true} or {ok: false, step, denial}: verification must stop at that step with that denial, reading the chain as bytes (a chain entry that does not decode is step 1 if over a bound, step 2 otherwise).",
     "invocations also carry 'id' = SHA-256(domains.invocation_id || encoded), the value receipts cite.",
     "revocations, feed_heads, receipts: same shape as grants. 'signed_bytes' = the domain || CBOR of the body; 'encoded' is CBOR of {body, sig}. A revocation's 'id' = SHA-256(domains.revocation_id || encoded). A feed head's digest = SHA-256(domains.feed_digest || the revocation ids sorted ascending, concatenated).",

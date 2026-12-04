@@ -46,7 +46,10 @@ pub struct AgentClient<S> {
     pub conn: Connection<S>,
     ping_counter: u64,
     /// When the handshake finished: `HELLO_ACK.time` plus the time since is
-    /// the server's clock now, which is what an invocation is stamped with.
+    /// what the node's clock reads now, as far as the acknowledgement can be
+    /// believed. It is compared with this machine's clock to refuse to sign
+    /// when the two differ a lot (`authority::Credentials::max_clock_skew_secs`);
+    /// an invocation is dated from this machine's own clock, not from it.
     connected_at: std::time::Instant,
     /// What the client sends every request with, when the node asks for it.
     credentials: Option<authority::Credentials>,

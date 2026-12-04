@@ -620,20 +620,56 @@ fn step_9_an_invocation_that_is_too_old_or_from_the_future() {
     for time in [NOW - 61, NOW + 1] {
         let mut w = World::new();
         w.inv.time = time;
+        w.inv.exp = time + 60;
         expect(&w, &w.grants(), Denial::InvocationStale);
     }
-    // The edges are accepted: exactly the maximum age, and a future time
-    // within the stated skew.
+    // The edges are accepted: the oldest that has not expired (its `exp` is
+    // one second away), and a future time within the stated skew.
     let mut w = World::new();
-    w.inv.time = NOW - 60;
+    w.inv.time = NOW - 59;
+    w.inv.exp = NOW + 1;
     assert!(run(&w, &w.grants()).is_ok());
     w.inv.time = NOW + 20;
+    w.inv.exp = NOW + 80;
     let grants = w.grants();
     let inv = w.invocation(&grants);
     let roots = w.roots();
     let mut c = ctx(&w, &roots);
     c.skew_secs = 20;
     assert!(run_full(&grants, &inv, &c, &w.revocations(), &w.ledger()).is_ok());
+}
+
+#[test]
+fn step_9_an_invocation_is_refused_from_its_own_exp_on() {
+    // exp is the signer's deadline: `now >= exp` is refused, one second
+    // before it is accepted. (Pins `ctx.now >= body.exp` in `check_invocation`.)
+    let mut w = World::new();
+    w.inv.time = NOW - 30;
+    w.inv.exp = NOW;
+    expect(&w, &w.grants(), Denial::InvocationStale);
+    w.inv.exp = NOW + 1;
+    assert!(run(&w, &w.grants()).is_ok());
+}
+
+#[test]
+fn step_9_a_lifetime_beyond_the_maximum_age_is_refused() {
+    // `exp - time` may be at most the verifier's maximum age (60 here).
+    // (Pins `too_long` in `check_invocation`.)
+    let mut w = World::new();
+    w.inv.exp = w.inv.time + 61;
+    expect(&w, &w.grants(), Denial::InvocationStale);
+    w.inv.exp = w.inv.time + 60;
+    assert!(run(&w, &w.grants()).is_ok());
+}
+
+#[test]
+fn step_9_an_invocation_that_expires_no_later_than_it_starts_is_malformed() {
+    // `time < exp` is part of the form. (Pins `is_well_formed`.)
+    let mut w = World::new();
+    w.inv.exp = w.inv.time;
+    expect(&w, &w.grants(), Denial::InvocationMalformed);
+    w.inv.exp = w.inv.time - 1;
+    expect(&w, &w.grants(), Denial::InvocationMalformed);
 }
 
 #[test]

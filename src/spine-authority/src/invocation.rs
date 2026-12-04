@@ -14,6 +14,7 @@
 //! | `session` | byte string, 32 | binding to the layer-1 session it is sent on |
 //! | `nonce` | byte string, 16 | single use, per invoker |
 //! | `time` | unsigned integer | when it was made, Unix seconds |
+//! | `exp` | unsigned integer | when it stops being acceptable, Unix seconds; `time < exp`, and `exp - time` at most the verifier's maximum invocation age |
 //! | `res` | array of maps | resources touched, each `{owner, path}` |
 //! | `act` | text | the action |
 //! | `effect` | text | the declared effect class |
@@ -69,6 +70,12 @@ pub struct InvocationBody {
     pub nonce: [u8; 16],
     /// When the invocation was made, Unix seconds.
     pub time: u64,
+    /// When the invocation stops being acceptable, Unix seconds. The verifier
+    /// refuses it from `exp` on, and refuses one whose lifetime `exp - time`
+    /// is more than its maximum invocation age. The client chooses it, so a
+    /// party that holds a signed invocation cannot hold it back and submit it
+    /// later than its signer allowed.
+    pub exp: u64,
     /// The resources the operation touches.
     pub res: Vec<ResourceName>,
     /// The action.
@@ -168,10 +175,11 @@ impl Invocation {
         key.verify_strict(message.as_slice(), &signature).is_ok()
     }
 
-    /// `true` when the version is known, at least one resource is named, and
-    /// every resource name is in canonical form.
+    /// `true` when the version is known, `time < exp`, at least one resource
+    /// is named, and every resource name is in canonical form.
     pub fn is_well_formed(&self) -> bool {
         self.body.version == INVOCATION_VERSION
+            && self.body.time < self.body.exp
             && !self.body.res.is_empty()
             && self.body.res.iter().all(|r| r.validate().is_ok())
     }

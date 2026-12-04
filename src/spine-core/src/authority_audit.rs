@@ -1059,6 +1059,7 @@ mod tests {
                 session,
                 nonce: [nonce; 16],
                 time: NOW,
+                exp: NOW + 60,
                 res: vec![need.resource(public(&self.node_key))],
                 act: need.action,
                 effect: need.effect,

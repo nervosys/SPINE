@@ -225,13 +225,13 @@ The name `binding` on the wire avoids a clash: "session" already means the daemo
 
 #### C2.3 Clock
 
-The `time` key is the server's clock. A client SHOULD set `body.time` of an invocation to `time` plus the monotonic time elapsed since it read the acknowledgement, not to its own wall clock. This does not remove clock trust: a grant's `nbf` and `exp` are absolute times checked against the node's clock (`verification.rs` step 7), and `time` is unauthenticated, so an active attacker can shift it and cause refusals (a denial of service, not a forgery, because an invocation `time` outside `[now - max_invocation_age_secs, now + skew]` is refused, step 9). It narrows `03-authority.md` open question 7 to grants only.
+The `time` key is the server's clock and nothing authenticates it. Stage 6 reverses the earlier advice (a client SHOULD date invocations from `time`): that let a relay set `time` in the future, collect invocations dated in the future and submit them later at a time of its choosing. A client now dates `body.time` from its own clock; `HELLO_ACK.time` is used only to compute the observed skew (`AgentClient::observed_clock_skew_secs`), and `request_authorized` fails with an error before signing anything if the absolute difference exceeds `Credentials::max_clock_skew_secs` (default 300 seconds). Each invocation carries `exp`, chosen by the client (default `time + 60`, at most `time + 3600`); the node refuses `now >= exp`, `exp <= time`, and `exp - time > max_invocation_age_secs`, so a captured invocation is useless after the signer's own deadline, whatever clock the relay claims. Clock trust is not removed: a grant's `nbf` and `exp` are absolute times checked against the node's clock (`verification.rs` step 7), and a node whose clock is wrong refuses. It narrows `03-authority.md` open question 7 to grants only.
 
 #### C2.4 Alternatives rejected
 
 - The hash of the handshake bytes (a transcript hash) as the session value: deterministic and client-influenced, so a client can choose its `HELLO` to reuse a value, and a node that has a recorded value could be asked to accept it twice. A server-chosen random value has neither problem. The transcript is bound by `IDENTIFY` instead.
 - A counter. Predictable and not unique across restarts.
-- No session value, relying on the nonce ledger. The ledger forgets a nonce after `now + skew + max_invocation_age` (`03-authority.md` "Usage ledger"), and a ledger on another node, or one that was lost, does not know the nonce; `binding` makes an invocation single-connection independent of the ledger.
+- No session value, relying on the nonce ledger. The ledger forgets a nonce once its low-water mark passes the invocation's time (`03-authority.md` "The low-water mark"), and a ledger on another node, or one that was lost, does not know the nonce; `binding` makes an invocation single-connection independent of the ledger.
 
 #### C2.5 Security analysis
 
@@ -276,11 +276,11 @@ The length bounds are enforced by the gate, in the order `03-authority.md` verif
 
 #### C3.3 What the invocation signature covers
 
-By reference to `03-authority.md` and `spine-authority` `InvocationBody`, not redefined: the signature covers the domain `spine-authority-invocation-v1` and the deterministic CBOR of `{v, invoker, recipient, session, nonce, time, res, act, effect, op, leaf, cost, bytes}`. In wire terms:
+By reference to `03-authority.md` and `spine-authority` `InvocationBody`, not redefined: the signature covers the domain `spine-authority-invocation-v1` and the deterministic CBOR of `{v, invoker, recipient, session, nonce, time, exp, res, act, effect, op, leaf, cost, bytes}` (`exp` added in stage 6). In wire terms:
 
 - `session` MUST equal `HELLO_ACK.binding` of this connection (C2); it is the binding to the connection.
 - `recipient` MUST be the node's key; `invoker` MUST be the last grant's audience, and the connection's identity key if there is one (C1.3 rule 4).
-- `nonce` (16 bytes, single use per invoker) and `time` are the replay protection together with `session`.
+- `nonce` (16 bytes, single use per invoker), `time`, `exp` and the ledger's low-water mark are the replay protection together with `session`. `exp` is the signer's own deadline (stage 6).
 - `op` MUST be `SHA-256(command_bytes)` where `command_bytes` is the encoding of the `command` member. By 5.1 and `decode_strict` (the daemon rejects a body that does not re-encode to the received bytes) the encoding of a command item is unique, so the node computes `command_bytes` as the canonical encoding of the decoded command and the client computes it from what it sends. This is `03-authority.md` P32 ("the SHA-256 of the exact command body bytes as received") with the command moved inside a map: the bytes hashed are those of the command item alone, not of the whole `AUTH_REQUEST` body, because the invocation lives in the same body and cannot hash itself. `authority.rs` `operation_hash` is unchanged.
 - `res`, `act`, `effect`, `cost`, `bytes` are checked by the gate against `classify` (`authority.rs` `authorize` checks 2 to 5). `leaf` is the id of the last grant of the supplied chain.
 - The request id is not covered (P32 notes the alternative). A relay cannot make a captured invocation run twice (the nonce) or run a different command (`op`) or on another connection (`session`) or at another node (`recipient`); it can attach the same pair to a different request id on the same connection before the first is processed, in which case exactly one of them is accepted.
@@ -591,3 +591,12 @@ Which of `03-authority.md`'s open questions (Q1 to Q7) this revision forces and 
 - The browser extension protocol (`00-wire.md` Appendix C G11) is untouched.
 
 Stage 5 (2026-12-04, `required`): implemented, with every decision provisional and the project owner's to overturn. Question 5 and question 6 stand as answered (no command is exempt: a plain `REQUEST` of any of the 21 commands is refused `authority_required` before its body is read). Question 11 (the node key): in `required` the key file must already exist; the node does not create it, since a root of authority nobody holds is worse than a refusal to start. Question 12 (revocation data): a local file or directory (`[authority] revocations_path`) re-read every `revocations_reload_secs` (30), a failed read keeps the last good data and lets it age to a refusal at `revocations_max_age_secs` (120); an intermediate issuer's revocation is seen only if its file is placed there; no network feed (`03-authority.md` "Revocation source", P51). Question 15 (rate limit): every `AUTH_REQUEST` is charged to the connection's command bucket before the gate, as C3.6 proposed; P33's alternative (verify outside the lock) was not done, and the throughput consequence is stated in `03-authority.md` "Concurrency and the ledger" (P50). The default mode stays `off`; making `audit` the default next, and `required` for non-loopback hosts later, is recommended and not done (P54). The mediation table is `03-authority.md` "What is mediated".
+
+
+## G. Stage 6 (2026-12-04): fixes after an external review of the signed layouts
+
+Every decision below is provisional and the project owner's to overturn. Nothing is released, so the signed formats changed in place and no earlier form is accepted. `03-authority.md` P55 to P6x carry the numbered decisions.
+
+1. Ids cover the body, not the signature (P55). Grant, invocation and revocation ids are SHA-256 over a `-id-v2` domain and the encoding of `body`.
+2. Nonces are governed by a monotone, durable low-water mark, not the wall clock (P56). New denial `InvocationBelowFloor`, step 9.
+3. The client dates invocations from its own clock; `HELLO_ACK.time` only measures skew; invocations carry `exp` (C2.3, C3.3, P57).

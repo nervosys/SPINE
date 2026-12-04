@@ -1214,6 +1214,7 @@ mod tests {
                 session: SESSION,
                 nonce: [nonce; 16],
                 time: NOW,
+                exp: NOW + 60,
                 res: vec![requirement.resource(public(&self.node))],
                 act: requirement.action,
                 effect: requirement.effect,

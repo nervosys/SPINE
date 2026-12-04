@@ -193,7 +193,8 @@ pub enum Denial {
     /// Step 9: the invocation is bound to another session.
     #[error("step 9: the invocation is bound to another session")]
     WrongSession,
-    /// Step 9: the invocation is too old or dated in the future.
+    /// Step 9: the invocation is too old, dated in the future, past its own
+    /// `exp`, or asks for a lifetime beyond the maximum.
     #[error("step 9: the invocation time is outside the accepted window")]
     InvocationStale,
     /// Step 9: the invocation is dated before the verifier's low-water mark,
@@ -362,7 +363,12 @@ fn check_invocation(
     }
     let too_new = body.time > ctx.now.saturating_add(skew);
     let too_old = ctx.now.saturating_sub(body.time) > ctx.max_invocation_age_secs;
-    if too_new || too_old {
+    // `exp` is the signer's own deadline; it is never softened by skew. A
+    // lifetime beyond the verifier's maximum age is refused as well, so a
+    // signer cannot ask for a longer replay window than the verifier allows.
+    let expired = ctx.now >= body.exp;
+    let too_long = body.exp.saturating_sub(body.time) > ctx.max_invocation_age_secs;
+    if too_new || too_old || expired || too_long {
         return Err(Denial::InvocationStale);
     }
     if body.time < ledger.low_water() {

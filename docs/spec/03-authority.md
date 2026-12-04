@@ -72,6 +72,26 @@ An invocation carries:
 - a binding to the layer-1 session it was sent on;
 - a signature by the audience of the last grant.
 
+### Invocation body
+
+An invocation is `{body, sig}`; `sig` is Ed25519 (strict) over the domain `spine-authority-invocation-v1` (with its NUL) and the deterministic CBOR of `body`. Its id is SHA-256 over `spine-authority-invocation-id-v2` (with its NUL) and the CBOR of `body` (P55). Maximum encoded size 4096 bytes, at most 16 resources.
+
+| Key | CBOR type | Rule |
+| --- | --- | --- |
+| `v` | unsigned integer | Format version, 1. |
+| `invoker` | byte string, 32 | The acting key; must be the last grant's audience. |
+| `recipient` | byte string, 32 | The party that will perform the operation. |
+| `session` | byte string, 32 | Binding to the layer-1 session it is sent on. |
+| `nonce` | byte string, 16 | Single use per invoker. |
+| `time` | unsigned integer | When it was made, Unix seconds, on the invoker's own clock. |
+| `exp` | unsigned integer | Its own deadline, Unix seconds, chosen by the invoker: `time < exp`, `exp - time` at most the verifier's maximum invocation age (P57). |
+| `res` | array of maps | The resources touched, each `{owner, path}`. |
+| `act` | text | The action. |
+| `effect` | text | The declared effect class. |
+| `op` | byte string, 32 | Hash of the operation and its arguments. |
+| `leaf` | byte string, 32 | Id of the last grant of the chain. |
+| `cost`, `bytes` | unsigned integers | Declared amounts to charge against `cost` and `bytes` limits. |
+
 ### Verification
 
 The recipient refuses unless all of these hold, checked in this order so that cheap checks come first:
@@ -459,6 +479,8 @@ The pure core of this layer is implemented in `src/spine-authority` (grant and i
 | P55 | Ids do not cover the signature (stage 6). A grant id is SHA-256 over `spine-authority-grant-id-v2` (with its NUL) and the canonical encoding of the grant's `body`. A revocation id and an invocation id are the same over `spine-authority-revocation-id-v2` and `spine-authority-invocation-id-v2`. The v1 domains are removed, not accepted. | With the signature inside the id (P15), an issuer who signed one body twice held two ids for one grant: revoking one left the other valid, and a `parent` link named only one of them. The 16-byte `nonce` of the body keeps distinct grants distinct, so nothing is lost. Provisional: the owner's to overturn. |
 
 | P56 | The nonce table is governed by a monotone, durable low-water mark `W = max(W, now - maximum invocation age)` and not by the wall clock: a nonce is forgotten only when its invocation's `time` is below `W`; step 9 refuses `time < W` (`InvocationBelowFloor`); the mark is stored beside the nonces before it is relied on. Supersedes the replay horizon of P26. | With a horizon on the wall clock, a backward clock step brought an already-run invocation's `time` back inside the window after its nonce had been forgotten, and it replayed, across a restart as well. Now a backward step refuses (fail closed) until the clock catches up; it never replays. A large forward step also raises `W` and refuses what is dated in between until the owner clears it by deleting the floor row. Provisional: the owner's to overturn. |
+
+| P57 | An invocation carries `exp` (unsigned integer, Unix seconds) beside `time`, chosen by the client. Step 9 refuses `now >= exp` and `exp - time` above the verifier's maximum invocation age (`InvocationStale`), and `exp <= time` as malformed (`InvocationMalformed`). Skew never extends `exp`. | Without a deadline of its own, an invocation dated inside the freshness window could be held by a relay and submitted at any moment of that window, and one dated in the future (the client used the unauthenticated `HELLO_ACK.time`) at any time up to the future date. A deadline the signer chose bounds how long a captured invocation lives to what the signer allowed, independently of any clock a relay claims. The side effect: an invocation dated exactly the maximum age ago can no longer be accepted (its `exp` is at most now). Provisional: the owner's to overturn. |
 
 Open questions touched (none is resolved): 1 (P8, P19 to P23, P35), 4 (P18 and P27, bounds assume 64-byte signatures), 5 (P12, P26), 6 (P6), 7 (P7, P22, P26, P36). Question 3 (privacy) is touched by P10 and P24. Question 2 (confused deputy) is not touched. P28 to P44 are the choices of the node enforcement component and its durable ledger and are no more settled than the rest.
 

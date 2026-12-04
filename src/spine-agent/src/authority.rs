@@ -21,6 +21,17 @@
 //!   node authorised and performed this invocation; the absence of one in
 //!   `audit` is how a client can tell the node would have refused it, and the
 //!   reason is not given.
+//! * An invocation is dated from this machine's own clock, never from the
+//!   node's `HELLO_ACK.time`, which nothing authenticates: a relay that could
+//!   set it could have the client sign invocations dated in the future and
+//!   submit them later. The acknowledgement's `time` is used only to measure
+//!   how far the node's clock is from this one
+//!   ([`AgentClient::observed_clock_skew_secs`]); a difference above the bound
+//!   in [`Credentials::max_clock_skew_secs`] (default 300 seconds) makes
+//!   [`AgentClient::request_authorized`] fail before anything is signed. Each
+//!   invocation also carries its own deadline `exp`, `time` plus
+//!   [`Credentials::lifetime_secs`] (default 60), after which the node refuses
+//!   it.
 //! * In mode `off` the node refuses an `AUTH_REQUEST`; this client does not
 //!   send one ([`AgentClient::request_authorized`] fails first), so a chain is
 //!   never sent to a node that ignores it and limits are never believed to
@@ -33,7 +44,7 @@
 //!   the digest of the `RESPONSE` body that came with it. It is not proof that
 //!   the effect persisted.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -138,6 +149,27 @@ pub fn explain_required(error: NativeError) -> NativeError {
     }
 }
 
+/// The default bound, in seconds, on how far the node's clock (as reported in
+/// `HELLO_ACK.time`) may differ from this machine's before the client refuses
+/// to sign anything.
+pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 300;
+
+/// The default lifetime of an invocation, in seconds: `exp - time`. A node
+/// accepts at most its own `max_invocation_age_secs`, 60 by default.
+pub const DEFAULT_INVOCATION_LIFETIME_SECS: u64 = 60;
+
+/// The longest lifetime this client will ask for: the largest value a node's
+/// `authority.max_invocation_age_secs` can take.
+pub const MAX_INVOCATION_LIFETIME_SECS: u64 = 3_600;
+
+/// This machine's clock, Unix seconds. 0 if the clock is before 1970.
+fn local_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
 /// What a client holds to call a node with authority: the key it signs with,
 /// the grant chain that entitles that key (root first), and the node's key.
 #[derive(Debug, Clone)]
@@ -146,6 +178,8 @@ pub struct Credentials {
     chain: Vec<Vec<u8>>,
     leaf: GrantId,
     node: PublicKey,
+    max_clock_skew_secs: u64,
+    lifetime_secs: u64,
 }
 
 impl Credentials {
@@ -180,7 +214,41 @@ impl Credentials {
             chain,
             leaf,
             node,
+            max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            lifetime_secs: DEFAULT_INVOCATION_LIFETIME_SECS,
         })
+    }
+
+    /// Sets how far, in seconds, the node's clock may differ from this
+    /// machine's before [`AgentClient::request_authorized`] refuses to sign.
+    /// Default [`DEFAULT_MAX_CLOCK_SKEW_SECS`].
+    pub fn with_max_clock_skew_secs(mut self, secs: u64) -> Credentials {
+        self.max_clock_skew_secs = secs;
+        self
+    }
+
+    /// Sets the lifetime of an invocation, `exp - time`, in seconds: 1 to
+    /// [`MAX_INVOCATION_LIFETIME_SECS`]. A node refuses an invocation whose
+    /// lifetime is more than its own `max_invocation_age_secs` (60 by
+    /// default), so a value above what the node allows is refused at step 9.
+    /// Default [`DEFAULT_INVOCATION_LIFETIME_SECS`].
+    pub fn with_lifetime_secs(mut self, secs: u64) -> anyhow::Result<Credentials> {
+        anyhow::ensure!(
+            (1..=MAX_INVOCATION_LIFETIME_SECS).contains(&secs),
+            "an invocation lifetime is 1 to {MAX_INVOCATION_LIFETIME_SECS} seconds"
+        );
+        self.lifetime_secs = secs;
+        Ok(self)
+    }
+
+    /// The bound on the node's clock offset, in seconds.
+    pub fn max_clock_skew_secs(&self) -> u64 {
+        self.max_clock_skew_secs
+    }
+
+    /// The lifetime of an invocation, in seconds.
+    pub fn lifetime_secs(&self) -> u64 {
+        self.lifetime_secs
     }
 
     /// The public key the invocations are signed by.
@@ -203,9 +271,10 @@ impl Credentials {
     /// `command_bytes` is the encoding of the command as it goes in the
     /// `AUTH_REQUEST` ([`native::encode_command`]); `op` is its SHA-256.
     /// `session` is the connection's `HELLO_ACK.binding`, `time` Unix seconds
-    /// (the server's `time` plus the time since it was read, not the client's
-    /// own clock) and `nonce` 16 single-use bytes. `cost` and `bytes` are
-    /// declared as 0: this client sets no usage limits of its own.
+    /// (this machine's own clock: [`AgentClient::request_authorized`] does not
+    /// use the node's `time`) and `nonce` 16 single-use bytes. The invocation's
+    /// `exp` is `time` plus [`Credentials::lifetime_secs`]. `cost` and `bytes`
+    /// are declared as 0: this client sets no usage limits of its own.
     pub fn invocation(
         &self,
         scope: &Scope,
@@ -221,6 +290,7 @@ impl Credentials {
             session,
             nonce,
             time,
+            exp: time.saturating_add(self.lifetime_secs),
             res: vec![scope.resource.clone()],
             act: scope.action,
             effect: scope.effect,
@@ -300,12 +370,35 @@ impl<S> AgentClient<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    /// How far the node's clock is ahead of this machine's, in seconds
+    /// (negative: behind), as of now: `HELLO_ACK.time` advanced by the time
+    /// since the connection was made, minus this machine's clock. Nothing
+    /// authenticates the acknowledgement, so this is an observation, not a
+    /// fact about the node; it is used only to refuse to sign when it is
+    /// large ([`Credentials::max_clock_skew_secs`]).
+    pub fn observed_clock_skew_secs(&self) -> i64 {
+        let server = self
+            .conn
+            .server_time()
+            .saturating_add(self.connected_at.elapsed().as_secs());
+        let local = local_unix_secs();
+        if server >= local {
+            i64::try_from(server - local).unwrap_or(i64::MAX)
+        } else {
+            i64::try_from(local - server)
+                .map(|behind| -behind)
+                .unwrap_or(i64::MIN)
+        }
+    }
+
     /// Sends `command` in an `AUTH_REQUEST` signed with `credentials` and
     /// returns the answer and the checked receipt.
     ///
-    /// Fails without sending anything if the node's mode is `off`, or if this
-    /// connection proved an identity other than the credentials' key (the node
-    /// would refuse it at step 9). An `Err` result is for a failure of the
+    /// Fails without signing or sending anything if the node's mode is `off`,
+    /// if this connection proved an identity other than the credentials' key
+    /// (the node would refuse it at step 9), or if the node's clock is further
+    /// from this machine's than [`Credentials::max_clock_skew_secs`]. The
+    /// invocation is dated from this machine's clock. An `Err` result is for a failure of the
     /// connection or a receipt that does not check out; the command's own
     /// error is in [`Outcome::reply`]. The wait for the answer is not bounded
     /// here: bound it with a timeout and drop the connection if it fires.
@@ -329,11 +422,18 @@ where
                 "this connection proved another key than the one the invocation is signed with"
             );
         }
+        let skew = self.observed_clock_skew_secs();
+        anyhow::ensure!(
+            skew.unsigned_abs() <= credentials.max_clock_skew_secs,
+            "the node's clock is {} seconds {} this machine's, more than the {} seconds allowed: \
+             nothing was signed",
+            skew.unsigned_abs(),
+            if skew > 0 { "ahead of" } else { "behind" },
+            credentials.max_clock_skew_secs
+        );
         let command_bytes = native::encode_command(command)?;
-        let time = self
-            .conn
-            .server_time()
-            .saturating_add(self.connected_at.elapsed().as_secs());
+        // The client's own clock, never the node's `time`.
+        let time = local_unix_secs();
         let invocation = credentials.invocation(
             scope,
             &command_bytes,
@@ -498,6 +598,7 @@ mod tests {
         assert_eq!(body.session, session);
         assert_eq!(body.nonce, nonce);
         assert_eq!(body.time, NOW);
+        assert_eq!(body.exp, NOW + DEFAULT_INVOCATION_LIFETIME_SECS);
         assert_eq!(body.res, vec![scope().resource]);
         assert_eq!(body.act, Action::Invoke);
         assert_eq!(body.effect, Effect::Irreversible);
@@ -629,7 +730,8 @@ mod tests {
                 assert_eq!(invocation.body.op, command_op(&request.command_bytes));
                 assert_eq!(request.chain, credentials().chain);
                 assert!(invocation.verify_signature());
-                // The invocation's time is the server's plus the elapsed time.
+                // The invocation is dated from the client's own clock, which in
+                // this test is also the server's.
                 let skew = invocation.body.time.abs_diff(conn.server_time());
                 assert!(
                     skew <= 5,
@@ -637,6 +739,7 @@ mod tests {
                     invocation.body.time,
                     conn.server_time()
                 );
+                assert_eq!(invocation.body.exp, invocation.body.time + 60);
 
                 let response = response_ok_body(&serde_json::json!({"navigated": true})).unwrap();
                 let digest = result_digest(&response);
@@ -794,6 +897,125 @@ mod tests {
         assert_eq!(c.conn.in_flight_len(), 0);
         drop(c);
         assert!(tokio::time::timeout(LIMIT, server).await.unwrap().unwrap());
+    }
+
+    /// A node whose HELLO_ACK says `time = server_time`, answering a single
+    /// `AUTH_REQUEST` with the invocation's `time` and `exp` it carried, or
+    /// reporting that none came.
+    fn spawn_clocked_node(
+        io: DuplexStream,
+        server_time: u64,
+    ) -> tokio::task::JoinHandle<Option<(u64, u64)>> {
+        tokio::spawn(async move {
+            let mut local = native::local_config();
+            local.authority = AuthorityMode::Required;
+            local.time = Some(server_time);
+            let mut conn = Connection::server_handshake(io, &local, native::DEFAULT_HELLO_DEADLINE)
+                .await
+                .unwrap();
+            let frame = match conn.recv().await {
+                Ok(Some(frame)) => frame,
+                _ => return None,
+            };
+            assert_eq!(frame.frame_type, FrameType::AuthRequest);
+            let request = decode_auth_request(&frame.body).unwrap();
+            let invocation = Invocation::decode(&request.invocation).unwrap();
+            conn.respond_err(
+                frame.request_id,
+                "authority_step_9",
+                "authority refused at step 9",
+            )
+            .await
+            .unwrap();
+            Some((invocation.body.time, invocation.body.exp))
+        })
+    }
+
+    #[tokio::test]
+    async fn a_node_whose_clock_is_far_off_gets_nothing_signed() {
+        let now = local_unix_secs();
+        for server_time in [now + 3_600, now - 3_600] {
+            let (client_io, server_io) = duplex(64 * 1024);
+            let server = spawn_clocked_node(server_io, server_time);
+            let mut c = tokio::time::timeout(LIMIT, AgentClient::over(client_io))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(c.observed_clock_skew_secs().unsigned_abs() > 3_000);
+            let error = c
+                .request_authorized::<serde_json::Value>(&credentials(), &scope(), &navigate())
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("nothing was signed"), "{error}");
+            assert_eq!(c.conn.in_flight_len(), 0);
+            drop(c);
+            // The node never saw an AUTH_REQUEST.
+            assert_eq!(tokio::time::timeout(LIMIT, server).await.unwrap().unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invocation_is_dated_from_the_clients_clock_not_the_acknowledgement() {
+        // The node's clock is 200 seconds ahead: inside the default bound.
+        // A relay that edited HELLO_ACK to this value must not move the
+        // invocation's time.
+        let before = local_unix_secs();
+        let (client_io, server_io) = duplex(64 * 1024);
+        let server = spawn_clocked_node(server_io, before + 200);
+        let mut c = tokio::time::timeout(LIMIT, AgentClient::over(client_io))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = c
+            .request_authorized::<serde_json::Value>(&credentials(), &scope(), &navigate())
+            .await
+            .unwrap();
+        let after = local_unix_secs();
+        let (time, exp) = tokio::time::timeout(LIMIT, server)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("an AUTH_REQUEST");
+        assert!(
+            (before..=after).contains(&time),
+            "{time} not in {before}..={after}"
+        );
+        assert_eq!(exp, time + DEFAULT_INVOCATION_LIFETIME_SECS);
+    }
+
+    #[tokio::test]
+    async fn the_clock_bound_and_the_lifetime_are_configurable() {
+        assert!(credentials().with_lifetime_secs(0).is_err());
+        assert!(credentials()
+            .with_lifetime_secs(MAX_INVOCATION_LIFETIME_SECS + 1)
+            .is_err());
+        let c = credentials().with_lifetime_secs(30).unwrap();
+        assert_eq!(c.lifetime_secs(), 30);
+        let command_bytes = native::encode_command(&navigate()).unwrap();
+        let invocation = c
+            .invocation(&scope(), &command_bytes, [1; 32], NOW, [2; 16])
+            .unwrap();
+        assert_eq!(invocation.body.exp, NOW + 30);
+        // A wider clock bound lets a node that is an hour off through.
+        let wide = credentials().with_max_clock_skew_secs(7_200);
+        assert_eq!(wide.max_clock_skew_secs(), 7_200);
+        let now = local_unix_secs();
+        let (client_io, server_io) = duplex(64 * 1024);
+        let server = spawn_clocked_node(server_io, now + 3_600);
+        let mut client = tokio::time::timeout(LIMIT, AgentClient::over(client_io))
+            .await
+            .unwrap()
+            .unwrap();
+        let outcome = client
+            .request_authorized::<serde_json::Value>(&wide, &scope(), &navigate())
+            .await
+            .unwrap();
+        assert!(outcome.reply.is_err());
+        assert!(tokio::time::timeout(LIMIT, server)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]
