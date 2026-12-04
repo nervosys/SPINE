@@ -606,3 +606,4 @@ Every decision below is provisional and the project owner's to overturn. Nothing
 7. A test lists every domain string and checks the shape rule (P61). The mesh session labels are a documented exception.
 8. A public key whose `y` is `2^255 - 19` or more is refused everywhere a key is read from the wire or a file, by one function (`spine_name::pubkey`, P62). The mesh session handshake is not changed.
 9. Five rule-level tests in `src/spine-authority/tests/rules.rs`, each naming the line it pins: a path prefix matches by component; a prefix child under an exact parent is refused; `nbf` and `exp` are checked on every grant; a grant with `delegable` 0 cannot have a child; a nonce is recorded only when every check passed. No behaviour changed.
+10. The cheap half of step 9 is evaluated before step 5, and the invocation's signature after step 8 (P63). Step numbers are unchanged; a request that breaks two rules is refused for the rule evaluated first.

@@ -337,7 +337,14 @@ fn check_well_formed(chain: &Chain) -> Result<(), Denial> {
     Ok(())
 }
 
-fn check_invocation(
+/// The part of step 9 that needs no signature: the invocation is well formed,
+/// cites this chain's last grant, is by that grant's audience, is for this
+/// recipient and session, is inside its own lifetime and above the ledger's
+/// low-water mark, and its nonce is unseen. It runs before any signature is
+/// verified (see [`verify`]), so a replayed, stale or misdirected request is
+/// refused for the price of a few comparisons and a table lookup, not nine
+/// signature verifications. Every refusal here keeps its step number, 9.
+fn check_invocation_unsigned(
     invocation: &Invocation,
     leaf: &Grant,
     leaf_id: &GrantId,
@@ -374,9 +381,6 @@ fn check_invocation(
     if body.time < ledger.low_water() {
         return Err(Denial::InvocationBelowFloor);
     }
-    if !invocation.verify_signature() {
-        return Err(Denial::InvocationSignature);
-    }
     if ledger.nonce_seen(&body.invoker, &body.nonce) {
         return Err(Denial::NonceReplayed);
     }
@@ -386,7 +390,13 @@ fn check_invocation(
 /// Verifies an invocation against a chain: the eleven steps, in order.
 ///
 /// Returns the [`Decision`] if every step passes, otherwise the first
-/// [`Denial`]. `revocations` and `ledger` are read, never written; see
+/// [`Denial`]. The step numbers name the rule that was broken; the order of
+/// evaluation puts the cheap half of step 9 (everything about the invocation
+/// that needs no signature) between steps 4 and 5, so no signature is
+/// verified for a request that would be refused for its time, its nonce, its
+/// session or its recipient. A request that breaks two rules is refused for
+/// the one that is evaluated first, and that is not always the lower number.
+/// `revocations` and `ledger` are read, never written; see
 /// [`crate::MemoryLedger::charge`] for the caller's part. Step 8 asks
 /// [`RevocationView::chain_revoked`].
 pub fn verify(
@@ -441,6 +451,10 @@ pub fn verify(
         }
     }
 
+    // Step 9, first half: the invocation's own cheap checks, before any
+    // signature is verified.
+    check_invocation_unsigned(invocation, leaf, leaf_id, ctx, skew, ledger)?;
+
     // Step 5: every signature verifies against the issuer's key. Layer 2 has
     // no key succession yet, so the issuer's current key is `iss`.
     for grant in &chain.grants {
@@ -476,8 +490,10 @@ pub fn verify(
         _ => return Err(Denial::RevocationDataStale),
     }
 
-    // Step 9: the invocation itself.
-    check_invocation(invocation, leaf, leaf_id, ctx, skew, ledger)?;
+    // Step 9, second half: the invocation's signature.
+    if !invocation.verify_signature() {
+        return Err(Denial::InvocationSignature);
+    }
 
     // Step 10: the operation is inside the last grant. Attenuation (step 6)
     // makes the last grant a subset of every grant before it.

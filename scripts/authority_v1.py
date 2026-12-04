@@ -804,6 +804,28 @@ def verify_inner(c):
         if bodies[i]["iss"] != bodies[i - 1]["aud"] or bodies[i]["parent"] != ids[i - 1]:
             deny("BrokenLink")
 
+    # Step 9, first half: the invocation's cheap checks, before any signature is verified.
+    if (ib["v"] != INVOCATION_VERSION or ib["time"] >= ib["exp"] or not ib["res"]
+            or any(not segments_ok(r["path"]) for r in ib["res"])
+            or not key_canonical(ib["invoker"]) or not key_canonical(ib["recipient"])):
+        deny("InvocationMalformed")
+    if ib["leaf"] != ids[-1]:
+        deny("ChainMismatch")
+    if ib["invoker"] != bodies[-1]["aud"]:
+        deny("InvokerNotAudience")
+    if ib["recipient"] != bytes.fromhex(c["recipient"]):
+        deny("WrongRecipient")
+    if ib["session"] != bytes.fromhex(c["session"]):
+        deny("WrongSession")
+    if (ib["time"] > now or max(now - ib["time"], 0) > MAX_INVOCATION_AGE_SECS
+            or now >= ib["exp"] or ib["exp"] - ib["time"] > MAX_INVOCATION_AGE_SECS):
+        deny("InvocationStale")
+    if ib["time"] < c.get("low_water", 0):
+        deny("InvocationBelowFloor")
+    for s in c["seen_nonces"]:
+        if bytes.fromhex(s["invoker"]) == ib["invoker"] and bytes.fromhex(s["nonce"]) == ib["nonce"]:
+            deny("NonceReplayed")
+
     # Step 5
     for g in grants:
         if not verify_cached(g["body"]["iss"], GRANT_DOMAIN + encode(g["body"]), g["sig"]):
@@ -830,29 +852,9 @@ def verify_inner(c):
     if as_of is None or max(now - as_of, 0) > bounds[ib["effect"]]:
         deny("RevocationDataStale")
 
-    # Step 9
-    if (ib["v"] != INVOCATION_VERSION or ib["time"] >= ib["exp"] or not ib["res"]
-            or any(not segments_ok(r["path"]) for r in ib["res"])
-            or not key_canonical(ib["invoker"]) or not key_canonical(ib["recipient"])):
-        deny("InvocationMalformed")
-    if ib["leaf"] != ids[-1]:
-        deny("ChainMismatch")
-    if ib["invoker"] != bodies[-1]["aud"]:
-        deny("InvokerNotAudience")
-    if ib["recipient"] != bytes.fromhex(c["recipient"]):
-        deny("WrongRecipient")
-    if ib["session"] != bytes.fromhex(c["session"]):
-        deny("WrongSession")
-    if (ib["time"] > now or max(now - ib["time"], 0) > MAX_INVOCATION_AGE_SECS
-            or now >= ib["exp"] or ib["exp"] - ib["time"] > MAX_INVOCATION_AGE_SECS):
-        deny("InvocationStale")
-    if ib["time"] < c.get("low_water", 0):
-        deny("InvocationBelowFloor")
+    # Step 9, second half: the invocation's signature
     if not verify_cached(ib["invoker"], INVOCATION_DOMAIN + encode(ib), inv["sig"]):
         deny("InvocationSignature")
-    for s in c["seen_nonces"]:
-        if bytes.fromhex(s["invoker"]) == ib["invoker"] and bytes.fromhex(s["nonce"]) == ib["nonce"]:
-            deny("NonceReplayed")
 
     # Step 10
     leaf = bodies[-1]
@@ -1674,6 +1676,23 @@ def make_cases():
     add(c)
     c, _, _ = chain_case("invocation-sixty-one-seconds-old", "one more than the maximum age",
                          refused("InvocationStale"), inv={"time": NOW - 61})
+    add(c)
+    # The cheap half of step 9 is evaluated before any signature: a request that breaks it and also
+    # carries a bad signature is refused for the cheap rule.
+    c, _, _ = chain_case("stale-invocation-with-a-bad-chain-signature",
+                         "grant 2 is signed by mallory and the invocation is 61 seconds old: refused at step 9 "
+                         "before any signature is verified",
+                         refused("InvocationStale"), signers=["owner", "mallory", "bob"], inv={"time": NOW - 61})
+    add(c)
+    c, _, _ = chain_case("wrong-session-with-a-bad-chain-signature",
+                         "grant 2 is signed by mallory and the invocation names another session",
+                         refused("WrongSession"), signers=["owner", "mallory", "bob"],
+                         inv={"session": bytes([0x66]) * 32})
+    add(c)
+    c, _, _ = chain_case("replayed-nonce-with-a-bad-invocation-signature",
+                         "mallory signs the invocation and carol's nonce is in the ledger: the nonce is looked up "
+                         "before the invocation's signature is verified",
+                         refused("NonceReplayed"), inv_signer="mallory", seen=[("carol", 7)])
     add(c)
     c, _, _ = chain_case("invocation-fifty-nine-seconds-old", "the oldest that has not reached its exp (NOW + 1)", ok(),
                          inv={"time": NOW - 59})

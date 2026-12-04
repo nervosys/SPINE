@@ -127,9 +127,60 @@ fn the_fail_closed_defaults_refuse() {
         run_full(&grants, &inv, &c, &NoRevocationData, &w.ledger()),
         Err(Denial::RevocationDataStale)
     );
+    // `NoLedger` says every nonce was seen and puts the low-water mark at the
+    // top, so an invocation is refused at step 9 whichever of the two is read
+    // first; the mark is read first.
     assert_eq!(
         run_full(&grants, &inv, &c, &w.revocations(), &NoLedger),
+        Err(Denial::InvocationBelowFloor)
+    );
+    assert_eq!(NoLedger.low_water(), u64::MAX);
+    assert!(NoLedger.nonce_seen(&public(&w.keys[3]), &[7u8; 16]));
+}
+
+#[test]
+fn the_cheap_half_of_step_9_runs_before_any_signature() {
+    // A stale invocation over a chain whose signature is bad: step 9 refuses it,
+    // although step 5 is also broken, because no signature is looked at first.
+    let w = World::new();
+    let mut grants = w.grants();
+    grants[2].signature[0] ^= 1;
+    let mut stale = w.clone_inv_at(NOW - 61);
+    stale.leaf = grants[2].id().unwrap();
+    let inv = Invocation::sign(&w.keys[3], stale).unwrap();
+    let roots = w.roots();
+    let c = ctx(&w, &roots);
+    assert_eq!(
+        run_full(&grants, &inv, &c, &w.revocations(), &w.ledger()),
+        Err(Denial::InvocationStale)
+    );
+    // The same bad chain with a good invocation is refused at step 5.
+    let good = w.invocation(&grants);
+    assert_eq!(
+        run_full(&grants, &good, &c, &w.revocations(), &w.ledger()),
+        Err(Denial::BadGrantSignature)
+    );
+    // A replayed nonce under a wrong invocation signature is a replay: the
+    // ledger is read before the invocation's signature is verified.
+    let mut ledger = MemoryLedger::new();
+    let grants = w.grants();
+    let decision = run_full(
+        &grants,
+        &w.invocation(&grants),
+        &c,
+        &w.revocations(),
+        &ledger,
+    )
+    .unwrap();
+    ledger.charge(&decision).unwrap();
+    let forged = w.invocation_by(&grants, &w.keys[0]);
+    assert_eq!(
+        run_full(&grants, &forged, &c, &w.revocations(), &ledger),
         Err(Denial::NonceReplayed)
+    );
+    assert_eq!(
+        run_full(&grants, &forged, &c, &w.revocations(), &w.ledger()),
+        Err(Denial::InvocationSignature)
     );
 }
 
