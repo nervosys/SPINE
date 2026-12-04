@@ -181,7 +181,7 @@ fn tamper(label: &str, g: &mut Grant) {
 }
 
 #[test]
-fn changing_any_field_breaks_the_signature_and_changes_the_id() {
+fn changing_any_field_breaks_the_signature_and_only_the_body_moves_the_id() {
     let labels = [
         "version",
         "iss",
@@ -213,7 +213,13 @@ fn changing_any_field_breaks_the_signature_and_changes_the_id() {
         tamper(label, &mut g);
         assert_ne!(g, original, "{label} changed nothing");
         assert!(!g.verify_signature(), "{label}: signature still verifies");
-        assert_ne!(g.id().unwrap(), original.id().unwrap(), "{label}: same id");
+        // The id covers the body and not the signature (decision P55), so two
+        // signatures over one body are one grant to a revocation.
+        if label.starts_with("signature") {
+            assert_eq!(g.id().unwrap(), original.id().unwrap(), "{label}: id moved");
+        } else {
+            assert_ne!(g.id().unwrap(), original.id().unwrap(), "{label}: same id");
+        }
     }
 }
 
