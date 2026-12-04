@@ -52,7 +52,7 @@ use tokio::sync::{mpsc, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 
 use spine_iron::ed25519::SigningKey;
 use spine_session::handshake::{
-    HandshakeError, Initiator, Responder, Session, MAX_HANDSHAKE_BYTES,
+    HandshakeError, HandshakePolicy, Initiator, MeshKey, Responder, Session, MAX_HANDSHAKE_BYTES,
 };
 
 use crate::mesh::MeshEnvelope;
@@ -447,7 +447,10 @@ where
 
 // ─────────────────────────── Encrypted connections ──────────────────────────
 
-/// Perform the dialing half of a [`spine_session::handshake`] over a socket.
+/// Perform the dialing half of a [`spine_session::handshake`] over a socket,
+/// with the node's Ed25519 key and the default policy (handshake v2,
+/// MLKEM1024-P384). Ed25519 authentication is reported as not quantum-safe;
+/// [`client_handshake_with`] takes a P-384 [`MeshKey`] and a policy.
 ///
 /// `expected_peer` pins the far end to the mesh identity we meant to reach.
 /// Passing `None` is the bootstrap case: dialing an address whose identity is
@@ -457,9 +460,25 @@ pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     signing: &SigningKey,
     expected_peer: Option<&[u8; 32]>,
 ) -> Result<Session, NameMeshError> {
+    client_handshake_with(
+        stream,
+        &MeshKey::from(signing),
+        &HandshakePolicy::default(),
+        expected_peer,
+    )
+    .await
+}
+
+/// As [`client_handshake`], with any mesh key and an explicit policy.
+pub async fn client_handshake_with<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    key: &MeshKey,
+    policy: &HandshakePolicy,
+    expected_peer: Option<&[u8; 32]>,
+) -> Result<Session, NameMeshError> {
     tokio::time::timeout(
         ConnectionLimits::default().handshake_timeout,
-        client_handshake_inner(stream, signing, expected_peer),
+        client_handshake_inner(stream, key, policy, expected_peer),
     )
     .await
     .map_err(|_| NameMeshError::Transport("mesh handshake deadline exceeded".into()))?
@@ -467,15 +486,17 @@ pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn client_handshake_inner<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    signing: &SigningKey,
+    key: &MeshKey,
+    policy: &HandshakePolicy,
     expected_peer: Option<&[u8; 32]>,
 ) -> Result<Session, NameMeshError> {
-    let (initiator, hello) = Initiator::start(signing);
+    let (initiator, hello) = Initiator::start(key, policy)
+        .map_err(|e| NameMeshError::Transport(format!("handshake: {e}")))?;
     write_frame(stream, &hello).await?;
     let reply = read_frame(stream, MAX_HANDSHAKE_BYTES)
         .await?
         .ok_or_else(|| NameMeshError::Transport("peer closed during handshake".into()))?;
-    initiator
+    let session = initiator
         .finish(&reply, expected_peer)
         .map_err(|e| match e {
             // Distinct from every other handshake failure: the peer proved a
@@ -484,7 +505,22 @@ async fn client_handshake_inner<S: AsyncRead + AsyncWrite + Unpin>(
                 NameMeshError::PinMismatch { expected, got }
             }
             other => NameMeshError::Transport(format!("handshake: {other}")),
-        })
+        })?;
+    log_report(&session);
+    Ok(session)
+}
+
+/// Say what a handshake fell short of CNSA 2.0 by, if anything (the D6
+/// diagnostic). It changes nothing on the wire.
+fn log_report(session: &Session) {
+    let report = session.report();
+    if !report.notices.is_empty() {
+        tracing::info!(
+            peer = %hex_prefix(session.peer_identity()),
+            "{}",
+            report.summary()
+        );
+    }
 }
 
 /// A short, log-safe rendering of a mesh key.
@@ -604,14 +640,25 @@ impl PinBook {
     }
 }
 
-/// Perform the accepting half of a handshake over a socket.
+/// Perform the accepting half of a handshake over a socket, with the node's
+/// Ed25519 key and the default policy: handshake v2 only, version 1 refused.
+/// [`server_handshake_with`] takes a P-384 [`MeshKey`] and a policy.
 pub async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     signing: &SigningKey,
 ) -> Result<Session, NameMeshError> {
+    server_handshake_with(stream, &MeshKey::from(signing), &HandshakePolicy::default()).await
+}
+
+/// As [`server_handshake`], with any mesh key and an explicit policy.
+pub async fn server_handshake_with<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    key: &MeshKey,
+    policy: &HandshakePolicy,
+) -> Result<Session, NameMeshError> {
     tokio::time::timeout(
         ConnectionLimits::default().handshake_timeout,
-        server_handshake_inner(stream, signing),
+        server_handshake_inner(stream, key, policy),
     )
     .await
     .map_err(|_| NameMeshError::Transport("mesh handshake deadline exceeded".into()))?
@@ -619,14 +666,16 @@ pub async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
 
 async fn server_handshake_inner<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
-    signing: &SigningKey,
+    key: &MeshKey,
+    policy: &HandshakePolicy,
 ) -> Result<Session, NameMeshError> {
     let hello = read_frame(stream, MAX_HANDSHAKE_BYTES)
         .await?
         .ok_or_else(|| NameMeshError::Transport("peer closed during handshake".into()))?;
-    let accepted = Responder::accept(signing, &hello)
+    let accepted = Responder::accept(key, &hello, policy)
         .map_err(|e| NameMeshError::Transport(format!("handshake: {e}")))?;
     write_frame(stream, &accepted.reply).await?;
+    log_report(&accepted.session);
     Ok(accepted.session)
 }
 
@@ -882,7 +931,9 @@ pub struct TcpNameTransport {
 pub enum Security {
     /// No transport encryption. Signed envelopes only.
     Plaintext,
-    /// ML-KEM-768 + Ed25519 handshake, AES-256-GCM frames.
+    /// The mesh handshake (v2: MLKEM1024-P384 from IronCrypto, HKDF-SHA-384),
+    /// AES-256-GCM frames. The node's Ed25519 key authenticates it, reported
+    /// as not quantum-safe until node keys move to P-384.
     ///
     /// Boxed because a `SigningKey` dwarfs the empty `Plaintext` variant, and an
     /// un-boxed variant would size every `Security` — including a plaintext
@@ -1077,7 +1128,12 @@ impl TcpNameTransport {
                 let expected = required.or_else(|| self.expected_identity(agent));
                 let outcome = tokio::time::timeout(
                     self.limits.handshake_timeout,
-                    client_handshake_inner(&mut stream, signing, expected.as_ref()),
+                    client_handshake_inner(
+                        &mut stream,
+                        &MeshKey::from(signing),
+                        &HandshakePolicy::default(),
+                        expected.as_ref(),
+                    ),
                 )
                 .await
                 .map_err(|_| NameMeshError::Transport("mesh handshake deadline exceeded".into()))?;
@@ -1197,7 +1253,12 @@ impl TcpNameTransport {
                 let expected = self.pins.expected(endpoint);
                 let outcome = tokio::time::timeout(
                     self.limits.handshake_timeout,
-                    client_handshake_inner(&mut stream, &cfg.signing, expected.as_ref()),
+                    client_handshake_inner(
+                        &mut stream,
+                        &MeshKey::from(&cfg.signing),
+                        &HandshakePolicy::default(),
+                        expected.as_ref(),
+                    ),
                 )
                 .await
                 .map_err(|_| NameMeshError::Transport("mesh handshake deadline exceeded".into()))?;
@@ -1347,6 +1408,24 @@ impl MeshListener {
     /// The handshake runs on the connection's own task, so a peer that stalls
     /// mid-handshake cannot hold up the accept loop.
     pub async fn serve_with(self, inbound: mpsc::Sender<Inbound>, signing: Option<SigningKey>) {
+        self.serve_with_policy(
+            inbound,
+            signing.map(MeshKey::from),
+            HandshakePolicy::default(),
+        )
+        .await
+    }
+
+    /// As [`serve_with`](Self::serve_with), with any mesh key and an explicit
+    /// handshake policy: `cnsa2` to refuse everything but MLKEM1024-P384 with
+    /// ECDSA P-384, or `accept_legacy_v1` to answer peers still on handshake v1.
+    pub async fn serve_with_policy(
+        self,
+        inbound: mpsc::Sender<Inbound>,
+        key: Option<MeshKey>,
+        policy: HandshakePolicy,
+    ) {
+        let policy = Arc::new(policy);
         let admission = Arc::new(Semaphore::new(self.limits.max_connections));
         loop {
             match self.listener.accept().await {
@@ -1359,15 +1438,16 @@ impl MeshListener {
                     let _ = stream.set_nodelay(true);
                     let inbound = inbound.clone();
                     let limits = self.limits;
-                    match signing.clone() {
+                    match key.clone() {
                         None => {
                             attach_bounded(stream, inbound, limits, Some(permit));
                         }
                         Some(key) => {
+                            let policy = policy.clone();
                             tokio::spawn(async move {
                                 match tokio::time::timeout(
                                     limits.handshake_timeout,
-                                    server_handshake_inner(&mut stream, &key),
+                                    server_handshake_inner(&mut stream, &key, &policy),
                                 )
                                 .await
                                 {
@@ -1719,6 +1799,42 @@ mod tests {
         )
         .await
         .is_ok());
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// A `cnsa2` listener completes with a P-384 dialer on MLKEM1024-P384 and
+    /// refuses an Ed25519 one; a default listener takes the Ed25519 dialer and
+    /// reports it.
+    #[tokio::test]
+    async fn a_cnsa2_listener_takes_p384_and_refuses_ed25519() {
+        let listener = MeshListener::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, _receiver) = mpsc::channel(4);
+        let server_key = MeshKey::generate().unwrap();
+        let server_id = server_key.identity();
+        let server = tokio::spawn(listener.serve_with_policy(
+            sender,
+            Some(server_key),
+            HandshakePolicy::cnsa2(),
+        ));
+
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let session = client_handshake_with(
+            &mut stream,
+            &MeshKey::generate().unwrap(),
+            &HandshakePolicy::cnsa2(),
+            Some(&server_id),
+        )
+        .await
+        .unwrap();
+        assert!(session.report().cnsa2 && session.report().notices.is_empty());
+
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let ed = SigningKey::from_bytes(&[56; 32]);
+        assert!(client_handshake(&mut stream, &ed, None).await.is_err());
         server.abort();
         let _ = server.await;
     }

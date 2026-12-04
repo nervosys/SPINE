@@ -29,6 +29,11 @@ Terms:
 
 ## 2. The mesh handshake as deployed
 
+> **Update 2026-12-03: handshake version 2.** The mesh handshake is now `spine-mesh-hs-v2`, on IronCrypto with CNSA 2.0 as the default: the MLKEM1024-P384 hybrid KEM (`ic_hpke::mlkem1024_p384`; X-Wing, `ic_hpke::xwing`, as the named fallback for a peer that cannot use P-384), ECDSA P-384 with SHA-384 authentication through the IronKeys `Signer` interface (Ed25519 still verified, reported as not quantum-safe), a SHA-384 transcript, HKDF-SHA-384 with infos `spine-mesh-v2-i2r` / `spine-mesh-v2-r2i`, and the same AES-256-GCM record layer. The suite byte and both signature-algorithm bytes are signed. Messages are 1840 and 1837 bytes with MLKEM1024-P384 and P-384 keys. The `cnsa2` profile refuses X-Wing, Ed25519 and version 1. The full v2 construction is in `HANDSHAKE-REVIEW.md` section 3.
+>
+> The rest of this section describes **version 1** (`spine-mesh-hs-v1`), which is now answered only when `HandshakePolicy::accept_legacy_v1` is set (never under `cnsa2`), reported every time, and runs on IronCrypto's ML-KEM-768 rather than RustCrypto's `ml-kem`. Its line citations are to commit `7f7d1fc` and no longer match `handshake.rs`. The statement in 2.10 that there is no version field still holds: version 2 is a new label.
+
+
 ### 2.1 Where it runs
 
 `spine-core` joins the namespace in `join_with_application` (`src/spine-core/src/namespace.rs:46-83`). It reads or creates a 32-byte seed from `cfg.key_path`, derives one Ed25519 `SigningKey` from it, and builds `TcpNameTransport` with `Security::Encrypted` using that key (`namespace.rs:59-64`). The same key is passed to the listener (`namespace.rs:75-83`). Every mesh connection, dialed or accepted, therefore performs the handshake below, over TCP. Plaintext mode exists (`Security::Plaintext`, `mesh_tcp.rs:704-713`) but `namespace.rs` does not select it.

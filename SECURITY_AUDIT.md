@@ -32,11 +32,11 @@ What the stack crates under `src/` use, from their manifests and code. "Validate
 
 | Primitive | Where | Crate and version (manifest) | Notes |
 | --- | --- | --- | --- |
-| ML-KEM-768 (FIPS 203) | mesh handshake (`spine-session`) | `ml-kem 0.2` | Ephemeral per connection |
+| MLKEM1024-P384 (ML-KEM-1024 + ECDH P-384), X-Wing fallback | mesh handshake v2 (`spine-session`) | IronCrypto `ic-hpke` 0.5 through `spine-iron` (was RustCrypto `ml-kem 0.2`, ML-KEM-768 alone) | Ephemeral per connection; ML-KEM-768 alone only for version 1 peers under `accept_legacy_v1`, from `ic-mlkem` |
 | ECDSA P-384 with SHA-384 | name records of P-384 `did:` names (the default for new names since 2026-12-03), development certificates | IronCrypto `ic-ec` 0.5 through `spine-iron`; certificates by IronPKI 0.5 | RFC 6979 nonces, low `s` required (spec 02-names.md 3.4) |
-| Ed25519 | handshake, Ed25519 name records, mesh envelopes, authority grants, invocations, receipts, revocations | IronCrypto `ic-ec` 0.5 through `spine-iron` (was `ed25519-dalek 2`) | Strict verification (`verify_strict`, the same profile) at `handshake.rs:168`, in `spine-name` records, `spine-mesh` `identity.rs` and throughout `spine-authority` (`grant.rs`, `invocation.rs`, `receipt.rs`, `revocation.rs`) |
-| AES-256-GCM | mesh frames | `aes-gcm 0.10` | Counter nonce per direction, counter as AAD (`handshake.rs:483`, `:509`) |
-| HKDF-SHA-256 | handshake key derivation | IronCrypto `ic-kdf` 0.5 through `spine-iron` (was `hkdf 0.12`) | Salt = hash of both handshake messages |
+| Ed25519 | handshake (Ed25519 mesh keys, reported as not quantum-safe), Ed25519 name records, mesh envelopes, authority grants, invocations, receipts, revocations | IronCrypto `ic-ec` 0.5 through `spine-iron` (was `ed25519-dalek 2`) | Strict verification (`verify_strict`, the same profile) in `handshake.rs` `verify`, in `spine-name` records, `spine-mesh` `identity.rs` and throughout `spine-authority` (`grant.rs`, `invocation.rs`, `receipt.rs`, `revocation.rs`) |
+| AES-256-GCM | mesh frames | IronCrypto `ic-cipher` 0.5 through `spine-iron` (was `aes-gcm 0.10`) | Counter nonce per direction, counter as AAD (`Session::seal`, `Session::open`) |
+| HKDF-SHA-384 (HKDF-SHA-256 for version 1) | handshake key derivation | IronCrypto `ic-kdf` 0.5 through `spine-iron` (was `hkdf 0.12`) | Salt = hash of both handshake messages |
 | SHA-256 | names, resources, authority ids, operation hashes | IronCrypto `ic-hash` 0.5 through `spine-iron` (was `sha2 0.10`) | |
 | TLS 1.3 (servers); TLS 1.3 then 1.2 (clients) | native TCP and WebSocket, gateway and metrics when fronted | `rustls 0.23` without default features, with IronCrypto's `ic-rustls` 0.5 provider chosen explicitly by core and SDK (`spine_iron::tls`) | CNSA-first profile; see the README's Cryptography section |
 | OS randomness | ephemeral KEM keys | `rand 0.8` `OsRng` (`handshake.rs:80`, `:202`, `:335`) | The `_with_rng` seams require `CryptoRng` and exist for tests |

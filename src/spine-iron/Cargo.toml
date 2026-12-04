@@ -14,6 +14,9 @@ description = "SPINE's binding to the IronSecurity stack: IronCrypto hashes, Ed2
 default = []
 # The rustls profiles (ic-rustls) and their diagnostics.
 tls = ["dep:rustls", "dep:ic-rustls", "dep:ic-mlkem", "dep:ironpki"]
+# The mesh handshake: hybrid KEMs (MLKEM1024-P384, X-Wing), ML-KEM-768 for the
+# legacy v1 handshake only, and AES-256-GCM.
+mesh = ["dep:ic-hpke", "dep:ic-mlkem", "dep:ic-cipher"]
 # Development certificates issued with IronPKI, and PEM through ic-pkix.
 pki = ["dep:ironpki", "dep:pki-core", "dep:pki-sig", "dep:pki-drbg", "dep:pki-pkix"]
 
@@ -28,6 +31,9 @@ ic-pkix.workspace = true
 # The IronKeys provider interface and IronCrypto's software provider.
 ic-sig.workspace = true
 ic-mlkem = { workspace = true, optional = true }
+# The mesh handshake's KEMs and AEAD (feature `mesh`).
+ic-hpke = { workspace = true, optional = true }
+ic-cipher = { workspace = true, optional = true }
 ic-rustls = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 # IronPKI 0.5.0 is built on IronCrypto 0.4, so issuance speaks that version's

@@ -39,7 +39,7 @@ An envelope carries `from`, an `AgentId`. `AgentId` is a UUID, but for every ide
 
 | Entry point | What authenticates the connection | `peer` passed to `handle_envelope_from_peer` |
 | --- | --- | --- |
-| TCP, encrypted (`Security::Encrypted`) | `spine-session` handshake: the peer proved an Ed25519 key (`ReplyPath::authenticated_peer`). Pinned to the key the dialer expects, see "Identity pinning" below | `Some(session key)` |
+| TCP, encrypted (`Security::Encrypted`) | `spine-session` handshake (v2, MLKEM1024-P384): the peer proved its mesh key, Ed25519 for daemon nodes today or ECDSA P-384 through `client_handshake_with` (`ReplyPath::authenticated_peer` carries its 32-byte identity). Pinned to the key the dialer expects, see "Identity pinning" below | `Some(session key)` |
 | TCP, plaintext | nothing | `None` |
 | WebSocket, encrypted / plaintext | as TCP, through the same `pump` | `Some(session key)` / `None` |
 | QUIC, `authenticated` | TLS 1.3, with the server certificate verified against the set given to `QuicNameTransport::trust_certificate` (empty by default), plus a mesh handshake on the first stream. The key it proves is kept for the whole connection and carried by every later stream's reply path (`SocketTransport::from_authenticated_writer`); a connection that fails the handshake is closed and none of its streams is read. Not bound to the TLS channel (see below). Pinned like TCP | `Some(handshake key)` |

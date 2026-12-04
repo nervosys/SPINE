@@ -1,6 +1,6 @@
 # spine-session
 
-Authenticated, forward-secret session handshake for the SPINE mesh (ML-KEM-768 + Ed25519 + AES-256-GCM)
+Authenticated, forward-secret session handshake for the SPINE mesh (MLKEM1024-P384 + ECDSA P-384 + AES-256-GCM, on IronCrypto)
 
 Part of [SPINE](https://github.com/nervosys/SPINE), an agentic-first web
 stack. This crate is published from the SPINE workspace and versioned with
@@ -18,7 +18,7 @@ API documentation: <https://docs.rs/spine-session>
 
 ## Workspace dependencies
 
-None.
+`spine-iron` (feature `mesh`), through which every primitive comes from IronCrypto.
 
 ## License
 

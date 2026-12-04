@@ -1,7 +1,7 @@
 //! The default build links no cryptography but IronCrypto's: `ring`,
-//! `aws-lc-rs`, `ed25519-dalek`, `sha2` and `rcgen` are absent from the
-//! workspace's normal dependency graph with default features (README,
-//! "Cryptography"). This asks Cargo itself, so a dependency that brings one
+//! `aws-lc-rs`, `ed25519-dalek`, `sha2`, `rcgen`, and the mesh handshake's
+//! former `ml-kem` and `aes-gcm` are absent from the workspace's normal
+//! dependency graph with default features (README, "Cryptography"). This asks Cargo itself, so a dependency that brings one
 //! back fails here even if no SPINE code names it.
 //!
 //! The opt-in `quic` features (quinn) and the gateway's `fips` feature
@@ -17,6 +17,8 @@ const ABSENT: &[&str] = &[
     "ed25519-dalek",
     "sha2",
     "rcgen",
+    "ml-kem",
+    "aes-gcm",
 ];
 
 fn workspace_root() -> PathBuf {

@@ -1,8 +1,15 @@
 # SPINE mesh handshake — review package
 
-A self-contained description of the `spine-mesh-hs-v1` handshake, written so a
+A self-contained description of the `spine-mesh-hs-v2` handshake, written so a
 cryptographer can review it without reading the codebase. Implementation:
 `src/spine-session/src/handshake.rs`.
+
+**Version 2, 2026-12-03.** The handshake moved onto IronCrypto with CNSA 2.0
+as the default: MLKEM1024-P384 instead of ML-KEM-768 alone, ECDSA P-384
+authentication (Ed25519 still verified and reported), SHA-384 and
+HKDF-SHA-384. Version 1 (`spine-mesh-hs-v1`) is answered only under an
+explicit compatibility setting (§3.1). Sections 2, 3 and 7 describe version 2;
+the concessions in §5 are unchanged unless marked.
 
 Corrected 2026-11-20 against the source at 3d58059; file paths updated after the handshake moved to `spine-session` and the mesh to `spine-mesh`. Line numbers are as of 3d58059 and may have shifted.
 
@@ -29,25 +36,33 @@ Assumed adversary:
 - **Active**: injects, replays, reorders, and drops; may impersonate an address.
 - **Not assumed**: compromise of a live endpoint's memory, or of the OS CSPRNG.
 
-Each node holds one long-term Ed25519 keypair. That key is not only a transport
-credential — the same public key is the node's position in the 256-bit DHT
+Each node holds one long-term mesh signing key: ECDSA P-384 for new keys
+(`MeshKey::generate`), Ed25519 for existing ones. The mesh daemon still passes
+the node's Ed25519 key, because node keys have not moved yet. That key is not
+only a transport credential — the same public key is the node's position in the 256-bit DHT
 keyspace and the authority half of every name it publishes. "The peer I dialed",
 "the node responsible for this key", and "the peer whose records I trust" are
 intended to be one fact rather than three.
 
 ## 2. Primitives
 
-| Role | Primitive |
-|---|---|
-| KEM | ML-KEM-768 (FIPS 203), `ml-kem` 0.2 |
-| Signatures | Ed25519, IronCrypto `ic-ec` through `spine-iron` (was `ed25519-dalek`); verification is strict, the profile `verify_strict` implemented (`handshake.rs:165`) |
-| KDF | HKDF-SHA-256, IronCrypto `ic-kdf` through `spine-iron` (was `hkdf`) |
-| AEAD | AES-256-GCM |
-| Transcript hash | SHA-256, IronCrypto `ic-hash` (was `sha2`) |
-| Randomness | OS CSPRNG (`rand::rngs::OsRng`) |
+Every primitive is IronCrypto's, through `spine-iron`. SPINE writes no
+combiner of its own.
 
-No classical/PQ hybrid KEM: ML-KEM-768 is used alone. Authentication is
-classical (Ed25519) and therefore not itself post-quantum; see §5.
+| Role | Default | Named fallback |
+|---|---|---|
+| KEM | MLKEM1024-P384: ML-KEM-1024 (FIPS 203) + ECDH P-384, SHA3-256 combiner per draft-irtf-cfrg-concrete-hybrid-kems, `ic_hpke::mlkem1024_p384` | X-Wing (ML-KEM-768 + X25519, draft-connolly-cfrg-xwing-kem), `ic_hpke::xwing`, only for a peer that cannot use P-384 |
+| Signatures | ECDSA P-384 with SHA-384, `ic-ec` through the IronKeys `Signer` interface (`spine_iron::keys`); verification refuses high-s | Ed25519, `ic-ec`, strict verification, for existing mesh keys |
+| KDF | HKDF-SHA-384, `ic-kdf` | |
+| AEAD | AES-256-GCM, `ic-cipher` | |
+| Transcript hash | SHA-384, `ic-hash` | |
+| Randomness | IronCrypto's OS-seeded DRBG (`ic_drbg::Rng::from_os`) | |
+
+The KEM is a hybrid: the session key stays secret while either ML-KEM or the
+elliptic-curve half does. Authentication is classical (ECDSA P-384 or
+Ed25519) and therefore not itself post-quantum; see §5. RustCrypto's `ml-kem`
+and `aes-gcm` are gone from the default build, and
+`src/spine-iron/tests/dependency_graph.rs` fails if either comes back.
 
 ## 3. The protocol
 
@@ -56,62 +71,103 @@ length-prefixed; messages are capped at 4096 bytes, checked before allocation.
 
 ```
 Constants
-  PROTOCOL_LABEL   = "spine-mesh-hs-v1"
-  LABEL_INITIATOR  = "spine-mesh-hs-v1/initiator"
-  LABEL_RESPONDER  = "spine-mesh-hs-v1/responder"
-  INFO_I2R         = "spine-mesh-i2r"
-  INFO_R2I         = "spine-mesh-r2i"
+  PROTOCOL_LABEL   = "spine-mesh-hs-v2"
+  LABEL_INITIATOR  = "spine-mesh-hs-v2/initiator"
+  LABEL_RESPONDER  = "spine-mesh-hs-v2/responder"
+  INFO_I2R         = "spine-mesh-v2-i2r"
+  INFO_R2I         = "spine-mesh-v2-r2i"
+  suite            = 0x01 MLKEM1024-P384 | 0x02 X-Wing          (one byte)
+  alg              = 0x01 ECDSA-P384-SHA384 | 0x02 Ed25519     (one byte)
+  pk               = 49-byte SEC1 compressed P-384 key | 32-byte Ed25519 key
+  id(pk)           = the Ed25519 key itself, or
+                     SHA-256("spine-mesh-p384-id-v1" 0x00 ‖ pk) for P-384
 
-Initiator I (long-term signing key sk_I, public id_I)
-Responder R (long-term signing key sk_R, public id_R)
+Initiator I (long-term signing key sk_I, public pk_I)
+Responder R (long-term signing key sk_R, public pk_R)
 
-I: (ek, dk) ← ML-KEM-768.KeyGen()                    [OS CSPRNG]
-   sig_I    ← Sign(sk_I, LABEL_INITIATOR ‖ ek ‖ id_I)
-   msg1     =  PROTOCOL_LABEL ‖ ek ‖ id_I ‖ sig_I     (field-framed)
+I: (seed, ek) ← KEM[suite].GenerateKeyPair()         [IronCrypto DRBG]
+   body1    =  PROTOCOL_LABEL ‖ suite ‖ ek ‖ alg_I ‖ pk_I   (field-framed)
+   sig_I    ← Sign(sk_I, LABEL_INITIATOR ‖ body1)
+   msg1     =  body1 ‖ sig_I
    I → R: msg1
 
-R: parse msg1; require |ek| = 1184, |id_I| = 32, |sig_I| = 64
-   verify sig_I under id_I over (LABEL_INITIATOR ‖ ek ‖ id_I)
-   (ct, ss) ← ML-KEM-768.Encapsulate(ek)             [OS CSPRNG]
-   sig_R    ← Sign(sk_R, LABEL_RESPONDER ‖ SHA-256(msg1) ‖ ct ‖ id_R)
-   msg2     =  PROTOCOL_LABEL ‖ ct ‖ id_R ‖ sig_R
+R: parse msg1; no trailing bytes; require |ek| for the suite and |pk_I|,
+   |sig_I| for alg_I; under cnsa2 require suite = MLKEM1024-P384 and
+   alg_I = ECDSA-P384
+   verify sig_I under pk_I over (LABEL_INITIATOR ‖ body1)
+   (ct, ss) ← KEM[suite].Encapsulate(ek)             [IronCrypto DRBG]
+   body2    =  PROTOCOL_LABEL ‖ ct ‖ alg_R ‖ pk_R
+   sig_R    ← Sign(sk_R, LABEL_RESPONDER ‖ SHA-384(msg1) ‖ body2)
+   msg2     =  body2 ‖ sig_R
    R → I: msg2
 
-I: parse msg2; require |ct| = 1088, |id_R| = 32, |sig_R| = 64
-   if a peer identity was pinned, require id_R = expected     (checked first)
-   verify sig_R under id_R over (LABEL_RESPONDER ‖ SHA-256(msg1) ‖ ct ‖ id_R)
-   ss ← ML-KEM-768.Decapsulate(dk, ct)
+I: parse msg2; no trailing bytes; require |ct| for the suite; under cnsa2
+   require alg_R = ECDSA-P384
+   if a peer identity was pinned, require id(pk_R) = expected  (checked first)
+   verify sig_R under pk_R over (LABEL_RESPONDER ‖ SHA-384(msg1) ‖ body2)
+   ss ← KEM[suite].Decapsulate(seed, ct)
 
 Both:
-   transcript = SHA-256(msg1 ‖ msg2)
-   HKDF-SHA-256(salt = transcript, ikm = ss)
+   HKDF-SHA-384(salt = SHA-384(msg1 ‖ msg2), ikm = ss)
      k_i2r = Expand(INFO_I2R, 32)
      k_r2i = Expand(INFO_R2I, 32)
 ```
+
+The suite and both algorithm bytes are inside the signed bytes, and the
+initiator alone chooses the suite: the responder accepts it or refuses, so
+there is nothing to negotiate down. ECDSA signatures are 96 bytes, `r ‖ s`.
+
+**Sizes.** MLKEM1024-P384 with P-384 keys: `msg1` 1840 bytes, `msg2` 1837.
+X-Wing with P-384 keys: 1391 and 1292. Ed25519 authentication makes each
+message 49 bytes shorter. (Version 1 was 1304 and 1208.)
+
+**Reports.** Every session carries a `HandshakeReport` (version, KEM, whether
+it is a hybrid, whether key establishment and cipher are the CNSA 2.0 choice,
+the peer's signature algorithm) with one notice per shortfall: the X-Wing
+fallback, Ed25519 authentication ("not quantum-safe"), version 1. The mesh
+logs the notices; nothing in the report changes a message.
+
+### 3.1 Version 1, for compatibility only
+
+Version 1 is the construction this package described before 2026-12-03:
+ML-KEM-768 alone, Ed25519, `msg1 = "spine-mesh-hs-v1" ‖ ek ‖ id_I ‖ sig_I`
+with `sig_I` over `"spine-mesh-hs-v1/initiator" ‖ ek ‖ id_I`,
+`msg2 = label ‖ ct ‖ id_R ‖ sig_R` with `sig_R` over
+`"spine-mesh-hs-v1/responder" ‖ SHA-256(msg1) ‖ ct ‖ id_R`, and
+HKDF-SHA-256(salt = SHA-256(msg1 ‖ msg2)) with infos `"spine-mesh-i2r"` and
+`"spine-mesh-r2i"`. It now runs on IronCrypto (`ic-mlkem`, `ic-kdf`,
+`ic-cipher`). A responder answers a version 1 hello only when
+`HandshakePolicy::accept_legacy_v1` is set, never under the `cnsa2` profile,
+and only with an Ed25519 key; every such session reports it. A test replays a
+handshake recorded from the RustCrypto implementation, so the two interoperate
+byte for byte. The default listener refuses version 1, and the daemon's dialer
+speaks only version 2, so an old node reaches a new one only by dialing a
+listener with compatibility switched on.
 
 ### Record layer
 
 Each direction has its own key and its own 64-bit counter. Nonce = the 8-byte
 big-endian counter left-padded into the 12-byte GCM nonce. The AAD is the
-8-byte big-endian counter (`handshake.rs:487` in `seal`, `:517` in `open`);
-`open` also requires the counter to equal the next expected value (`:507`).
-Separate keys per direction mean the two counters cannot collide, which is the
-failure mode that makes GCM catastrophic rather than merely broken. `dk` is
-zeroed on drop (`ZeroizeOnDrop`), as are session keys.
+8-byte big-endian counter (`Session::seal`, `Session::open`); `open` also
+requires the counter to equal the next expected value. Separate keys per
+direction mean the two counters cannot collide, which is the failure mode that
+makes GCM catastrophic rather than merely broken. The KEM seed (or version 1's
+`dk`) and the session keys are held in IronCrypto's `Zeroizing` buffers,
+wiped on drop. The record layer is the same in both versions.
 
 ## 4. Properties claimed
 
 1. **Confidentiality against a passive adversary**, including one who later
-   compromises either long-term key. `ss` is protected by an ephemeral ML-KEM
-   keypair that exists only for the connection; the long-term keys only ever
+   compromises either long-term key. `ss` is protected by an ephemeral hybrid
+   KEM keypair that exists only for the connection; the long-term keys only ever
    sign.
 2. **Forward secrecy**, on the same basis.
-3. **Responder authentication**: `sig_R` covers `SHA-256(msg1)`, which commits
+3. **Responder authentication**: `sig_R` covers `SHA-384(msg1)`, which commits
    to a freshly generated `ek`, so `msg2` cannot be replayed into another
    session. A dialer that pins `expected_peer` will not complete a handshake
    with any other identity.
 4. **Initiator authentication (limited)**: `sig_I` covers
-   `LABEL_INITIATOR ‖ ek ‖ id_I` only (`handshake.rs:215-219`). It shows that the
+   `LABEL_INITIATOR ‖ body1` only: the suite, `ek` and the initiator's own key. It shows that the
    holder of `sk_I` signed that ephemeral key at some time; it does not cover
    the responder's identity or any responder-supplied value, so it is not bound
    to this responder or this moment. The responder records `id_I` as the peer
@@ -120,8 +176,8 @@ zeroed on drop (`ZeroizeOnDrop`), as are session keys.
    handshake itself (see no key confirmation, §5).
 5. **Domain separation**: distinct labels for each signature and each derived
    key; a signature from one role cannot be replayed into the other.
-6. **Strict signature verification**: Ed25519 verification in the handshake
-   (`handshake.rs:165`), name records (`spine-name/src/record.rs:280`) and agent
+6. **Strict signature verification**: ECDSA P-384 verification refuses
+   high-s signatures. Ed25519 verification in the handshake, name records (`spine-name/src/record.rs:280`) and agent
    identities (`spine-mesh/src/identity.rs:126`) uses `verify_strict`
    (commit 3476769). `spine-agentic/src/swe.rs` was switched later the same day; an audit of
    the workspace found no other Ed25519 verification site and no other
@@ -133,17 +189,19 @@ zeroed on drop (`ZeroizeOnDrop`), as are session keys.
 
 **`InitiatorHello` is replayable, and a replay commits responder state.** A
 recorded `msg1` can be replayed to a responder, which will verify it, perform
-ML-KEM encapsulation, sign and return `msg2`, and attach a secure session bound
+the KEM encapsulation, sign and return `msg2`, and attach a secure session bound
 to the claimed `id_I` (`mesh_tcp.rs:449-458`, `:1139-1148`; it holds a connection
 permit until the connection closes). The responder never requires any message
 under the session keys to finish. Without `dk` a replayer cannot derive
 `k_i2r`/`k_r2i`, so it can neither read nor send a frame. Eliminating it needs a third message or a responder-supplied
 nonce. **Review question:** is the resulting responder-side work a meaningful
-DoS amplification, given ML-KEM encapsulation plus one Ed25519 verification per
-replayed hello?
+DoS amplification, given one hybrid encapsulation plus one signature verification
+and one signature per replayed hello?
 
 **Authentication is classically secure only.** Confidentiality is
-post-quantum (ML-KEM); the signatures are Ed25519. A future quantum adversary
+post-quantum (the ML-KEM half of the hybrid); the signatures are ECDSA P-384
+or Ed25519. CNSA 2.0's quantum-resistant signature, ML-DSA-87, is not yet in
+the handshake. A future quantum adversary
 could impersonate a node going forward, but could not decrypt recorded traffic.
 This was a deliberate ordering — recorded traffic is the harvest-now-decrypt-
 later asset — but it is worth confirming.
@@ -159,10 +217,13 @@ Only the record layer that follows is confidential.
 **No rekeying.** The two directional keys are fixed for the life of the
 session; there is no ratchet and no rekey message.
 
-**No downgrade negotiation, by construction.** There is one ciphersuite. The
-protocol label is compared for exact equality, so version skew is a refusal to
-talk rather than a negotiation. **Review question:** does the absence of a
-version field make a future migration harder than the downgrade risk it avoids?
+**No downgrade negotiation, by construction.** Updated 2026-12-03. The
+initiator names one suite in signed bytes and the responder accepts it or
+refuses; there is no list to strip. The protocol label is compared for exact
+equality: a version 2 node refuses a version 1 hello unless compatibility is
+switched on, and always under `cnsa2`. The label answered the earlier review
+question about migration: version 2 is a new label, and version 1 is kept
+behind a setting rather than negotiated.
 
 **Unpinned dialing happens once per bare seed address, per process.**
 Updated 2026-11-21 (the statement before this date, that every DHT dial made
@@ -237,16 +298,18 @@ by a test that does not actually test it.
 
 | Concern | Location |
 |---|---|
-| Message construction and parsing | `handshake.rs`, `Initiator::start`, `Responder::accept_with_rng` |
-| Signature coverage | the `LABEL_*` byte strings and their `to_sign` buffers |
+| Message construction and parsing | `handshake.rs`, `Initiator::start`, `Responder::accept`, `accept_v2`, `accept_v1` |
+| Policy (cnsa2, the fallback, version 1) | `HandshakePolicy::check_v2`, `legacy_allowed` |
+| KEMs and AEAD | `src/spine-iron/src/kem.rs`, `aead.rs` (wrappers over `ic-hpke`, `ic-mlkem`, `ic-cipher`) |
+| Signature coverage | the `V2_*` and `V1_*` byte strings and the `concat` buffers they open |
 | Key schedule | `Session::derive` |
 | Record layer, nonces, counters | `Session::seal` / `Session::open` |
 | Identity pinning | `Initiator::finish`, `expected_peer` |
 | Where pinning is skipped (first contact with an unconfigured seed only, since 2026-11-21) | `mesh_tcp.rs` / `mesh_ws.rs` / `mesh_quic.rs`, `provisional`; `PinBook` |
-| Test suite | `handshake.rs`, `mod tests` (25 tests) |
+| Test suite | `handshake/tests.rs` (41 tests, including the version 1 replay from `tests/data/v1-compat.txt`) |
 
 ## 8. Status
 
-Not externally reviewed. Appropriate for a mesh whose payloads are
+Not externally reviewed. IronCrypto is not CMVP validated. Appropriate for a mesh whose payloads are
 independently signed. **Not** a substitute for TLS where the transport is the
 only thing between an adversary and unauthenticated data.

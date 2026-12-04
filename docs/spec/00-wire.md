@@ -35,7 +35,7 @@ Where protection comes from today:
 - TLS 1.3 through rustls on the TCP and WebSocket listeners. It is off by default (`tls.enabled`), optionally with mutual TLS (`tls.mutual_tls`). The only authentication the daemon acts on is an X.509 client certificate or nothing. A client MAY also present a SPINE key with `IDENTIFY` (6.6): the daemon records it for its log, and it grants nothing.
 - A non-loopback `server.host` is refused at startup unless `tls.mutual_tls` is on or `server.allow_unauthenticated_remote` is set (`spine-core` `config.rs` `SpineConfig::validate`). Every connected client has full control of the node.
 - QUIC has no client authentication and its certificate is self-signed; startup with QUIC is refused when `tls.enabled` (`spine-core` `main.rs` `main`).
-- The mesh path runs a different handshake (`spine-session`: ML-KEM-768, Ed25519, AES-256-GCM) that has had no external review.
+- The mesh path runs a different handshake (`spine-session` v2: MLKEM1024-P384, ECDSA P-384 or Ed25519, AES-256-GCM, on IronCrypto) that has had no external review.
 
 Whether to run this wire over the `spine-session` handshake instead of TLS is an open question (Appendix C, G1). It stays open until that handshake is independently reviewed. The frame layer is agnostic: v1 frames would be the plaintext inside session records.
 

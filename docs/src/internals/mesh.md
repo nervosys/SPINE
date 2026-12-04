@@ -7,7 +7,7 @@ SPINE agents can form peer-to-peer mesh networks for decentralized communication
 The mesh networking layer provides:
 
 - **Ed25519 signing identity**: Cryptographic agent identity with fingerprinting
-- **Peer-to-peer connections**: Direct TCP, WebSocket and QUIC connections between agents, plaintext or with the encrypted `spine-session` handshake (ML-KEM-768 and Ed25519, AES-256-GCM frames; custom cryptography without external review)
+- **Peer-to-peer connections**: Direct TCP, WebSocket and QUIC connections between agents, plaintext or with the encrypted `spine-session` handshake (v2: MLKEM1024-P384 with ECDSA P-384 or Ed25519, AES-256-GCM frames, on IronCrypto; custom cryptography without external review)
 - **Name records**: Signed name records and their lookup RPC (`spine-name`, `naming_mesh`)
 - **Multi-hop routing**: Shortest-path message forwarding with TTL
 - **Gossip protocol**: Peer announcement propagation for network discovery

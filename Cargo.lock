@@ -1961,6 +1961,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ic-hpke"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f38f23bd59a19056887097fbc06712bf187e5afb4b8eb60536d610ae405aab8"
+dependencies = [
+ "ic-cipher 0.5.0",
+ "ic-core 0.5.0",
+ "ic-ec 0.5.0",
+ "ic-hash 0.5.0",
+ "ic-kdf 0.5.0",
+ "ic-mac 0.5.0",
+ "ic-mlkem",
+]
+
+[[package]]
 name = "ic-kdf"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4638,12 +4653,14 @@ dependencies = [
 name = "spine-iron"
 version = "2.0.2"
 dependencies = [
+ "ic-cipher 0.5.0",
  "ic-core 0.4.0",
  "ic-core 0.5.0",
  "ic-drbg 0.4.0",
  "ic-drbg 0.5.0",
  "ic-ec 0.5.0",
  "ic-hash 0.5.0",
+ "ic-hpke",
  "ic-kdf 0.5.0",
  "ic-mac 0.5.0",
  "ic-mlkem",
@@ -4846,12 +4863,8 @@ dependencies = [
 name = "spine-session"
 version = "2.0.2"
 dependencies = [
- "aes-gcm",
- "ml-kem",
- "rand 0.8.8",
  "spine-iron",
  "thiserror 1.0.69",
- "zeroize",
 ]
 
 [[package]]

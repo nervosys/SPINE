@@ -7,7 +7,7 @@
 These are the points most easy to overstate. Read them before the rest.
 
 1. **The authority gate is not enforced.** `spine_core::authority` (`src/spine-core/src/authority.rs`: `classify`, `AuthorityGate::authorize`, the durable ledger in `authority_ledger.rs`) and the `spine-authority` crate are library code. Since 2026-11-24 a client can carry a grant chain and a signed invocation in an `AUTH_REQUEST` (`docs/spec/00-wire.md` 8.5) and a node with `[authority] mode = "audit"` runs the gate for it, but only to log and count the verdict: the command runs whatever the verdict, a plain `REQUEST` is not checked at all, and the `RECEIPT` that follows an authorised command is evidence of what the node checked, not of anything it prevented. The handshake still gives a client only an optional `IDENTIFY` key that the daemon records per connection and logs (`docs/spec/00-wire.md` 6.6; there is no channel binding, so a relay between a client and the daemon can carry an identified connection), and in `audit` the daemon requires an `AUTH_REQUEST` on an identified connection to be signed by that key. The node holds no revocation feed: it states an empty set complete as of now before each check, so a grant that was revoked is not refused as revoked in this build (`docs/spec/00-wire.md` 16, item 22). `[authority] mode = "required"` is refused at start-up (`config.rs` `AuthorityConfig::validate`; stage 5 lifts it) so that no operator believes enforcement is on. A client that sees `HELLO_ACK.authority = "audit"` must not believe its grants limit anything. **Any client that can connect to the native port has operator-level access to all 21 commands**, including `navigate` (the node makes an HTTP request to a URL the client chose), `execute_binary` (runs a client-supplied program), `mesh_call` (the node signs a call with its own key and sends it to a peer), `publish_name` and `publish_resource` (the node announces signed records and stores bytes). **A receipt is issued only for an `AUTH_REQUEST` in mode `audit` that the gate authorised, and a request that carries no authority gets none.** The only access control on the native path is who can reach the port and, if configured, TLS with a client certificate.
-2. **The mesh handshake has had no external cryptographic review, and the Noise-style session layer (Stage 8 of `COMPLETION_PLAN.md`) is not built.** `spine-session` `handshake.rs` (ML-KEM-768 and Ed25519, `spine-mesh-hs-v1`) is the only SPINE-level channel, and it is used by the mesh only. The native client wire does not run over it (`docs/spec/00-wire.md` Appendix C, G1). Layer 1 of the seven-layer design (`docs/spec/01-session.md`) defines no session value that a grant could be bound to.
+2. **The mesh handshake has had no external cryptographic review, and the Noise-style session layer (Stage 8 of `COMPLETION_PLAN.md`) is not built.** `spine-session` `handshake.rs` (`spine-mesh-hs-v2`: MLKEM1024-P384 with ECDSA P-384 or Ed25519; version 1 only under `accept_legacy_v1`) is the only SPINE-level channel, and it is used by the mesh only. The native client wire does not run over it (`docs/spec/00-wire.md` Appendix C, G1). Layer 1 of the seven-layer design (`docs/spec/01-session.md`) defines no session value that a grant could be bound to.
 3. **The log in a resolve answer is only as long as the node holds it.** Since 2026-11-24 `NameResolution::Resolved` carries the node's succession log and `retired`, `compromised` and `revoked` carry their evidence (`docs/spec/00-wire.md` 12.5; `docs/spec/02-names.md` decision 53), and the agent client, the CLI and the gateway download verify it from the name's inception key (`src/spine-agent/src/names.rs`), so a client no longer has to trust the daemon's judgement or hold a log of its own. What is left: a node that is behind holds a shorter log than exists and a client cannot see that (`02-names.md` 10.8); a client that holds no entry superseding a key still accepts a record signed by that key if the record carries no head claim (10.6); a name compromised only in the mesh service's book is answered `unavailable`; and the gateway upload carries no log, so it refuses a rotated name's record.
 4. **Publisher keys are free to mint, so per-publisher quotas bound a key, not a party.** A `did:` name is a fresh Ed25519 key. The resource store's fair share (`src/spine-core/src/resources.rs:46-49`, 64 MiB of 256 MiB per publisher) and the name store's capacity rules limit what one key can hold; an adversary with many keys is limited only by the global bounds.
 5. **Replica records are in memory only, an evicted tombstone allows resurrection, and equivocation proofs spread only when asked for.** A restarted mesh node holds no replica until announcements or lookups bring them back; its succession logs and proofs are persisted when `namespace.records_path` is set (`spine-mesh/src/logbook_store.rs`; `spine-core/src/namespace.rs` `BackendLogBookStore`). A tombstone evicted under store pressure no longer blocks the older record it revoked, so the name can be resurrected for at most 7 days (`docs/spec/02-names.md` 10.10 decision 52); only a `retire` entry of a succession log is permanent, and only for verifiers that hold it. A node that forms an equivocation proof sends it to nobody unasked: peers learn it only when they look up the name or fetch its log (decision 51).
@@ -22,7 +22,7 @@ SPINE is a headless semantic browser and name layer for software agents. The dae
 
 - **Not an access-control system today.** See risk 1.
 - **Not a replacement for TLS.** The native wire relies on it.
-- **Not post-quantum end to end.** The mesh handshake's key exchange is ML-KEM-768; its signatures are Ed25519, so authentication is classical. The native wire's TLS is whatever rustls negotiates.
+- **Not post-quantum end to end.** The mesh handshake's key exchange is the MLKEM1024-P384 hybrid; its signatures are ECDSA P-384 or Ed25519 (the daemon's node keys are still Ed25519), so authentication is classical. The native wire's TLS is whatever rustls negotiates.
 - **Not a trustless system.** First contact with an unconfigured mesh seed is trust on first use (below).
 - **Not anonymous.** Peers see IP addresses; observers see sizes and timing.
 
@@ -51,7 +51,7 @@ Rule, from `SpineConfig::validate` (`src/spine-core/src/config.rs:562-598`):
 **Capabilities**: injection, replay, connection hijacking.
 **Enforced today**:
 - Native wire with TLS: rustls authenticates the server certificate; with mutual TLS it authenticates the client. Without TLS nothing authenticates anything.
-- Mesh: signed ephemeral ML-KEM-768 exchange with Ed25519 identity signatures (`handshake.rs` `Initiator::start_with_rng`, `Initiator::finish`, `Responder::accept_with_rng`), HKDF-SHA-256 key derivation with a per-direction key, and AES-256-GCM frames with a strict counter that is also the AAD (`Session::seal` `:483`, `Session::open` `:509`). Signatures are verified with `verify_strict` (`handshake.rs:168`).
+- Mesh: signed ephemeral MLKEM1024-P384 exchange (X-Wing as the named fallback) with ECDSA P-384 or Ed25519 identity signatures (`handshake.rs` `Initiator::start`, `Initiator::finish`, `Responder::accept`), HKDF-SHA-384 key derivation with a per-direction key, and AES-256-GCM frames with a strict counter that is also the AAD (`Session::seal`, `Session::open`), all from IronCrypto. Ed25519 signatures are verified strictly and ECDSA P-384 refuses high-s (`handshake.rs` `verify`). `HandshakePolicy::cnsa2` refuses X-Wing, Ed25519 and version 1; version 1 is answered only under `accept_legacy_v1`.
 **Residual**: see "Deployed mesh handshake" for what the handshake does not give, and risk 2 for the lack of external review.
 
 ### Tier 3: compromised or malicious peer node
@@ -62,7 +62,7 @@ Rule, from `SpineConfig::validate` (`src/spine-core/src/config.rs:562-598`):
 
 ### Tier 4: store now, decrypt later
 
-**Enforced today**: mesh confidentiality rests on ML-KEM-768 (FIPS 203) with a fresh ephemeral key per connection, so later compromise of a long-term Ed25519 key reveals nothing about past mesh traffic. The native wire's confidentiality is TLS and inherits whatever rustls negotiates.
+**Enforced today**: mesh confidentiality rests on MLKEM1024-P384 (ML-KEM-1024, FIPS 203, combined with ECDH P-384) with a fresh ephemeral key per connection, so later compromise of a long-term mesh signing key reveals nothing about past mesh traffic. The native wire's confidentiality is TLS and inherits whatever rustls negotiates.
 **Residual**: no part of this is externally reviewed; authentication is classical; the research RLWE code (`research/spine-crypto`) is not used by the daemon and no claim is made for it. No crate is a FIPS 140-3 validated module.
 
 ## Threats, by asset
@@ -169,9 +169,9 @@ Source: `src/spine-session/src/handshake.rs` (`spine-mesh-hs-v1`); full descript
 
 | Role | Primitive |
 |---|---|
-| Key exchange / KEM | Ephemeral ML-KEM-768 (no Diffie-Hellman; no hybrid) |
-| Signature | Ed25519 verified with `verify_strict` (`handshake.rs:168`; name records `spine-name/src/record.rs`; agent identities `spine-mesh/src/identity.rs`; `spine-authority` grants, invocations, receipts and revocations). An audit found no other Ed25519 verification site in `src/` at the time; not repeated for this document beyond a search of `verify` and `verify_strict` calls. |
-| KDF | HKDF-SHA-256, salt = SHA-256 of both handshake messages, one key per direction |
+| Key exchange / KEM | Ephemeral MLKEM1024-P384 hybrid (`ic-hpke`); X-Wing fallback; ML-KEM-768 alone only for version 1 peers under `accept_legacy_v1` |
+| Signature | ECDSA P-384 with SHA-384 (low s) or Ed25519 verified with `verify_strict` (`handshake.rs` `verify`; name records `spine-name/src/record.rs`; agent identities `spine-mesh/src/identity.rs`; `spine-authority` grants, invocations, receipts and revocations). An audit found no other Ed25519 verification site in `src/` at the time; not repeated for this document beyond a search of `verify` and `verify_strict` calls. |
+| KDF | HKDF-SHA-384, salt = SHA-384 of both handshake messages, one key per direction (SHA-256 for version 1) |
 | AEAD | AES-256-GCM, counter nonce, counter as AAD |
 
 Properties the code does not provide:
@@ -193,7 +193,7 @@ The following are not in the default daemon and are retained as design or resear
 
 ## Explicit assumptions
 
-1. ML-KEM-768, Ed25519, SHA-256, HKDF and AES-256-GCM assumptions hold for the mesh handshake; rustls and the platform trust store behave for TLS.
+1. ML-KEM-1024, ECDH P-384, the hybrid combiner, ECDSA P-384, Ed25519, SHA-384, HKDF and AES-256-GCM assumptions hold for the mesh handshake; rustls and the platform trust store behave for TLS.
 2. The operating system's CSPRNG is sound (`OsRng` in `handshake.rs`).
 3. Rust memory safety holds in the dependency tree; `unsafe` kernel and FFI paths have not been run under Miri or sanitizers (open item of Stage 12).
 4. Clocks agree within the 300 s skew the name layer allows.

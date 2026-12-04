@@ -21,8 +21,9 @@ error codes), a per-IP connection limit, and a `HELLO` timeout.
 ## Mesh Path
 
 Node-to-node mesh traffic is a different protocol. `spine-session` performs a
-signed ephemeral ML-KEM-768 exchange with Ed25519 identity signatures and
-derives AES-256-GCM session keys, giving forward secrecy per connection. Mesh
+signed ephemeral MLKEM1024-P384 exchange (IronCrypto's hybrid of ML-KEM-1024
+and ECDH P-384) with ECDSA P-384 or Ed25519 identity signatures and derives
+AES-256-GCM session keys with HKDF-SHA-384, giving forward secrecy per connection. Mesh
 envelopes and name records are independently signed with Ed25519, so authorship
 can be checked without trusting the transport. The session handshake is custom
 cryptography that has not had external cryptographic review. Details and limits

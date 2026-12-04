@@ -8,12 +8,11 @@ readme = "README.md"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Authenticated, forward-secret session handshake for the SPINE mesh (ML-KEM-768 + Ed25519 + AES-256-GCM)"
+description = "Authenticated, forward-secret session handshake for the SPINE mesh (MLKEM1024-P384 + ECDSA P-384 + AES-256-GCM, on IronCrypto)"
 
 [dependencies]
-spine-iron = { workspace = true }
+# Every primitive is IronCrypto's, through spine-iron (feature `mesh`: the
+# hybrid KEMs and AES-256-GCM). RustCrypto's ml-kem and aes-gcm were removed
+# on 2026-12-03.
+spine-iron = { workspace = true, features = ["mesh"] }
 thiserror.workspace = true
-rand.workspace = true
-aes-gcm = "0.10"
-ml-kem = "0.2"
-zeroize = { version = "1.8", features = ["derive"] }

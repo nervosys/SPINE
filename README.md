@@ -247,7 +247,7 @@ and `CrawlNames`.
 **Resolution traffic on the mesh is encrypted** (the client to daemon native wire is not: it relies on TLS). Records are signed, so they could never be
 forged over a plaintext link — but a plaintext link leaks *what an agent is
 looking for*, which is usually a direct read on its task. `spine-session::handshake`
-gives the mesh an ML-KEM-768 (FIPS 203) + Ed25519 signed-ephemeral handshake (not yet on IronCrypto, and ML-KEM-768 alone rather than CNSA 2.0's hybrid; see [Cryptography](#cryptography-ironcrypto-cnsa-20-first)) with
+gives the mesh a signed-ephemeral handshake on IronCrypto: MLKEM1024-P384 (ML-KEM-1024 + ECDH P-384) with ECDSA P-384 or Ed25519 signatures, CNSA 2.0 first (see [Cryptography](#cryptography-ironcrypto-cnsa-20-first)), with
 AES-256-GCM frames: forward-secret per connection, and mutually authenticated
 against the same Ed25519 key that positions a node in the DHT and signs its
 records — so "the peer I dialed" and "the peer whose records I trust" are one
@@ -331,7 +331,7 @@ SPINE is composed of 35 crates in two cargo workspaces (20 under `src/`, 15 unde
 - **`spine-agentic`**: Advanced agentic AI framework with swarm intelligence, cognitive architectures, and adversarial capabilities. Re-exports the `spine-mesh` stack (`naming`, `naming_mesh`, `mesh_tcp`, `mesh_ws`, `mesh_quic`, `signed_frame`, `identity`, `mesh`).
 - **`spine-mesh`**: the production mesh stack — Ed25519 identities, signed mesh envelopes, signed name records with their mesh RPC, and the authenticated TCP, WebSocket and QUIC (stream-per-exchange) transports and the per-message signed frame. Depends on `spine-name`, `spine-session`, `spine-transport` and `spine-protocol` without its `research` feature, so no research crate is in its tree; `spine-agentic` re-exports it.
 - **`spine-cbor`**: deterministic CBOR (RFC 8949 section 4.2, no tags, depth at most 32): the one canonical encoding for the native wire and for signed structures. Depends only on `ciborium`, `serde` and `thiserror`; `spine-protocol` re-exports it as `spine_protocol::cbor`.
-- **`spine-session`**: the `handshake` — the authenticated, forward-secret channel the mesh runs over (ML-KEM-768 + Ed25519). No dependency on any other workspace crate; `spine-crypto` re-exports it as `spine_crypto::handshake`.
+- **`spine-session`**: the `handshake` — the authenticated, forward-secret channel the mesh runs over (handshake v2: MLKEM1024-P384, ECDSA P-384 or Ed25519, HKDF-SHA-384, AES-256-GCM, all from IronCrypto). No dependency on any other workspace crate; `spine-crypto` re-exports it as `spine_crypto::handshake`.
 - **`spine-crypto`**: X3DH, RLWE lattice keys, and ML-KEM (FIPS 203) research primitives.
 - **`spine-cluster`**: Distributed coordination layer with skill-based routing, consensus voting, and swarm plan orchestration.
 - **`spine-human`**: Legacy web bridge (compatibility layer) with realistic mouse paths, typing delays, and human-like interaction patterns.
@@ -669,7 +669,7 @@ The defaults **follow** NSA's CNSA 2.0 recommendations where a standard form exi
 
 Every connection is judged after the handshake (`AgentClient::tls_report`, printed by `spine connect --tls` and logged by the agent). A connection that used the post-quantum fallback says so; one that fell back to classical key exchange is reported as **not quantum-safe**, with what was negotiated, why, and how to reach CNSA 2.0. Ed25519 name records still verify, as an explicit fallback with the same kind of note. These are diagnostics only: no protocol message changes.
 
-Not yet moved, and listed in `CHANGELOG.md` with the reasons: the mesh session handshake (`spine-session`) is ML-KEM-768 with Ed25519 on RustCrypto's `ml-kem` and `aes-gcm`; node, mesh, authority and succession keys are Ed25519; QUIC is now an opt-in feature because quinn's rustls integration needs ring or aws-lc-rs; and the ML-DSA-87 composite signature that completes CNSA 2.0 for names comes later.
+The mesh session handshake (`spine-session`) moved too: version 2 is MLKEM1024-P384 from `ic-hpke` (X-Wing as the named fallback), ECDSA P-384 authentication through the IronKeys `Signer` interface, HKDF-SHA-384 and AES-256-GCM from `ic-cipher`; Ed25519 mesh keys keep verifying and are reported as not quantum-safe, and version 1 (ML-KEM-768 alone) is answered only under an explicit compatibility setting, never under `cnsa2`. Not yet moved, and listed in `CHANGELOG.md` with the reasons: node, mesh, authority and succession keys are Ed25519 (so the daemon's mesh handshake still authenticates with Ed25519); QUIC is now an opt-in feature because quinn's rustls integration needs ring or aws-lc-rs; and the ML-DSA-87 composite signature that completes CNSA 2.0 for names comes later.
 
 ### Recommended deployment
 
@@ -705,7 +705,7 @@ Four documents, because they answer different questions:
 6. One host call in `execute_binary` is not interruptible, and compile time is outside its 2 s deadline.
 7. QUIC receive windows are library defaults, and the daemon does not use the mesh QUIC or WebSocket transports.
 
-**What is enforced today** (each item with its code location is in [`THREAT_MODEL.md`](THREAT_MODEL.md)). Name records are signed and verify against the name itself, so resolution needs no CA. The mesh handshake is ML-KEM-768 + Ed25519 with per-connection ephemeral keys and AES-256-GCM frames; the daemon always runs the mesh over it, and a dialer pins the expected key. The native wire has no encryption of its own: confidentiality comes from TLS, which is off by default; a non-loopback bind is refused unless mutual TLS is on or `server.allow_unauthenticated_remote` is set. `execute_binary` is metered and bounded (fuel, host budgets, memory limit, 2 s deadline at host calls, four permits). Outbound fetches resolve once, check every answer, pin the connection and refuse redirects. Names, resources, knowledge and sessions have the bounds listed in the threat model.
+**What is enforced today** (each item with its code location is in [`THREAT_MODEL.md`](THREAT_MODEL.md)). Name records are signed and verify against the name itself, so resolution needs no CA. The mesh handshake is MLKEM1024-P384 with ECDSA P-384 or Ed25519 signatures, per-connection ephemeral keys and AES-256-GCM frames; the daemon always runs the mesh over it, and a dialer pins the expected key. The native wire has no encryption of its own: confidentiality comes from TLS, which is off by default; a non-loopback bind is refused unless mutual TLS is on or `server.allow_unauthenticated_remote` is set. `execute_binary` is metered and bounded (fuel, host budgets, memory limit, 2 s deadline at host calls, four permits). Outbound fetches resolve once, check every answer, pin the connection and refuse redirects. Names, resources, knowledge and sessions have the bounds listed in the threat model.
 
 **What is not.** Everything in the list above. The Chameleon layer is obfuscation, not a cipher, and is not on the native wire (it is in `research/spine-protocol-research`). The lattice and X3DH code is research-grade. No crate here is a FIPS 140-3 validated module. No compliance framework (CMMC, NIST SP 800-171) is claimed.
 
@@ -1021,7 +1021,7 @@ The core uses `DashMap` and `Tokio` to handle hundreds of concurrent agent sessi
       `blob:` content addresses, routable `cap:` capabilities, `host:` bootstrap)
 - [x] **Federated resolution** (Kademlia lookup over TCP / WebSocket / QUIC, with
       a capability index so "who can do X" is routed rather than broadcast)
-- [x] **Mesh handshake** (ML-KEM-768 + Ed25519, forward-secret per connection,
+- [x] **Mesh handshake** (MLKEM1024-P384 + ECDSA P-384 or Ed25519, forward-secret per connection,
       authenticated against the same key that positions a node in the keyspace;
       no external review)
 - [x] **Bootstrap from an address** (a seed proves its identity by signing with
@@ -1177,7 +1177,7 @@ The repo now contains an `RdmaTransport` trait (`src/spine-transport/src/rdma.rs
 
 ### Crypto
 
-The native wire has no AEAD layer of its own (the pre-shared-key AES-GCM layer was removed); confidentiality there is TLS. The AEAD comparison in the transport benchmarks measured the `aes-gcm` crate; TLS now runs on IronCrypto's AES-GCM (`ic-rustls`), which these figures do not measure. The mesh handshake (`spine-session`) uses AES-256-GCM too. The Chameleon, X3DH and RLWE code is research, not on the native wire, and is not measured here.
+The native wire has no AEAD layer of its own (the pre-shared-key AES-GCM layer was removed); confidentiality there is TLS. The AEAD comparison in the transport benchmarks measured the `aes-gcm` crate; TLS now runs on IronCrypto's AES-GCM (`ic-rustls`), which these figures do not measure. The mesh handshake (`spine-session`) uses AES-256-GCM too, IronCrypto's since 2026-12-03. The Chameleon, X3DH and RLWE code is research, not on the native wire, and is not measured here.
 
 ### Reproduction
 

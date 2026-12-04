@@ -112,6 +112,9 @@ ic-drbg = { version = "0.5.0", features = ["std"] }
 ic-pkix = { version = "0.5.0", features = ["std"] }
 ic-sig = { version = "0.5.0", features = ["std"] }
 ic-mlkem = { version = "0.5.0", features = ["std"] }
+# The mesh handshake: MLKEM1024-P384 and X-Wing (ic-hpke), AES-256-GCM (ic-cipher).
+ic-hpke = { version = "0.5.0", features = ["std"] }
+ic-cipher = { version = "0.5.0", features = ["std"] }
 ic-rustls = "0.5.0"
 ironpki = "0.5.0"
 spine-iron = { path = "src/spine-iron", version = "2.0.2" }

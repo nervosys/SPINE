@@ -14,6 +14,8 @@
 //! | [`hkdf`] | HKDF-SHA256 and HKDF-SHA384 (RFC 5869) | `ic-kdf`, `ic-mac` |
 //! | [`rng`] | key material from the OS-seeded SP 800-90A DRBG | `ic-drbg` |
 //! | [`keys`] | the IronKeys provider interface, software provider by default | `ic-core`, `ic-sig` |
+//! | `kem` (feature `mesh`) | MLKEM1024-P384 and X-Wing hybrids; ML-KEM-768 for the legacy v1 mesh handshake only | `ic-hpke`, `ic-mlkem` |
+//! | `aead` (feature `mesh`) | AES-256-GCM | `ic-cipher` |
 //! | `tls` (feature `tls`) | the CNSA-first rustls profile and its diagnostics | `ic-rustls` |
 //! | `pki` (feature `pki`) | development certificates, PEM | IronPKI, `ic-pkix` |
 //!
@@ -36,6 +38,11 @@ pub mod keys;
 pub mod p384;
 pub mod rng;
 pub mod sha2;
+
+#[cfg(feature = "mesh")]
+pub mod aead;
+#[cfg(feature = "mesh")]
+pub mod kem;
 
 #[cfg(feature = "tls")]
 pub mod tls;

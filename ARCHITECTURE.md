@@ -600,7 +600,7 @@ Native client to daemon wire (spine-wire v1):
 
 Other layers (not the native wire):
 
-- Mesh and session layers: ML-KEM-768 + Ed25519 handshake with AES-256-GCM records (`spine-session`), not externally reviewed.
+- Mesh and session layers: handshake v2 on IronCrypto, MLKEM1024-P384 with ECDSA P-384 or Ed25519 signatures and HKDF-SHA-384, with AES-256-GCM records (`spine-session`), not externally reviewed.
 - Research code, not on the native wire and not reviewed: X3DH, RLWE lattice keys, security levels, the Chameleon key.
 - Sybil resistance for the cluster (research, `spine-cluster`).
 

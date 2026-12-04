@@ -34,7 +34,7 @@ crates that are not built with the root workspace and are not on the native wire
 | `spine-name`      | Library    | `spine://` URIs, self-certifying names, signed name records, DHT keyspace, resolver |
 | `spine-authority` | Library    | Capability grants (layer 3, part one): signed grants, delegation chains with attenuation, the eleven-step verification; pure, no I/O, no clock; used by the `authority` module of `spine-core`, which the daemon does not call yet |
 | `spine-mesh`      | Library    | Agent mesh: Ed25519 identities, signed envelopes, name-record RPC, TCP/WebSocket/QUIC transports |
-| `spine-session`   | Library    | Authenticated, forward-secret mesh session handshake (ML-KEM-768, Ed25519, AES-256-GCM). Custom cryptography without external review |
+| `spine-session`   | Library    | Authenticated, forward-secret mesh session handshake (v2: MLKEM1024-P384, ECDSA P-384 or Ed25519, AES-256-GCM, on IronCrypto). Custom cryptography without external review |
 
 ### Infrastructure
 
