@@ -165,7 +165,11 @@ pub fn run(action: AuthorityAction) -> Result<()> {
             let bytes = root
                 .encode()
                 .map_err(|e| anyhow!("encoding the grant: {e}"))?;
-            files::create_file(&out, &files::chain_text(&[bytes.clone()]), false)?;
+            files::create_file(
+                &out,
+                &files::chain_text(std::slice::from_ref(&bytes)),
+                false,
+            )?;
             let text = files::describe_chain(&[bytes], files::unix_now())?;
             println!("{text}");
             println!(

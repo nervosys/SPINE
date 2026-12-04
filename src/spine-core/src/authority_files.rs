@@ -459,7 +459,17 @@ pub fn delegate(
         "the signing key is not the audience of the chain's last grant"
     );
     // A root names only resources its issuer owns, and the issuer is the node.
-    let spec = spec_for(root.body.iss, request)?;
+    let mut spec = spec_for(root.body.iss, request)?;
+    // A limit the request does not state is inherited from the grant being
+    // extended: a delegation cannot drop a limit, so leaving one out means
+    // "the same", never "none".
+    let held = leaf.body.limits;
+    spec.limits = Limits {
+        calls: spec.limits.calls.or(held.calls),
+        cost: spec.limits.cost.or(held.cost),
+        bytes: spec.limits.bytes.or(held.bytes),
+        rate: spec.limits.rate.or(held.rate),
+    };
     let grant = Grant::delegate(holder, &leaf, spec).map_err(|e| anyhow!("delegating: {e}"))?;
     let mut out = chain.to_vec();
     out.push(
