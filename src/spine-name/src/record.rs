@@ -42,7 +42,7 @@ const REVOKED_META_VALUE: &str = "1";
 
 /// Domain-separation prefix of the signed bytes. Bump it whenever the layout
 /// in [`NameRecord::signing_bytes`] changes.
-const SIGNING_DOMAIN: &[u8] = b"spine-name-record-v2\0";
+pub const SIGNING_DOMAIN: &[u8] = b"spine-name-record-v2\0";
 
 /// A transport address a named resource can be reached at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

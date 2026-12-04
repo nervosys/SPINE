@@ -27,6 +27,9 @@ pub mod mesh_ws;
 pub mod naming;
 pub mod naming_mesh;
 
+/// Domain separator of [`AgentId::from_public_key`]: the text, then a zero byte.
+pub const AGENT_ID_DOMAIN: &[u8] = b"spine-agent-id-v1\0";
+
 /// Unique identifier for an agent in the agentic web
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AgentId(pub Uuid);
@@ -58,7 +61,7 @@ impl AgentId {
     /// key.
     pub fn from_public_key(key: &[u8; 32]) -> Self {
         let mut hasher = Sha256::new();
-        hasher.update(b"spine-agent-id-v1\0");
+        hasher.update(AGENT_ID_DOMAIN);
         hasher.update(key);
         let digest = hasher.finalize();
         let mut id = [0u8; 16];

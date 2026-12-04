@@ -38,7 +38,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 /// Domain-separation prefix for mesh envelope signatures.
-const ENVELOPE_SIG_DOMAIN: &[u8] = b"spine-mesh-envelope-v3\0";
+pub const ENVELOPE_SIG_DOMAIN: &[u8] = b"spine-mesh-envelope-v3\0";
 
 // ──────────────────────────── Configuration ────────────────────────────
 
