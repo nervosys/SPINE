@@ -3807,7 +3807,13 @@ mod required_mode {
             // What the node counted.
             let text = metrics_text(metrics).await;
             assert_eq!(metric(&text, "spine_authority_enforcing", None), 1);
-            assert!(metric(&text, "spine_authority_authorised_total", None) > 21);
+            assert!(
+                metric(
+                    &text,
+                    "spine_authority_verdicts_total",
+                    Some("outcome=\"authorised\"")
+                ) > 21
+            );
             assert!(metric(&text, "spine_authority_receipts_total", None) > 21);
         })
         .await
