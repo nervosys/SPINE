@@ -48,6 +48,8 @@ pub struct AgentClient<S> {
     /// When the handshake finished: `HELLO_ACK.time` plus the time since is
     /// the server's clock now, which is what an invocation is stamped with.
     connected_at: std::time::Instant,
+    /// What the client sends every request with, when the node asks for it.
+    credentials: Option<authority::Credentials>,
 }
 
 impl AgentClient<TcpStream> {
@@ -258,6 +260,7 @@ where
             conn,
             ping_counter: 0,
             connected_at: std::time::Instant::now(),
+            credentials: None,
         })
     }
 
@@ -277,7 +280,26 @@ where
             conn,
             ping_counter: 0,
             connected_at: std::time::Instant::now(),
+            credentials: None,
         })
+    }
+
+    /// Attaches credentials: from now on every command method of this client
+    /// is sent as an `AUTH_REQUEST` signed with them, with the scope that
+    /// [`authority::scope_for`] gives the command, when the node's mode is
+    /// `audit` or `required`. For a node in mode `off` the credentials are not
+    /// used and commands go as plain requests, since such a node takes no
+    /// `AUTH_REQUEST`. The node must be the one the credentials name.
+    ///
+    /// Without credentials, a node in mode `required` answers every command
+    /// `authority_required`, which these methods report with a message that
+    /// says to attach credentials. A command that fails for its own reasons
+    /// fails as it does without credentials; the receipt of an authorised
+    /// command is checked and dropped, use [`AgentClient::request_authorized`]
+    /// to keep it.
+    pub fn with_credentials(mut self, credentials: authority::Credentials) -> Self {
+        self.credentials = Some(credentials);
+        self
     }
 
     /// The authority mode the server reported in `HELLO_ACK`: `Off` when the
@@ -312,7 +334,7 @@ where
         });
         let advertisement = tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            native::call::<_, spine_protocol::CapabilityAdvertisement>(&mut self.conn, &query),
+            self.call_native::<spine_protocol::CapabilityAdvertisement>(&query),
         )
         .await
         .map_err(|_| {
@@ -372,7 +394,32 @@ where
     where
         T: serde::Serialize + serde::de::DeserializeOwned,
     {
-        Ok(native::call(&mut self.conn, &command).await?)
+        Ok(self.call_native(&command).await?)
+    }
+
+    /// One command, one reply: as an `AUTH_REQUEST` when credentials are
+    /// attached and the node takes one, otherwise as a plain request whose
+    /// `authority_required` refusal is explained ([`authority::explain_required`]).
+    async fn call_native<T>(&mut self, command: &BrowserCommand) -> Result<T, native::NativeError>
+    where
+        T: serde::Serialize + serde::de::DeserializeOwned,
+    {
+        if let Some(credentials) = self.credentials.clone() {
+            if self.conn.authority() != AuthorityMode::Off {
+                let scope = authority::scope_for(command, credentials.node());
+                let outcome = self
+                    .request_authorized::<T>(&credentials, &scope, command)
+                    .await
+                    .map_err(|error| match error.downcast::<native::NativeError>() {
+                        Ok(native) => native,
+                        Err(other) => native::NativeError::Unexpected(other.to_string()),
+                    })?;
+                return outcome.reply.map_err(native::NativeError::from);
+            }
+        }
+        native::call(&mut self.conn, command)
+            .await
+            .map_err(authority::explain_required)
     }
 
     /// Invoke a native tool once. Calls are serialized on this client and are
@@ -394,7 +441,7 @@ where
         });
         let reply = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            native::call::<_, serde_json::Value>(&mut self.conn, &call),
+            self.call_native::<serde_json::Value>(&call),
         )
         .await
         .map_err(|_| anyhow::anyhow!("tool deadline exceeded; reconnect before another request"))?;

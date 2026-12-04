@@ -27,9 +27,50 @@ pub fn unsupported_action(action: &WasmAction, research: bool) -> Option<&'stati
     }
 }
 
+/// The first declared capability that lets a program act beyond computing, or
+/// `None` for a program that declares only pure computation (and `memory`,
+/// the session's own state variables).
+///
+/// A node in authority mode `required` refuses a program that declares one of
+/// these (`docs/spec/03-authority.md`, "What is mediated"): an invocation names
+/// exactly one resource, here `node/binaries`, and `network` makes the node
+/// fetch URLs (`node/outbound`, irreversible), `storage` writes the knowledge
+/// store (`node/knowledge`) and `search` broadcasts to cluster peers. The
+/// daemon already refuses an action whose capability was not declared, so a
+/// program that declares none of them cannot carry out any of these actions.
+pub fn capability_beyond_computation(capabilities: &[String]) -> Option<&str> {
+    capabilities
+        .iter()
+        .map(String::as_str)
+        .find(|capability| matches!(*capability, "network" | "storage" | "search"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_pure_computation_and_memory_pass_authority() {
+        let caps =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        assert_eq!(capability_beyond_computation(&[]), None);
+        assert_eq!(capability_beyond_computation(&caps(&["memory"])), None);
+        assert_eq!(
+            capability_beyond_computation(&caps(&["memory", "network"])),
+            Some("network")
+        );
+        assert_eq!(
+            capability_beyond_computation(&caps(&["storage"])),
+            Some("storage")
+        );
+        assert_eq!(
+            capability_beyond_computation(&caps(&["search", "memory"])),
+            Some("search")
+        );
+        // An unknown capability is not this function's to judge: the daemon
+        // refuses it as `capability_denied` for every caller.
+        assert_eq!(capability_beyond_computation(&caps(&["fly"])), None);
+    }
 
     #[test]
     fn navigate_and_store_knowledge_are_always_performed() {

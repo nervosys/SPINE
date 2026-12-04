@@ -156,9 +156,19 @@ pub struct NamespaceCounts {
 /// the command ran.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AuthorityCounts {
-    /// True when a refused verdict stops the command (mode `required`); never
-    /// in a build that refuses to start in that mode.
+    /// True when a refused verdict stops the command (mode `required`).
     pub enforcing: bool,
+    /// Plain requests refused `authority_required` in mode `required`.
+    pub required_refused: u64,
+    /// Verdict log lines not written because the per-second budget was spent.
+    pub log_suppressed: u64,
+    /// Signed revocation records held (a gauge).
+    pub revocation_records: u64,
+    /// Reloads of the revocation source that failed.
+    pub revocation_reload_failures: u64,
+    /// Unix time of the last successful read of the revocation source; 0 when
+    /// there has been none or the node has no source (a gauge).
+    pub revocation_as_of: u64,
     /// `AUTH_REQUEST`s the gate authorised.
     pub authorised: u64,
     /// `AUTH_REQUEST`s the gate refused, by step 1 to 11 (index 0 to 10).
@@ -323,9 +333,36 @@ fn render_authority(out: &mut String, a: &AuthorityCounts) {
             "Receipts that could not be made after the command ran.",
             a.receipt_failures,
         ),
+        (
+            "authority_required_refused_total",
+            "Plain requests refused authority_required in mode required.",
+            a.required_refused,
+        ),
+        (
+            "authority_log_lines_suppressed_total",
+            "Authority verdict log lines not written because the per-second budget was spent.",
+            a.log_suppressed,
+        ),
+        (
+            "authority_revocation_reload_failures_total",
+            "Reads of the revocation source that failed; the last good data is kept and ages.",
+            a.revocation_reload_failures,
+        ),
     ] {
         counter(out, name, help, value);
     }
+    gauge(
+        out,
+        "authority_revocation_records",
+        "Signed revocation records held.",
+        a.revocation_records,
+    );
+    gauge(
+        out,
+        "authority_revocations_as_of_seconds",
+        "Unix time of the last successful read of the revocation source; 0 for none. A required node refuses every command when this is older than authority.revocations_max_age_secs.",
+        a.revocation_as_of,
+    );
 }
 
 /// Render the daemon's own metrics in the Prometheus text format (0.0.4), to be
@@ -751,6 +788,11 @@ mod tests {
             },
             authority: AuthorityCounts {
                 enforcing: false,
+                required_refused: 11,
+                log_suppressed: 12,
+                revocation_records: 13,
+                revocation_reload_failures: 14,
+                revocation_as_of: 15,
                 authorised: 5,
                 refused: [0, 1, 0, 0, 0, 0, 0, 0, 3, 2, 4],
                 unauthenticated: 7,
@@ -907,6 +949,21 @@ spine_authority_receipts_total 5
 # HELP spine_authority_receipt_failures_total Receipts that could not be made after the command ran.
 # TYPE spine_authority_receipt_failures_total counter
 spine_authority_receipt_failures_total 1
+# HELP spine_authority_required_refused_total Plain requests refused authority_required in mode required.
+# TYPE spine_authority_required_refused_total counter
+spine_authority_required_refused_total 11
+# HELP spine_authority_log_lines_suppressed_total Authority verdict log lines not written because the per-second budget was spent.
+# TYPE spine_authority_log_lines_suppressed_total counter
+spine_authority_log_lines_suppressed_total 12
+# HELP spine_authority_revocation_reload_failures_total Reads of the revocation source that failed; the last good data is kept and ages.
+# TYPE spine_authority_revocation_reload_failures_total counter
+spine_authority_revocation_reload_failures_total 14
+# HELP spine_authority_revocation_records Signed revocation records held.
+# TYPE spine_authority_revocation_records gauge
+spine_authority_revocation_records 13
+# HELP spine_authority_revocations_as_of_seconds Unix time of the last successful read of the revocation source; 0 for none. A required node refuses every command when this is older than authority.revocations_max_age_secs.
+# TYPE spine_authority_revocations_as_of_seconds gauge
+spine_authority_revocations_as_of_seconds 15
 ";
         assert!(
             text.contains(expected),

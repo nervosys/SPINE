@@ -51,15 +51,21 @@
 //! [namespace.seed_keys]
 //! "10.0.0.7:9440" = "4f1c0a9e5d3b7a8c2e6f1d0b9a8c7e5d4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c"
 //!
-//! # Layer-3 authority. "off" (the default) and "audit" are accepted by this
-//! # build. "audit" checks every AUTH_REQUEST against the gate and logs and
-//! # counts the verdict, but runs the command whatever the verdict: it enforces
-//! # nothing. "required" is refused until the node enforces it.
+//! # Layer-3 authority. "off" is the default: every connected client has full
+//! # control of the node. "audit" checks every AUTH_REQUEST against the gate
+//! # and logs and counts the verdict, but runs the command whatever the
+//! # verdict: it enforces nothing. "required" refuses every command that does
+//! # not carry a grant chain and invocation the gate accepts; it also needs
+//! # revocations_path, a durable ledger (namespace.records_path) and the node
+//! # key, and it refuses to start in a `research` build.
 //! [authority]
 //! mode = "off"
 //! trusted_roots = []
 //! skew_secs = 0
 //! max_invocation_age_secs = 60
+//! revocations_path = ""
+//! revocations_reload_secs = 30
+//! revocations_max_age_secs = 120
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -92,10 +98,11 @@ pub enum AuthorityMode {
     /// and the client is not told it: the mode shows an operator what
     /// `required` would refuse, and enforces nothing.
     Audit,
-    /// Every command needs a valid grant chain and invocation. Refused by
-    /// [`SpineConfig::validate`] in this build: the daemon does not yet answer
-    /// a command with a refused verdict, which is what stage 5 of
-    /// `docs/spec/00-wire-revision.md` adds.
+    /// Every command needs a valid grant chain and invocation: a plain
+    /// `REQUEST` is answered `authority_required` and does nothing, and an
+    /// `AUTH_REQUEST` the gate refuses is answered `authority_step_N` and does
+    /// not run. Starting in this mode is refused unless it can be honoured
+    /// ([`AuthorityConfig::validate_for_node`]).
     Required,
 }
 
@@ -106,14 +113,15 @@ pub const MAX_INVOCATION_AGE_SECS: u64 = 3600;
 /// Layer-3 authority (`docs/spec/03-authority.md`, "Node enforcement").
 ///
 /// In mode `audit` the daemon checks the grants of an `AUTH_REQUEST` and
-/// reports the verdict to its operator; it enforces nothing in any mode this
-/// build accepts. Unknown keys in this section are refused, so a misspelled key
-/// cannot be mistaken for a setting that took effect.
+/// reports the verdict to its operator and enforces nothing; in mode
+/// `required` it enforces. The default is `off`, in which every client that
+/// can connect has operator-level access. Unknown keys in this section are
+/// refused, so a misspelled key cannot be mistaken for a setting that took
+/// effect.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthorityConfig {
-    /// `"off"` (default), `"audit"` or `"required"`. `"required"` is refused at
-    /// startup in this build.
+    /// `"off"` (default), `"audit"` or `"required"`.
     pub mode: AuthorityMode,
     /// Ed25519 public keys (64 hex characters each, as in
     /// `namespace.seed_keys`) accepted as the root of a chain, in addition to
@@ -128,7 +136,27 @@ pub struct AuthorityConfig {
     pub skew_secs: u64,
     /// Oldest an invocation may be, 1 to [`MAX_INVOCATION_AGE_SECS`].
     pub max_invocation_age_secs: u64,
+    /// Where signed revocations are read from: a file, or a directory whose
+    /// `.rev` files each hold some (`spine authority revoke` writes one).
+    /// Empty: none. Mode `required` needs one (an empty directory is fine) and
+    /// refuses to start if it cannot be read. See "Revocation source" in
+    /// `docs/spec/03-authority.md`.
+    pub revocations_path: String,
+    /// How often the revocation source is read again, 1 to
+    /// [`MAX_REVOCATIONS_RELOAD_SECS`] seconds.
+    pub revocations_reload_secs: u64,
+    /// How old the revocation data may get before every command is refused at
+    /// step 8, in seconds: at least `revocations_reload_secs`, at most
+    /// [`MAX_REVOCATIONS_AGE_SECS`]. The data is as old as the last read that
+    /// succeeded.
+    pub revocations_max_age_secs: u64,
 }
+
+/// The largest `authority.revocations_reload_secs`, in seconds.
+pub const MAX_REVOCATIONS_RELOAD_SECS: u64 = 3600;
+
+/// The largest `authority.revocations_max_age_secs`, in seconds: one day.
+pub const MAX_REVOCATIONS_AGE_SECS: u64 = 86_400;
 
 impl Default for AuthorityConfig {
     fn default() -> Self {
@@ -137,6 +165,9 @@ impl Default for AuthorityConfig {
             trusted_roots: Vec::new(),
             skew_secs: 0,
             max_invocation_age_secs: 60,
+            revocations_path: String::new(),
+            revocations_reload_secs: 30,
+            revocations_max_age_secs: 120,
         }
     }
 }
@@ -161,18 +192,20 @@ impl AuthorityConfig {
         Ok(keys)
     }
 
-    /// Checks the section. `mode = "required"` is refused: see
-    /// [`AuthorityMode::Required`].
+    /// Checks the section on its own. Whether the node as a whole can honour
+    /// mode `required` is [`AuthorityConfig::validate_for_node`].
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.mode != AuthorityMode::Required,
-            "authority.mode = \"required\" is not available in this build: the daemon checks an \
-             AUTH_REQUEST (mode \"audit\") but does not yet refuse a command the gate refused, \
-             and a node that reported \"required\" without doing so would give its clients a \
-             protection they do not have; stage 5 of docs/spec/00-wire-revision.md lifts this; \
-             set authority.mode = \"off\" or \"audit\""
-        );
         self.trusted_root_keys()?;
+        anyhow::ensure!(
+            (1..=MAX_REVOCATIONS_RELOAD_SECS).contains(&self.revocations_reload_secs),
+            "authority.revocations_reload_secs must be 1..=3600"
+        );
+        anyhow::ensure!(
+            self.revocations_max_age_secs >= self.revocations_reload_secs
+                && self.revocations_max_age_secs <= MAX_REVOCATIONS_AGE_SECS,
+            "authority.revocations_max_age_secs must be at least revocations_reload_secs and \
+             at most 86400"
+        );
         anyhow::ensure!(
             self.skew_secs <= spine_authority::MAX_CLOCK_SKEW_SECS,
             "authority.skew_secs must be at most 300"
@@ -180,6 +213,56 @@ impl AuthorityConfig {
         anyhow::ensure!(
             (1..=MAX_INVOCATION_AGE_SECS).contains(&self.max_invocation_age_secs),
             "authority.max_invocation_age_secs must be 1..=3600"
+        );
+        Ok(())
+    }
+
+    /// Refuses mode `required` when this node cannot honour it. Every rule
+    /// here is a way in which a node that reported `required` would give its
+    /// clients a protection it does not have:
+    ///
+    /// * a `research` build: its cluster listener takes session data,
+    ///   knowledge and proposals from peers with no gate in front of them;
+    /// * `namespace.tasks_enabled`: a peer on `task_peers` runs tools through
+    ///   the mesh with no grant (the mesh envelope carries none);
+    /// * no `namespace.key_path`: the node key is the recipient of every
+    ///   invocation and the root of every chain;
+    /// * no `namespace.records_path`: the usage ledger would be in memory, and
+    ///   a restart would forget every spent nonce and every charge;
+    /// * no `authority.revocations_path`: a grant could never be revoked.
+    ///
+    /// Orthogonal to all of this: `server.allow_unauthenticated_remote` and
+    /// the TLS settings say who may reach the listener; they neither replace
+    /// nor imply authority, and neither is checked here.
+    pub fn validate_for_node(&self, namespace: &NamespaceConfig) -> anyhow::Result<()> {
+        if self.mode != AuthorityMode::Required {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            !cfg!(feature = "research"),
+            "authority.mode = \"required\" cannot be honoured by a `research` build: its cluster \
+             listener accepts peer session transfers, knowledge and proposals that no grant covers"
+        );
+        anyhow::ensure!(
+            !namespace.tasks_enabled,
+            "authority.mode = \"required\" cannot be honoured with namespace.tasks_enabled: a \
+             mesh peer on task_peers would run tools with no grant, because the mesh envelope \
+             carries none; set tasks_enabled = false"
+        );
+        anyhow::ensure!(
+            !namespace.key_path.is_empty(),
+            "authority.mode = \"required\" needs namespace.key_path: the node key is the root of \
+             authority"
+        );
+        anyhow::ensure!(
+            !namespace.records_path.is_empty(),
+            "authority.mode = \"required\" needs namespace.records_path: the usage ledger must be \
+             durable, or a restart forgets every spent nonce and every charge"
+        );
+        anyhow::ensure!(
+            !self.revocations_path.is_empty(),
+            "authority.mode = \"required\" needs authority.revocations_path (an empty directory is \
+             fine): without a revocation source no grant could be revoked"
         );
         Ok(())
     }
@@ -308,6 +391,12 @@ pub struct ServerConfig {
     /// sign mesh calls with its own key. Until delegated authority exists, a
     /// non-loopback `host` is refused at startup unless `tls.mutual_tls` is on
     /// or this is set. Setting it states that the network itself is trusted.
+    ///
+    /// This is about the transport, and is orthogonal to `[authority]`: in
+    /// `authority.mode = "required"` every command still needs a grant whether
+    /// or not this is set, and the flag does not weaken that. What it does not
+    /// give, without TLS, is confidentiality: a grant chain and an invocation
+    /// cross an unencrypted connection in the clear.
     pub allow_unauthenticated_remote: bool,
 }
 
@@ -574,6 +663,7 @@ impl SpineConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         self.outbound.validate()?;
         self.authority.validate()?;
+        self.authority.validate_for_node(&self.namespace)?;
         self.namespace
             .connection_limits()
             .validate()
@@ -964,17 +1054,108 @@ seeds = ["spine://host:seed.example.org:9440/", "10.0.0.7:9440"]
         assert!(config.validate().is_ok());
     }
 
-    /// The daemon does not refuse a command the gate refused yet, so a
-    /// configuration that asks for it must stop the daemon instead of starting
-    /// one that enforces nothing and reports `required`.
+    /// A configuration for a node that can honour `required`.
+    fn required_config() -> SpineConfig {
+        let mut config = SpineConfig::default();
+        config.authority.mode = AuthorityMode::Required;
+        config.authority.revocations_path = "revocations".to_string();
+        config
+    }
+
+    /// `required` starts only when it can be honoured: each thing it cannot do
+    /// without is named, and a node that can start is accepted (a `research`
+    /// build never can).
     #[test]
-    fn authority_mode_required_is_refused_in_this_build() {
+    fn authority_mode_required_is_refused_unless_it_can_be_honoured() {
         let config: SpineConfig = toml::from_str("[authority]\nmode = \"required\"\n").unwrap();
         assert_eq!(config.authority.mode, AuthorityMode::Required);
+        if cfg!(feature = "research") {
+            let error = required_config().validate().unwrap_err().to_string();
+            assert!(error.contains("research"), "{error}");
+            return;
+        }
+        // No revocation source.
         let error = config.validate().unwrap_err().to_string();
-        assert!(error.contains("authority.mode"), "{error}");
-        assert!(error.contains("not available in this build"), "{error}");
-        assert!(error.contains("stage 5"), "{error}");
+        assert!(error.contains("authority.revocations_path"), "{error}");
+        assert!(required_config().validate().is_ok());
+
+        let mut tasks = required_config();
+        tasks.namespace.enabled = true;
+        tasks.namespace.tasks_enabled = true;
+        tasks.namespace.task_peers = vec!["ab".repeat(32)];
+        let error = tasks.validate().unwrap_err().to_string();
+        assert!(error.contains("tasks_enabled"), "{error}");
+
+        let mut volatile = required_config();
+        volatile.namespace.records_path = String::new();
+        let error = volatile.validate().unwrap_err().to_string();
+        assert!(error.contains("records_path"), "{error}");
+
+        let mut keyless = required_config();
+        keyless.namespace.key_path = String::new();
+        let error = keyless.validate().unwrap_err().to_string();
+        assert!(error.contains("key_path"), "{error}");
+
+        // Other modes ask for none of this.
+        for mode in [AuthorityMode::Off, AuthorityMode::Audit] {
+            let mut config = SpineConfig::default();
+            config.authority.mode = mode;
+            config.namespace.records_path = String::new();
+            assert!(config.validate().is_ok(), "{mode:?}");
+        }
+    }
+
+    /// `allow_unauthenticated_remote` says who may reach the listener, not who
+    /// may act: `required` neither needs it nor is changed by it.
+    #[test]
+    fn required_does_not_depend_on_the_remote_access_flag() {
+        if cfg!(feature = "research") {
+            return;
+        }
+        let mut config = required_config();
+        config.server.allow_unauthenticated_remote = true;
+        config.server.host = "0.0.0.0".to_string();
+        assert!(config.validate().is_ok());
+        config.server.allow_unauthenticated_remote = false;
+        assert!(
+            config.validate().is_err(),
+            "the remote-host rule still applies"
+        );
+    }
+
+    #[test]
+    fn the_revocation_settings_are_bounded() {
+        let with = |reload: u64, age: u64| AuthorityConfig {
+            revocations_reload_secs: reload,
+            revocations_max_age_secs: age,
+            ..AuthorityConfig::default()
+        };
+        assert!(with(1, 1).validate().is_ok());
+        assert!(with(3600, 86_400).validate().is_ok());
+        assert!(with(0, 10).validate().is_err());
+        assert!(with(3601, 7200).validate().is_err());
+        assert!(
+            with(30, 29).validate().is_err(),
+            "older data allowed than is read"
+        );
+        assert!(with(30, 86_401).validate().is_err());
+        let defaults = AuthorityConfig::default();
+        assert_eq!(defaults.revocations_path, "");
+        assert_eq!(
+            (
+                defaults.revocations_reload_secs,
+                defaults.revocations_max_age_secs
+            ),
+            (30, 120)
+        );
+        let parsed: SpineConfig = toml::from_str(
+            "[authority]\nrevocations_path = \"r\"\nrevocations_reload_secs = 5\n\
+             revocations_max_age_secs = 50\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.authority.revocations_path, "r");
+        assert_eq!(parsed.authority.revocations_reload_secs, 5);
+        assert_eq!(parsed.authority.revocations_max_age_secs, 50);
     }
 
     /// `audit` checks and reports and enforces nothing, so it may start.

@@ -5,12 +5,16 @@
 //!
 //! [`authority`] is the node-side enforcement of layer 3
 //! (`docs/spec/03-authority.md`); [`authority_audit`] is how the daemon uses it
-//! in modes `off` and `audit`: it checks an `AUTH_REQUEST` and reports the
-//! verdict, and refuses nothing on its word.
+//! in modes `off`, `audit` and `required`: in `audit` it checks an
+//! `AUTH_REQUEST` and reports the verdict and refuses nothing on its word; in
+//! `required` it refuses every command that does not carry authority the gate
+//! accepts. [`authority_files`] is the key, chain and revocation files an
+//! operator handles.
 
 pub mod actions;
 pub mod authority;
 pub mod authority_audit;
+pub mod authority_files;
 pub mod authority_ledger;
 pub mod config;
 pub mod connections;

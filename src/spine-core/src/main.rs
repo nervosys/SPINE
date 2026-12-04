@@ -1179,6 +1179,22 @@ async fn handle_command(
                 bin.capabilities.len()
             );
 
+            // In mode `required` the invocation covers `execute_binary` alone
+            // (one resource per invocation), so a program that declares a
+            // capability to navigate, store or search is refused before it runs:
+            // the grant for `node/binaries` does not cover `node/outbound`,
+            // `node/knowledge` or the cluster.
+            if state.authority.mode() == spine_protocol::hello::AuthorityMode::Required {
+                if let Some(cap) =
+                    spine_core::actions::capability_beyond_computation(&bin.capabilities)
+                {
+                    return Err(fail(
+                        ERR_CAPABILITY_DENIED,
+                        format!("this node requires authority: a program that declares \"{cap}\" would act on resources its invocation does not cover"),
+                    ));
+                }
+            }
+
             // Capability check
             for cap in &bin.capabilities {
                 match cap.as_str() {
@@ -1620,8 +1636,9 @@ async fn metrics_snapshot(state: &Arc<BrowserState>) -> spine_core::operations::
 /// The node's authority state for the configured mode. Mode `audit` needs the
 /// node key (`[namespace] key_path`, created on first use as the namespace does)
 /// and keeps the usage ledger in the node's record store when it has one.
-/// `required` is refused by the configuration check before this is reached; it
-/// is refused here again so that no path can start a node that reports it.
+/// Mode `required` needs the node key to exist already (a node does not make
+/// the root of its own authority as a side effect of starting), a durable
+/// ledger, and a revocation source it can read now.
 fn build_authority(
     config: &SpineConfig,
     backend: &Arc<dyn spine_storage::StorageBackend>,
@@ -1637,11 +1654,47 @@ fn build_authority(
                 skew_secs: config.authority.skew_secs,
                 max_invocation_age_secs: config.authority.max_invocation_age_secs,
             };
-            AuthorityNode::audit(&settings, signer, ledger, unix_now())
+            let mut node = AuthorityNode::audit(&settings, signer, ledger, unix_now())?;
+            if !config.authority.revocations_path.is_empty() {
+                node.attach_revocations(revocation_settings(config), unix_now())?;
+            }
+            Ok(node)
         }
         config::AuthorityMode::Required => {
-            anyhow::bail!("authority.mode = \"required\" is not available in this build")
+            anyhow::ensure!(
+                std::path::Path::new(&config.namespace.key_path).exists(),
+                "authority.mode = \"required\" needs the node key at {} to exist: make it with \
+                 `spine authority keygen` before the first start",
+                config.namespace.key_path
+            );
+            let signer = namespace::load_or_create_key(&config.namespace.key_path)
+                .context("authority.mode = \"required\" needs the node key")?;
+            let settings = spine_core::authority_audit::AuditSettings {
+                trusted_roots: config.authority.trusted_root_keys()?,
+                skew_secs: config.authority.skew_secs,
+                max_invocation_age_secs: config.authority.max_invocation_age_secs,
+            };
+            anyhow::ensure!(
+                !config.namespace.records_path.is_empty(),
+                "authority.mode = \"required\" needs a durable usage ledger (namespace.records_path)"
+            );
+            AuthorityNode::required(
+                &settings,
+                signer,
+                backend.clone(),
+                revocation_settings(config),
+                unix_now(),
+            )
         }
+    }
+}
+
+/// Where the node reads its revocations from, and how often and how stale.
+fn revocation_settings(config: &SpineConfig) -> spine_core::authority_audit::RevocationSettings {
+    spine_core::authority_audit::RevocationSettings {
+        path: std::path::PathBuf::from(&config.authority.revocations_path),
+        reload_secs: config.authority.revocations_reload_secs,
+        max_age_secs: config.authority.revocations_max_age_secs,
     }
 }
 
@@ -1678,6 +1731,17 @@ async fn main() -> Result<()> {
     #[cfg(feature = "research")]
     cluster_node.start().await?;
 
+    // Mode `required` runs only on a key the operator made: other start-up
+    // steps create the node key if it is missing, which would leave a node whose
+    // root of authority nobody holds. Checked before any of them runs.
+    if config.authority.mode == config::AuthorityMode::Required {
+        anyhow::ensure!(
+            std::path::Path::new(&config.namespace.key_path).exists(),
+            "authority.mode = \"required\" needs the node key at {} to exist: make it with \
+             `spine authority keygen` before the first start",
+            config.namespace.key_path
+        );
+    }
     // Join the namespace before serving, so the first client request already has
     // a mesh to route through. A node that cannot reach a seed still starts: it
     // serves the names it holds and says plainly that it is not routing.
@@ -1689,7 +1753,14 @@ async fn main() -> Result<()> {
                 &config.namespace.records_path,
             )?)
         };
-    let application = namespace::task_application(&config.namespace, name_backend.clone())?;
+    // In mode `required` no inbound mesh application call is served: the mesh
+    // envelope carries no grant, so nothing could authorise it. The
+    // configuration check already refuses `tasks_enabled` with `required`.
+    let application = if config.authority.mode == config::AuthorityMode::Required {
+        None
+    } else {
+        namespace::task_application(&config.namespace, name_backend.clone())?
+    };
     // The mesh service's succession log book is kept beside the local one when
     // the namespace has a records path (its own namespaces, spec 02 decision 50).
     let mesh_log_store: Option<Arc<dyn spine_mesh::logbook_store::LogBookStore>> =
@@ -1748,6 +1819,8 @@ async fn main() -> Result<()> {
         namespace_counters.clone(),
     )?;
     let authority = Arc::new(build_authority(&config, &name_backend)?);
+    info!("{}", authority.startup_summary());
+    spine_core::authority_audit::spawn_revocation_reload(authority.clone());
     let state = Arc::new(BrowserState {
         // A blob named by a record this node currently publishes is never
         // evicted, including after the record is renewed.
@@ -2487,11 +2560,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let deadline = std::time::Duration::from_secs(state.config.server.hello_timeout_secs);
-    // HELLO_ACK reports the node's authority mode: `off` or `audit` (`required`
-    // is refused at start-up). `audit` checks an `AUTH_REQUEST` and enforces
-    // nothing. The per-connection `binding` (32 bytes from the operating
-    // system's random source) and `time` (the system clock) are drawn by
-    // `negotiate`, once for every connection.
+    // HELLO_ACK reports the node's authority mode: `off`, `audit` or
+    // `required`. `audit` checks an `AUTH_REQUEST` and enforces nothing;
+    // `required` refuses what the gate refuses. The per-connection `binding`
+    // (32 bytes from the operating system's random source) and `time` (the
+    // system clock) are drawn by `negotiate`, once for every connection.
     let mut local = native::local_config();
     local.authority = state.authority.mode();
     match Connection::server_handshake(stream, &local, deadline).await {
@@ -2958,6 +3031,13 @@ async fn answer_job(
     let command = if job.auth {
         admit_auth_job(state, command_rate, &job, authorized).await?
     } else {
+        // Mode `required`: a plain request is refused before its body is read,
+        // so it has no effect at all (no session, no rate-limit charge).
+        if let Some(Admission::Refuse { code, message }) =
+            state.authority.refuse_plain_if_required()
+        {
+            return Err(fail(code, message.to_string()));
+        }
         let command = match native::decode_command(&job.body) {
             Ok(command) => command,
             // C.7: a well-formed frame whose request cannot be served is an

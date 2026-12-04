@@ -1,5 +1,5 @@
-//! The node side of the authority carrier, in the modes this build runs:
-//! `off` and `audit` (`docs/spec/00-wire.md` 8.5, 8.6;
+//! The node side of the authority carrier, in its three modes: `off`, `audit`
+//! and `required` (`docs/spec/00-wire.md` 8.5, 8.6;
 //! `docs/spec/00-wire-revision.md` C1.4, C3, C5).
 //!
 //! A node answers two kinds of request frame. A plain `REQUEST` carries a
@@ -13,18 +13,21 @@
 //! | `audit` | runs; logged and counted as presenting no authority | the gate runs; the command runs **whatever the verdict**; the verdict is logged and counted and the client is not told it; a `RECEIPT` is sent when the gate authorised it |
 //! | `required` | `authority_required`; does not run | the gate runs; a refusal is `authority_step_N` and the command does not run |
 //!
-//! `required` is in [`decide`] so that the table is written once, but no node
-//! in this build is in that mode: [`crate::config::AuthorityConfig::validate`]
-//! refuses to start one. In `audit` the node enforces nothing, so a client that
-//! reads `HELLO_ACK.authority = "audit"` must not believe it is protected by
-//! limits or grants; that is the one thing this mode does not promise.
+//! The table is written once, in [`decide`], for all three modes. In `audit`
+//! the node enforces nothing, so a client that reads
+//! `HELLO_ACK.authority = "audit"` must not believe it is protected by limits
+//! or grants; that is the one thing this mode does not promise. In `required`
+//! a plain `REQUEST` is refused before its body is read
+//! ([`AuthorityNode::refuse_plain_if_required`]), so it has no effect at all:
+//! no session, no rate-limit charge beyond the frame itself, no log line.
 //!
-//! What the gate records is the same in `audit` as it will be in `required`:
-//! the nonce and the charge of an authorised invocation are written to the
-//! ledger before the command runs, so limits and replay protection behave as
-//! they will; a refusal changes nothing. In `audit` a charge that the ledger
-//! refuses (a limit reached, a replayed nonce) is a refusal like any other: it
-//! is counted, logged and not enforced.
+//! What the gate records is the same in `audit` as in `required`: the nonce
+//! and the charge of an authorised invocation are written to the ledger before
+//! the command runs, so limits and replay protection behave the same; a
+//! refusal changes nothing. In `audit` a charge that the ledger refuses (a
+//! limit reached, a replayed nonce) is a refusal like any other: it is counted,
+//! logged and not enforced. A crash after the charge and before the command
+//! leaves the call charged and not run, the safe side.
 //!
 //! # What is pure
 //!
@@ -33,11 +36,13 @@
 //! log; it never reads the clock (the caller passes `now`).
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
-use spine_authority::{Invocation, PublicKey};
+use spine_authority::{Invocation, PublicKey, RevocationBounds};
 use spine_protocol::auth::{result_digest, AuthRequest};
 use spine_protocol::body::{
     ERR_AUTHORITY_NOT_ENABLED, ERR_AUTHORITY_REQUIRED, ERR_AUTHORITY_STEP_1, ERR_AUTHORITY_STEP_10,
@@ -146,6 +151,28 @@ pub struct Plan {
     pub outcome: Outcome,
 }
 
+/// Reloads the revocations every `node.reload_interval()` on a blocking thread,
+/// for as long as the runtime lives. `None` when the node has no revocation
+/// source. A failed reload is counted and logged by
+/// [`AuthorityNode::reload_revocations`] and tried again at the next tick.
+pub fn spawn_revocation_reload(node: Arc<AuthorityNode>) -> Option<tokio::task::JoinHandle<()>> {
+    let every = node.reload_interval()?;
+    Some(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick is immediate and the source was read a moment ago.
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let node = node.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = node.reload_revocations(crate::authority_files::unix_now());
+            })
+            .await;
+        }
+    }))
+}
+
 /// Whether the gate must be asked about a request: an `AUTH_REQUEST` in any
 /// mode but `off`.
 pub fn needs_gate(mode: AuthorityMode, kind: FrameKind) -> bool {
@@ -252,6 +279,53 @@ struct Tally {
     rate_limited: AtomicU64,
     receipts: AtomicU64,
     receipt_failures: AtomicU64,
+    required_refused: AtomicU64,
+    log_suppressed: AtomicU64,
+    revocation_records: AtomicU64,
+    revocation_reload_failures: AtomicU64,
+    revocation_as_of: AtomicU64,
+}
+
+/// Most lines the authority verdict log writes in one second. Anything over is
+/// counted (`spine_authority_log_lines_suppressed_total`) and not written, so a
+/// flood of refused requests cannot fill the node's disk with log lines.
+pub const LOG_LINES_PER_SECOND: u32 = 20;
+
+/// A one-second window of log lines.
+#[derive(Debug, Default)]
+struct LogBudget {
+    window: Mutex<(u64, u32)>,
+}
+
+impl LogBudget {
+    /// Whether one more line may be written in the second `now`.
+    fn allow(&self, now: u64) -> bool {
+        let mut window = self.window.lock().unwrap_or_else(PoisonError::into_inner);
+        if window.0 != now {
+            *window = (now, 0);
+        }
+        if window.1 < LOG_LINES_PER_SECOND {
+            window.1 += 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Where a node reads its revocations from and how stale they may get
+/// (`docs/spec/03-authority.md`, "Revocation source").
+#[derive(Debug, Clone)]
+pub struct RevocationSettings {
+    /// A file of revocations, or a directory of `.rev` files
+    /// ([`crate::authority_files::load_revocations`]).
+    pub path: PathBuf,
+    /// How often the daemon reads it again, in seconds.
+    pub reload_secs: u64,
+    /// How old the data may be before every command is refused at step 8: the
+    /// staleness bound for all three effect classes, in seconds. The data is
+    /// as old as the last load that succeeded.
+    pub max_age_secs: u64,
 }
 
 fn bump(counter: &AtomicU64) {
@@ -285,6 +359,8 @@ pub struct AuthorityNode {
     mode: AuthorityMode,
     gate: Option<AuthorityGate>,
     signer: Option<SigningKey>,
+    revocations: Option<RevocationSettings>,
+    log_budget: LogBudget,
     tally: Tally,
 }
 
@@ -304,6 +380,8 @@ impl AuthorityNode {
             mode: AuthorityMode::Off,
             gate: None,
             signer: None,
+            revocations: None,
+            log_budget: LogBudget::default(),
             tally: Tally::default(),
         }
     }
@@ -314,6 +392,72 @@ impl AuthorityNode {
     /// restart (see [`crate::authority_ledger`]); `None` keeps it in memory.
     /// `now` is the node's clock.
     pub fn audit(
+        settings: &AuditSettings,
+        signer: SigningKey,
+        backend: Option<Arc<dyn StorageBackend>>,
+        now: u64,
+    ) -> anyhow::Result<AuthorityNode> {
+        AuthorityNode::build(AuthorityMode::Audit, settings, signer, backend, now)
+    }
+
+    /// A node in mode `required`: a command runs only with a grant chain and
+    /// invocation the gate accepts. The usage ledger is durable (`backend` is
+    /// not optional: a ledger that a restart empties would let a spent nonce
+    /// be replayed and reset every limit), and the revocations at
+    /// `revocations.path` are read once before this returns; if that first
+    /// read fails the node is not built, so a node never runs on a revocation
+    /// source it has never been able to read. The caller starts the periodic
+    /// reload ([`spawn_revocation_reload`]).
+    pub fn required(
+        settings: &AuditSettings,
+        signer: SigningKey,
+        backend: Arc<dyn StorageBackend>,
+        revocations: RevocationSettings,
+        now: u64,
+    ) -> anyhow::Result<AuthorityNode> {
+        let mut node = AuthorityNode::build(
+            AuthorityMode::Required,
+            settings,
+            signer,
+            Some(backend),
+            now,
+        )?;
+        node.attach_revocations(revocations, now)?;
+        Ok(node)
+    }
+
+    /// Takes revocations from `revocations.path`, which is read now, and sets
+    /// the staleness bound to `revocations.max_age_secs` for every effect
+    /// class. An unreadable source is an error, and then the node must not be
+    /// used.
+    pub fn attach_revocations(
+        &mut self,
+        revocations: RevocationSettings,
+        now: u64,
+    ) -> anyhow::Result<()> {
+        let gate = self
+            .gate
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("a node in mode off has no gate to take revocations"))?;
+        let age = revocations.max_age_secs;
+        gate.set_revocation_bounds(RevocationBounds {
+            read: age,
+            reversible: age,
+            irreversible: age,
+        });
+        let path = revocations.path.clone();
+        self.revocations = Some(revocations);
+        self.reload_revocations(now).map(|_| ()).map_err(|e| {
+            anyhow::anyhow!(
+                "the revocations at {} could not be read at start-up ({e:#}); \
+                 a node does not run on a revocation source it has never read",
+                path.display()
+            )
+        })
+    }
+
+    fn build(
+        mode: AuthorityMode,
         settings: &AuditSettings,
         signer: SigningKey,
         backend: Option<Arc<dyn StorageBackend>>,
@@ -339,11 +483,94 @@ impl AuthorityNode {
             None => AuthorityGate::new(recipient, roots, gate_settings),
         };
         Ok(AuthorityNode {
-            mode: AuthorityMode::Audit,
+            mode,
             gate: Some(gate),
             signer: Some(signer),
+            revocations: None,
+            log_budget: LogBudget::default(),
             tally: Tally::default(),
         })
+    }
+
+    /// Reads the revocation source again and takes in what it holds. `now` is
+    /// the node's clock; it becomes the time the data is complete as of only if
+    /// the whole read succeeds. A failure (a file that cannot be read or does
+    /// not verify, a bound passed) changes nothing, is counted and logged, and
+    /// leaves the last good data in place; the data then ages until the
+    /// staleness bound refuses every command at step 8. Returns the number of
+    /// records held.
+    pub fn reload_revocations(&self, now: u64) -> anyhow::Result<usize> {
+        let (Some(source), Some(gate)) = (self.revocations.as_ref(), self.gate.as_ref()) else {
+            return Ok(0);
+        };
+        let loaded = crate::authority_files::load_revocations(&source.path).and_then(|records| {
+            gate.add_revocation_records(records, now)
+                .map_err(|e| anyhow::anyhow!("the revocations are refused: {e}"))
+        });
+        match loaded {
+            Ok(held) => {
+                self.tally
+                    .revocation_records
+                    .store(held as u64, Ordering::Relaxed);
+                self.tally.revocation_as_of.store(now, Ordering::Relaxed);
+                Ok(held)
+            }
+            Err(error) => {
+                bump(&self.tally.revocation_reload_failures);
+                if self.log_budget.allow(now) {
+                    error!(
+                        "authority: the revocations could not be reloaded, the last good data stays \
+                         and ages ({error:#})"
+                    );
+                } else {
+                    bump(&self.tally.log_suppressed);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// How often the daemon reloads the revocations, when there is a source.
+    pub fn reload_interval(&self) -> Option<Duration> {
+        self.revocations
+            .as_ref()
+            .map(|source| Duration::from_secs(source.reload_secs.max(1)))
+    }
+
+    /// One line for the log at start-up: the mode, and what is and is not
+    /// mediated by it.
+    pub fn startup_summary(&self) -> String {
+        match self.mode {
+            AuthorityMode::Off => "authority mode off: nothing is checked; every client that can \
+                connect to this node has operator-level access"
+                .to_string(),
+            AuthorityMode::Audit => "authority mode audit: an AUTH_REQUEST is checked and the \
+                verdict logged and counted, nothing is enforced; every client that can connect \
+                still has operator-level access"
+                .to_string(),
+            AuthorityMode::Required => {
+                let source = self.revocations.as_ref().map_or_else(
+                    || "none".to_string(),
+                    |s| {
+                        format!(
+                            "{} (reloaded every {} s, every command refused when the last good \
+                             load is over {} s old)",
+                            s.path.display(),
+                            s.reload_secs,
+                            s.max_age_secs
+                        )
+                    },
+                );
+                format!(
+                    "authority mode required: every command needs a verified grant chain and \
+                     invocation. Mediated: all 21 commands on the native TCP, WebSocket and QUIC \
+                     listeners. Refused: plain requests, inbound mesh application calls, \
+                     execute_binary programs that declare network, storage or search. Not \
+                     mediated: the metrics and health listener (read-only, runs no command) and \
+                     the mesh name protocol (signed records, bounded cache). Revocations: {source}"
+                )
+            }
+        }
     }
 
     /// The mode this node reports in `HELLO_ACK.authority`.
@@ -365,6 +592,11 @@ impl AuthorityNode {
         }
         AuthorityCounts {
             enforcing: self.mode == AuthorityMode::Required,
+            required_refused: read(&t.required_refused),
+            log_suppressed: read(&t.log_suppressed),
+            revocation_records: read(&t.revocation_records),
+            revocation_reload_failures: read(&t.revocation_reload_failures),
+            revocation_as_of: read(&t.revocation_as_of),
             authorised: read(&t.authorised),
             refused,
             unauthenticated: read(&t.unauthenticated),
@@ -379,7 +611,8 @@ impl AuthorityNode {
     fn record(&self, outcome: Outcome) {
         let t = &self.tally;
         match outcome {
-            Outcome::Plain | Outcome::AuthorityRequired => {}
+            Outcome::Plain => {}
+            Outcome::AuthorityRequired => bump(&t.required_refused),
             Outcome::Unauthenticated => bump(&t.unauthenticated),
             Outcome::NotEnabled => bump(&t.not_enabled),
             Outcome::Authorised => bump(&t.authorised),
@@ -415,11 +648,29 @@ impl AuthorityNode {
         bump(&self.tally.rate_limited);
     }
 
+    /// In mode `required` a plain `REQUEST` is refused before its body is read:
+    /// `Some(Admission::Refuse)` and a count, and nothing else happens (no
+    /// decoding, no session, no rate-limit charge, no log line). In any other
+    /// mode `None`.
+    pub fn refuse_plain_if_required(&self) -> Option<Admission> {
+        if self.mode != AuthorityMode::Required {
+            return None;
+        }
+        let plan = decide(self.mode, FrameKind::Request, None);
+        self.record(plan.outcome);
+        plan.refuse_with
+            .map(|(code, message)| Admission::Refuse { code, message })
+    }
+
     /// What the node does with a plain `REQUEST` carrying `command`.
     pub fn admit_plain(&self, command: &BrowserCommand, identity: Option<[u8; 32]>) -> Admission {
         let plan = decide(self.mode, FrameKind::Request, None);
         self.record(plan.outcome);
         if plan.outcome == Outcome::Unauthenticated {
+            if !self.log_budget.allow(crate::authority_files::unix_now()) {
+                bump(&self.tally.log_suppressed);
+                return Admission::Run(None);
+            }
             let need = classify(command);
             info!(
                 identity = %who(identity),
@@ -482,9 +733,15 @@ impl AuthorityNode {
                 }
             }
         }
-        // The node holds no revocation feed, so its set is empty and complete
-        // as of now: a grant is never refused as revoked in this build.
-        gate.refresh_revocations(context.now);
+        // Without a revocation source (mode `audit` with no `revocations_path`)
+        // the node's set is empty and stated complete as of now, so nothing is
+        // refused as revoked. With one, the data is as old as its last good
+        // load and the staleness bound decides. A `required` node always has a
+        // source; one that somehow had none would never state data and would
+        // refuse every command at step 8.
+        if self.revocations.is_none() && self.mode == AuthorityMode::Audit {
+            gate.refresh_revocations(context.now);
+        }
         gate.authorize(
             &request.chain,
             &request.invocation,
@@ -502,6 +759,14 @@ impl AuthorityNode {
         plan: &Plan,
         verdict: Option<&Result<Authorized, Refusal>>,
     ) {
+        let logs = matches!(
+            plan.outcome,
+            Outcome::Authorised | Outcome::Refused(_) | Outcome::NotEnabled
+        );
+        if logs && !self.log_budget.allow(context.now) {
+            bump(&self.tally.log_suppressed);
+            return;
+        }
         let need = classify(&request.command);
         let identity = who(context.identity);
         let area = need.node_path.join("/");
@@ -511,7 +776,7 @@ impl AuthorityNode {
                 action = ?need.action,
                 effect = ?need.effect,
                 area = %area,
-                "authority audit: the gate authorised the command"
+                "authority: the gate authorised the command"
             ),
             (Outcome::Refused(step), Some(Err(refusal))) => warn!(
                 identity = %identity,
@@ -521,7 +786,7 @@ impl AuthorityNode {
                 step,
                 cause = %refusal.cause(),
                 enforced = !plan.run,
-                "authority audit: the gate refused the command"
+                "authority: the gate refused the command"
             ),
             (Outcome::NotEnabled, _) => info!(
                 identity = %identity,
@@ -725,21 +990,26 @@ mod tests {
         leaf: Grant,
     }
 
+    fn settings() -> AuditSettings {
+        AuditSettings {
+            trusted_roots: Vec::new(),
+            skew_secs: 0,
+            max_invocation_age_secs: 60,
+        }
+    }
+
     fn world(limits: Limits) -> World {
+        world_with(limits, |node_key| {
+            AuthorityNode::audit(&settings(), node_key.clone(), None, NOW).unwrap()
+        })
+    }
+
+    /// The same world around the node `make` builds from the node's key.
+    fn world_with(limits: Limits, make: impl FnOnce(&SigningKey) -> AuthorityNode) -> World {
         let node_key = key(9);
         let operator = key(2);
         let agent = key(3);
-        let node = AuthorityNode::audit(
-            &AuditSettings {
-                trusted_roots: Vec::new(),
-                skew_secs: 0,
-                max_invocation_age_secs: 60,
-            },
-            node_key.clone(),
-            None,
-            NOW,
-        )
-        .unwrap();
+        let node = make(&node_key);
         let root =
             AuthorityGate::issue_self_root(&node_key, public(&operator), NOW - 100, 3_600, [1; 16])
                 .unwrap();
@@ -1042,6 +1312,270 @@ mod tests {
         );
         assert_ne!(one.body.result, two.body.result);
         assert_eq!(one.body.invocation, two.body.invocation);
+    }
+
+    // ---- Mode `required`.
+
+    fn required_node(
+        dir: &std::path::Path,
+        max_age_secs: u64,
+        node_key: &SigningKey,
+    ) -> anyhow::Result<AuthorityNode> {
+        AuthorityNode::required(
+            &settings(),
+            node_key.clone(),
+            Arc::new(spine_storage::InMemoryBackend::new()),
+            RevocationSettings {
+                path: dir.to_path_buf(),
+                reload_secs: 10,
+                max_age_secs,
+            },
+            NOW,
+        )
+    }
+
+    fn required_world(limits: Limits, dir: &std::path::Path) -> World {
+        world_with(limits, |node_key| required_node(dir, 30, node_key).unwrap())
+    }
+
+    /// A plain request never reaches `decode`: it is refused first, counted,
+    /// and no other mode does that.
+    #[test]
+    fn a_required_node_refuses_every_plain_request_before_decoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = required_world(Limits::default(), dir.path());
+        assert_eq!(w.node.mode(), AuthorityMode::Required);
+        for _ in 0..3 {
+            let admission = w.node.refuse_plain_if_required().unwrap();
+            assert_eq!(refused_step(&admission), Some("authority_required"));
+        }
+        let counts = w.node.counts();
+        assert_eq!(counts.required_refused, 3);
+        assert!(counts.enforcing);
+        assert_eq!(counts.authorised, 0);
+        // admit_plain is the second line of defence and refuses the same way.
+        assert_eq!(
+            refused_step(&w.node.admit_plain(&navigate(), None)),
+            Some("authority_required")
+        );
+        // The other modes leave a plain request to the old path.
+        assert!(AuthorityNode::off().refuse_plain_if_required().is_none());
+        assert!(world(Limits::default())
+            .node
+            .refuse_plain_if_required()
+            .is_none());
+    }
+
+    #[test]
+    fn a_required_node_runs_only_what_the_gate_authorised() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = required_world(Limits::default(), dir.path());
+        let command = navigate();
+        let admission = w.node.admit_auth(&w.request(&command, 1), &ctx(None));
+        assert!(
+            matches!(admission, Admission::Run(Some(_))),
+            "{admission:?}"
+        );
+
+        // Another connection's binding: refused at step 9 and not run.
+        let body = encode_auth_request(&w.chain, &w.invocation(&command, 2, [0x66; 32]), &command)
+            .unwrap();
+        let wrong = decode_auth_request(&body).unwrap();
+        let admission = w.node.admit_auth(&wrong, &ctx(None));
+        assert_eq!(refused_step(&admission), Some("authority_step_9"));
+        // The refusal recorded nothing: the nonce is still unspent.
+        assert!(matches!(
+            w.node.admit_auth(&w.request(&command, 2), &ctx(None)),
+            Admission::Run(Some(_))
+        ));
+        // A replay of an authorised nonce is refused at step 9 and not run.
+        let admission = w.node.admit_auth(&w.request(&command, 1), &ctx(None));
+        assert_eq!(refused_step(&admission), Some("authority_step_9"));
+        // A connection that proved another key than the invoker.
+        let stranger = public(&key(77));
+        let admission = w
+            .node
+            .admit_auth(&w.request(&command, 3), &ctx(Some(stranger)));
+        assert_eq!(refused_step(&admission), Some("authority_step_9"));
+        let counts = w.node.counts();
+        assert_eq!(counts.authorised, 2);
+        assert_eq!(counts.refused[8], 3);
+    }
+
+    /// Calls 1 and 2 run, call 3 is refused at step 11 and does not run.
+    #[test]
+    fn a_usage_limit_stops_the_third_call_in_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            calls: Some(2),
+            ..Limits::default()
+        };
+        let w = required_world(limits, dir.path());
+        let command = navigate();
+        for nonce in 1..=2u8 {
+            assert!(matches!(
+                w.node.admit_auth(&w.request(&command, nonce), &ctx(None)),
+                Admission::Run(Some(_))
+            ));
+        }
+        let admission = w.node.admit_auth(&w.request(&command, 3), &ctx(None));
+        assert_eq!(refused_step(&admission), Some("authority_step_11"));
+        assert_eq!(w.node.counts().refused[10], 1);
+    }
+
+    #[test]
+    fn a_revocation_loaded_by_a_reload_refuses_a_working_grant_at_step_8() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = required_world(Limits::default(), dir.path());
+        let command = navigate();
+        assert!(matches!(
+            w.node.admit_auth(&w.request(&command, 1), &ctx(None)),
+            Admission::Run(Some(_))
+        ));
+        assert_eq!(w.node.counts().revocation_records, 0);
+
+        // The operator (key 2) issued the agent's grant, so it may revoke it.
+        let revocation =
+            spine_authority::Revocation::issue(&key(2), w.leaf.id().unwrap(), NOW, [5; 16])
+                .unwrap();
+        std::fs::write(
+            dir.path().join("agent.rev"),
+            crate::authority_files::revocation_text(&revocation).unwrap(),
+        )
+        .unwrap();
+        // Not yet loaded: still working.
+        assert!(matches!(
+            w.node.admit_auth(&w.request(&command, 2), &ctx(None)),
+            Admission::Run(Some(_))
+        ));
+        assert_eq!(w.node.reload_revocations(NOW).unwrap(), 1);
+        let admission = w.node.admit_auth(&w.request(&command, 3), &ctx(None));
+        assert_eq!(refused_step(&admission), Some("authority_step_8"));
+        let counts = w.node.counts();
+        assert_eq!(counts.revocation_records, 1);
+        assert_eq!(counts.revocation_as_of, NOW);
+        assert_eq!(counts.refused[7], 1);
+
+        // The revocation is not undone by deleting its file: the union only
+        // grows while the node runs.
+        std::fs::remove_file(dir.path().join("agent.rev")).unwrap();
+        assert_eq!(
+            w.node.reload_revocations(NOW).unwrap(),
+            1,
+            "the record is still held"
+        );
+        let admission = w.node.admit_auth(&w.request(&command, 4), &ctx(None));
+        assert_eq!(refused_step(&admission), Some("authority_step_8"));
+    }
+
+    #[test]
+    fn a_revocation_nobody_may_issue_for_the_grant_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = required_world(Limits::default(), dir.path());
+        let outsider =
+            spine_authority::Revocation::issue(&key(66), w.leaf.id().unwrap(), NOW, [6; 16])
+                .unwrap();
+        std::fs::write(
+            dir.path().join("outsider.rev"),
+            crate::authority_files::revocation_text(&outsider).unwrap(),
+        )
+        .unwrap();
+        w.node.reload_revocations(NOW).unwrap();
+        assert!(matches!(
+            w.node.admit_auth(&w.request(&navigate(), 1), &ctx(None)),
+            Admission::Run(Some(_))
+        ));
+    }
+
+    #[test]
+    fn a_failed_reload_keeps_the_last_good_data_and_it_ages_to_a_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = required_world(Limits::default(), dir.path());
+        let command = navigate();
+        // Break the source: a file that is not a revocation.
+        std::fs::write(dir.path().join("bad.rev"), "not hex\n").unwrap();
+        assert!(w.node.reload_revocations(NOW + 5).is_err());
+        let counts = w.node.counts();
+        assert_eq!(counts.revocation_reload_failures, 1);
+        assert_eq!(
+            counts.revocation_as_of, NOW,
+            "the failed read is not 'as of'"
+        );
+        // Within the bound (30 s) the last good data still serves.
+        let within = AuthContext {
+            identity: None,
+            binding: BINDING,
+            now: NOW + 20,
+        };
+        assert!(matches!(
+            w.node.admit_auth(&w.request(&command, 1), &within),
+            Admission::Run(Some(_))
+        ));
+        // Past it, every command is refused at step 8 until a read succeeds.
+        let past = AuthContext {
+            identity: None,
+            binding: BINDING,
+            now: NOW + 40,
+        };
+        let admission = w.node.admit_auth(&w.request(&command, 2), &past);
+        assert_eq!(refused_step(&admission), Some("authority_step_8"));
+        std::fs::remove_file(dir.path().join("bad.rev")).unwrap();
+        assert!(w.node.reload_revocations(NOW + 41).is_ok());
+        let again = AuthContext {
+            identity: None,
+            binding: BINDING,
+            now: NOW + 41,
+        };
+        assert!(matches!(
+            w.node.admit_auth(&w.request(&command, 3), &again),
+            Admission::Run(Some(_))
+        ));
+    }
+
+    #[test]
+    fn a_required_node_is_not_built_on_a_source_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nothing-here");
+        let error = required_node(&missing, 30, &key(9)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("could not be read at start-up"),
+            "{error:#}"
+        );
+        // An empty directory is a source with no revocations.
+        assert!(required_node(dir.path(), 30, &key(9)).is_ok());
+        // An invalid file at start-up is refused too.
+        std::fs::write(dir.path().join("x.rev"), "zz\n").unwrap();
+        assert!(required_node(dir.path(), 30, &key(9)).is_err());
+    }
+
+    #[test]
+    fn the_log_budget_allows_a_bounded_number_of_lines_a_second() {
+        let budget = LogBudget::default();
+        let allowed = (0..LOG_LINES_PER_SECOND + 10)
+            .filter(|_| budget.allow(100))
+            .count();
+        assert_eq!(allowed, LOG_LINES_PER_SECOND as usize);
+        assert!(budget.allow(101), "a new second has a new budget");
+    }
+
+    #[test]
+    fn the_start_up_summary_says_what_is_and_is_not_mediated() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = required_world(Limits::default(), dir.path());
+        let text = w.node.startup_summary();
+        for needle in [
+            "required",
+            "Mediated",
+            "Not mediated",
+            "metrics",
+            "mesh",
+            "Revocations",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+        assert!(AuthorityNode::off()
+            .startup_summary()
+            .contains("operator-level"));
     }
 
     #[test]

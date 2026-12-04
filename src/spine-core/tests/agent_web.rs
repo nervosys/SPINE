@@ -2815,7 +2815,8 @@ async fn an_identified_client_gets_the_answers_an_anonymous_one_gets() {
     .expect("identity acceptance deadline exceeded");
 }
 
-// ---- The authority carrier (`docs/spec/00-wire.md` 8.5, 8.6) in modes off and audit.
+// ---- The authority carrier (`docs/spec/00-wire.md` 8.5, 8.6) in modes off and audit;
+// mode `required` follows.
 
 /// The text of the node's metrics endpoint.
 async fn metrics_text(metrics_port: u16) -> String {
@@ -3176,9 +3177,13 @@ async fn off_refuses_an_auth_request_and_does_not_run_its_command() {
     .expect("off acceptance deadline exceeded");
 }
 
-/// `required` is still refused at start-up, and the message says why.
+// ---- Mode `required` (`docs/spec/03-authority.md`, "What is mediated").
+
+/// A `research` build cannot honour `required`: its cluster listener takes
+/// peer data that no grant covers. The node says so and does not start.
+#[cfg(feature = "research")]
 #[tokio::test]
-async fn required_is_refused_at_startup_until_stage_5() {
+async fn required_is_refused_at_startup_in_a_research_build() {
     let _isolated = PROCESS_TEST.lock().await;
     tokio::time::timeout(std::time::Duration::from_secs(120), async {
         let dir = tempfile::tempdir().unwrap();
@@ -3204,9 +3209,767 @@ async fn required_is_refused_at_startup_until_stage_5() {
         let status = status.expect("the node kept running with authority.mode = required");
         assert!(!status.success());
         let log = std::fs::read_to_string(dir.path().join("server.log")).unwrap();
-        assert!(log.contains("required"), "{log}");
-        assert!(log.contains("stage 5"), "{log}");
+        assert!(log.contains("research"), "{log}");
     })
     .await
     .expect("startup acceptance deadline exceeded");
+}
+
+#[cfg(not(feature = "research"))]
+mod required_mode {
+    use super::*;
+    use spine_agent::authority::Scope;
+    use spine_agent::authority::{scope_for, Credentials};
+    use spine_authority::{Effect, Invocation, Limits};
+    use spine_core::authority::{classify, representative_commands};
+    use spine_core::authority_files as files;
+    use spine_protocol::auth::encode_auth_request;
+    use spine_protocol::hello::AuthorityMode;
+    use spine_protocol::BrowserCommand;
+
+    const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn node_key() -> SigningKey {
+        SigningKey::from_bytes(&[9; 32])
+    }
+
+    fn node_pub() -> [u8; 32] {
+        node_key().verifying_key().to_bytes()
+    }
+
+    fn signer(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    /// What a root grant covers and when it is valid.
+    struct Shape {
+        areas: &'static [&'static str],
+        actions: &'static str,
+        effect: &'static str,
+        limits: Limits,
+        /// Seconds from now to the start of the validity window.
+        starts_in: i64,
+        ttl: u64,
+    }
+
+    impl Shape {
+        fn everything() -> Shape {
+            Shape {
+                areas: &["all"],
+                actions: "read,invoke,publish,admin",
+                effect: "irreversible",
+                limits: Limits::default(),
+                starts_in: -100,
+                ttl: 3_600,
+            }
+        }
+    }
+
+    /// A key, the root grant the node issued it, and credentials for both.
+    struct Principal {
+        chain: Vec<Vec<u8>>,
+        credentials: Credentials,
+    }
+
+    /// The grant is made with the operator tool the CLI uses, so the tool is
+    /// exercised by the same test as the node.
+    fn principal(seed: u8, shape: &Shape) -> Principal {
+        let key = signer(seed);
+        let start = files::unix_now() as i64 + shape.starts_in;
+        let request = files::GrantRequest {
+            audience: key.verifying_key().to_bytes(),
+            role: "agent".to_string(),
+            areas: shape.areas.iter().map(|a| a.to_string()).collect(),
+            actions: files::parse_actions(shape.actions).unwrap(),
+            effect: files::parse_effect(shape.effect).unwrap(),
+            delegable: 2,
+            limits: shape.limits,
+            now: start as u64,
+            ttl_secs: shape.ttl,
+            nonce: [seed; 16],
+        };
+        let root = files::issue_root(&node_key(), &request).unwrap();
+        let chain = vec![root.encode().unwrap()];
+        let credentials = Credentials::new(key, chain.clone(), node_pub()).unwrap();
+        Principal { chain, credentials }
+    }
+
+    /// The body of an `AUTH_REQUEST` for `command` bound to `session`, and the
+    /// invocation in it.
+    fn auth_body(
+        p: &Principal,
+        conn: &RawConnection,
+        command: &BrowserCommand,
+        session: [u8; 32],
+        nonce: u8,
+    ) -> (Vec<u8>, Invocation) {
+        let command_bytes = spine_protocol::native::encode_command(command).unwrap();
+        let invocation = p
+            .credentials
+            .invocation(
+                &scope_for(command, node_pub()),
+                &command_bytes,
+                session,
+                conn.server_time(),
+                [nonce; 16],
+            )
+            .unwrap();
+        let body = encode_auth_request(&p.chain, &invocation.encode().unwrap(), command).unwrap();
+        (body, invocation)
+    }
+
+    async fn call(
+        conn: &mut RawConnection,
+        p: &Principal,
+        command: &BrowserCommand,
+        nonce: u8,
+    ) -> (AuthAnswer, Invocation) {
+        let (body, invocation) = auth_body(p, conn, command, conn.binding(), nonce);
+        (send_auth_body(conn, body).await, invocation)
+    }
+
+    /// The command ran: a receipt came first and verifies against the
+    /// invocation and the response.
+    fn assert_ran(answer: &AuthAnswer, invocation: &Invocation, what: &str) {
+        let receipt = answer.receipt.as_ref().unwrap_or_else(|| {
+            panic!(
+                "{what}: no receipt, answered {:?}",
+                code_in(&answer.response)
+            )
+        });
+        spine_agent::authority::verify_receipt(receipt, &node_pub(), invocation, &answer.response)
+            .unwrap_or_else(|e| panic!("{what}: {e:#}"));
+    }
+
+    /// The gate refused at `step`: that code and no receipt.
+    fn assert_refused(answer: &AuthAnswer, step: u8, what: &str) {
+        assert!(answer.receipt.is_none(), "{what}: a receipt for a refusal");
+        assert_eq!(
+            code_in(&answer.response),
+            format!("authority_step_{step}"),
+            "{what}"
+        );
+    }
+
+    fn query() -> BrowserCommand {
+        BrowserCommand::QueryKnowledge {
+            query: String::new(),
+            tags: Vec::new(),
+            limit: 10,
+        }
+    }
+
+    fn store(key: &str) -> BrowserCommand {
+        BrowserCommand::StoreKnowledge {
+            key: key.to_string(),
+            value: serde_json::json!({"v": 1}),
+            tags: Vec::new(),
+        }
+    }
+
+    fn delete(key: &str) -> BrowserCommand {
+        BrowserCommand::DeleteKnowledge {
+            key: key.to_string(),
+        }
+    }
+
+    /// One of each of the 21 commands; the navigation is to a loopback address
+    /// the node refuses to fetch, so no test reaches the network.
+    fn commands() -> Vec<BrowserCommand> {
+        representative_commands()
+            .into_iter()
+            .map(|command| match command {
+                BrowserCommand::Navigate { .. } => BrowserCommand::Navigate {
+                    url: "http://127.0.0.1/".to_string(),
+                },
+                other => other,
+            })
+            .collect()
+    }
+
+    /// The configuration of a node in mode `required` with every limit stated.
+    fn config(origin: u16, metrics: u16) -> spine_core::SpineConfig {
+        let mut config = spine_core::SpineConfig::default();
+        config.server.host = "127.0.0.1".into();
+        config.server.port = origin;
+        config.server.metrics_port = metrics;
+        config.server.idle_timeout_secs = 120;
+        config.server.max_sessions = 64;
+        config.server.max_connections = 64;
+        config.server.max_connections_per_ip = 64;
+        config.authority.mode = spine_core::config::AuthorityMode::Required;
+        config.authority.max_invocation_age_secs = 600;
+        config.authority.revocations_path = "revocations".into();
+        config.authority.revocations_reload_secs = 1;
+        config.authority.revocations_max_age_secs = 30;
+        config
+    }
+
+    /// The node key and the revocation directory, where the node expects them.
+    fn prepare(dir: &Path, config: &spine_core::SpineConfig) {
+        std::fs::write(dir.join("spine-node.key"), "09".repeat(32)).unwrap();
+        std::fs::create_dir_all(dir.join("revocations")).unwrap();
+        std::fs::write(dir.join("spine.toml"), toml::to_string(config).unwrap()).unwrap();
+    }
+
+    async fn wait_metric(metrics: u16, name: &str, at_least: u64) {
+        let deadline = std::time::Instant::now() + MINUTE;
+        loop {
+            let text = metrics_text(metrics).await;
+            if metric(&text, name, None) >= at_least {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{name} never reached {at_least}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
+    /// Every command with a chain of the wrong class: refused at step 10 for
+    /// exactly the commands the chain does not cover, and receipted for the rest.
+    async fn wrong_class(origin: u16, name: &str, p: &Principal, covers: fn(&Scope) -> bool) {
+        let mut conn = raw_connect(origin).await;
+        for (index, command) in commands().iter().enumerate() {
+            let scope = scope_for(command, node_pub());
+            let (answer, invocation) = call(&mut conn, p, command, index as u8 + 1).await;
+            let what = format!("{name} {command:?}");
+            if covers(&scope) {
+                assert_ran(&answer, &invocation, &what);
+            } else {
+                assert_refused(&answer, 10, &what);
+            }
+        }
+    }
+
+    /// One node in mode `required`, and every way a client reaches a command:
+    /// each of the 21 commands plain, with a covering chain and with chains of
+    /// the wrong class; then each way the gate refuses, one by one.
+    #[tokio::test]
+    async fn required_mediates_every_command_on_one_node() {
+        let _isolated = PROCESS_TEST.lock().await;
+        tokio::time::timeout(std::time::Duration::from_secs(300), async {
+            let dir = tempfile::tempdir().unwrap();
+            let (origin, metrics) = (origin_port(), port());
+            prepare(dir.path(), &config(origin, metrics));
+            let mut node = launch(dir.path());
+            let probe = connect(&mut node, dir.path(), origin).await;
+            assert_eq!(probe.authority(), AuthorityMode::Required);
+            drop(probe);
+
+            // The client library's scope table is the node's classification.
+            for command in commands() {
+                let need = classify(&command);
+                let scope = scope_for(&command, node_pub());
+                assert_eq!(
+                    (scope.action, scope.effect, scope.resource),
+                    (need.action, need.effect, need.resource(node_pub())),
+                    "{command:?}"
+                );
+            }
+
+            // (i) A plain request for each command: `authority_required`,
+            // counted, and with no effect.
+            let before = metric(
+                &metrics_text(metrics).await,
+                "spine_authority_required_refused_total",
+                None,
+            );
+            let mut conn = raw_connect(origin).await;
+            assert_eq!(conn.authority(), AuthorityMode::Required);
+            for command in commands() {
+                let plain = answer_body(&mut conn, command.clone()).await;
+                assert_eq!(code_in(&plain), "authority_required", "{command:?}");
+            }
+            let after = metric(
+                &metrics_text(metrics).await,
+                "spine_authority_required_refused_total",
+                None,
+            );
+            assert_eq!(after - before, 21);
+            // The plain store_knowledge did not run: the connection's own
+            // session holds nothing, and no session was made for the others.
+            let everything = principal(3, &Shape::everything());
+            let (answer, invocation) = call(&mut conn, &everything, &query(), 90).await;
+            assert_ran(&answer, &invocation, "the query after the plain requests");
+            assert_eq!(
+                ok_in(&answer.response)["results"].as_array().unwrap().len(),
+                0,
+                "a plain store_knowledge ran"
+            );
+            drop(conn);
+
+            // (ii) A covering chain: every command passes the gate, runs
+            // (whatever it then answers) and is receipted.
+            let mut conn = raw_connect(origin).await;
+            for (index, command) in commands().iter().enumerate() {
+                let (answer, invocation) =
+                    call(&mut conn, &everything, command, index as u8 + 1).await;
+                assert_ran(&answer, &invocation, &format!("{command:?}"));
+                assert_ne!(
+                    code_in(&answer.response).as_str(),
+                    "authority_required",
+                    "{command:?}"
+                );
+            }
+            drop(conn);
+
+            // (iii) Chains of the wrong class: refused at step 10 for exactly
+            // the commands they do not cover.
+            let status_only = principal(
+                4,
+                &Shape {
+                    areas: &["status"],
+                    actions: "read",
+                    effect: "read",
+                    ..Shape::everything()
+                },
+            );
+            let reversible = principal(
+                5,
+                &Shape {
+                    effect: "reversible",
+                    ..Shape::everything()
+                },
+            );
+            wrong_class(origin, "status-only", &status_only, |scope| {
+                scope.resource.path.join("/") == "node/status"
+            })
+            .await;
+            wrong_class(origin, "reversible-ceiling", &reversible, |scope| {
+                scope.effect <= Effect::Reversible
+            })
+            .await;
+
+            // A program that declares a capability beyond computation is
+            // refused: its invocation covers `execute_binary` alone. The node
+            // still ran the command (and receipts it), refused.
+            let mut conn = raw_connect(origin).await;
+            for (index, capability) in ["network", "storage", "search"].iter().enumerate() {
+                let binary = BrowserCommand::ExecuteBinary(spine_protocol::SpineBinary {
+                    instructions: Vec::new(),
+                    data: Vec::new(),
+                    render_start: 0,
+                    exported_functions: std::collections::BTreeMap::new(),
+                    capabilities: vec![capability.to_string()],
+                });
+                let (answer, invocation) =
+                    call(&mut conn, &everything, &binary, 120 + index as u8).await;
+                assert_ran(&answer, &invocation, capability);
+                assert_eq!(
+                    code_in(&answer.response),
+                    "capability_denied",
+                    "{capability}"
+                );
+            }
+            drop(conn);
+
+            // Expired, not yet valid.
+            let mut conn = raw_connect(origin).await;
+            let expired = principal(
+                11,
+                &Shape {
+                    starts_in: -200,
+                    ttl: 100,
+                    ..Shape::everything()
+                },
+            );
+            let (answer, _) = call(&mut conn, &expired, &query(), 1).await;
+            assert_refused(&answer, 7, "expired");
+            let early = principal(
+                12,
+                &Shape {
+                    starts_in: 1_000,
+                    ..Shape::everything()
+                },
+            );
+            let (answer, _) = call(&mut conn, &early, &query(), 1).await;
+            assert_refused(&answer, 7, "not yet valid");
+
+            // Wrong recipient: the invocation names another node.
+            let mine = principal(13, &Shape::everything());
+            let elsewhere = Principal {
+                chain: mine.chain.clone(),
+                credentials: Credentials::new(signer(13), mine.chain.clone(), [0x44; 32]).unwrap(),
+            };
+            let (answer, _) = call(&mut conn, &elsewhere, &query(), 1).await;
+            assert_refused(&answer, 9, "wrong recipient");
+
+            // Wrong binding: an invocation made for another connection.
+            let (body, _) = auth_body(&mine, &conn, &query(), [0x66; 32], 2);
+            assert_refused(&send_auth_body(&mut conn, body).await, 9, "wrong binding");
+
+            // A chain over the bound is refused at step 1.
+            let (body, invocation) = auth_body(&mine, &conn, &query(), conn.binding(), 3);
+            let long = encode_auth_request(
+                &vec![mine.chain[0].clone(); 9],
+                &invocation.encode().unwrap(),
+                &query(),
+            )
+            .unwrap();
+            assert_refused(&send_auth_body(&mut conn, long).await, 1, "nine grants");
+            // Neither refusal spent a nonce: the same ones now work.
+            let (answer, invocation) = call(&mut conn, &mine, &query(), 2).await;
+            assert_ran(&answer, &invocation, "nonce 2 after a refusal");
+            let (answer, invocation) = call(&mut conn, &mine, &query(), 3).await;
+            assert_ran(&answer, &invocation, "nonce 3 after a refusal");
+            drop(conn);
+
+            // A replayed nonce does not run the command twice.
+            let replayer = principal(14, &Shape::everything());
+            let mut conn = raw_connect(origin).await;
+            let (body, invocation) =
+                auth_body(&replayer, &conn, &store("replay"), conn.binding(), 1);
+            let first = send_auth_body(&mut conn, body.clone()).await;
+            assert_ran(&first, &invocation, "first store");
+            let second = send_auth_body(&mut conn, body).await;
+            assert_refused(&second, 9, "the same bytes again");
+            let (fresh, _) = call(&mut conn, &replayer, &store("replay"), 1).await;
+            assert_refused(&fresh, 9, "the same nonce, newly signed");
+            let (answer, _) = call(&mut conn, &replayer, &delete("replay"), 2).await;
+            assert_eq!(
+                ok_in(&answer.response),
+                serde_json::json!({"deleted": 1}),
+                "store_knowledge ran once"
+            );
+            drop(conn);
+
+            // A connection that proved a key carries only that key's
+            // invocations.
+            let identified = principal(15, &Shape::everything());
+            let stream = TcpStream::connect(("127.0.0.1", origin)).await.unwrap();
+            let mut conn = within(
+                "identified handshake",
+                spine_protocol::native::client_connect_with_identity(stream, Some(&signer(77))),
+            )
+            .await
+            .unwrap();
+            let (answer, _) = call(&mut conn, &identified, &query(), 1).await;
+            assert_refused(&answer, 9, "another key proved");
+            drop(conn);
+            let stream = TcpStream::connect(("127.0.0.1", origin)).await.unwrap();
+            let mut conn = within(
+                "identified handshake",
+                spine_protocol::native::client_connect_with_identity(stream, Some(&signer(15))),
+            )
+            .await
+            .unwrap();
+            let (answer, invocation) = call(&mut conn, &identified, &query(), 1).await;
+            assert_ran(&answer, &invocation, "the proven key");
+            drop(conn);
+
+            // Attenuation: a chain narrowed to knowledge does not reach
+            // anything else, whatever the root grant covers.
+            let parent = principal(16, &Shape::everything());
+            let narrow = files::delegate(
+                &signer(16),
+                &parent.chain,
+                &files::GrantRequest {
+                    audience: signer(17).verifying_key().to_bytes(),
+                    role: "agent".to_string(),
+                    areas: vec!["knowledge".to_string()],
+                    actions: files::parse_actions("read,invoke").unwrap(),
+                    effect: files::parse_effect("reversible").unwrap(),
+                    delegable: 0,
+                    limits: Limits::default(),
+                    now: files::unix_now(),
+                    ttl_secs: 3_000,
+                    nonce: [17; 16],
+                },
+            )
+            .unwrap();
+            let child = Principal {
+                credentials: Credentials::new(signer(17), narrow.clone(), node_pub()).unwrap(),
+                chain: narrow,
+            };
+            let mut conn = raw_connect(origin).await;
+            let (answer, invocation) = call(&mut conn, &child, &store("narrow"), 1).await;
+            assert_ran(&answer, &invocation, "inside the narrowed grant");
+            let outside = BrowserCommand::Navigate {
+                url: "http://127.0.0.1/".to_string(),
+            };
+            let (answer, _) = call(&mut conn, &child, &outside, 2).await;
+            assert_refused(&answer, 10, "outside the narrowed grant");
+            drop(conn);
+
+            // A usage limit: calls 1 and 2 run, call 3 does not.
+            let limited = principal(
+                18,
+                &Shape {
+                    limits: files::limits(Some(2), None, None, None),
+                    ..Shape::everything()
+                },
+            );
+            let mut conn = raw_connect(origin).await;
+            for nonce in 1..=2u8 {
+                let (answer, invocation) = call(&mut conn, &limited, &query(), nonce).await;
+                assert_ran(&answer, &invocation, &format!("call {nonce}"));
+            }
+            let (answer, _) = call(&mut conn, &limited, &query(), 3).await;
+            assert_refused(&answer, 11, "the third call");
+            drop(conn);
+
+            // A revocation source that cannot be read: the last good data
+            // stays, the failure is counted, and commands still run.
+            let steady = principal(19, &Shape::everything());
+            std::fs::write(
+                dir.path().join("revocations").join("broken.rev"),
+                "not hex\n",
+            )
+            .unwrap();
+            wait_metric(
+                metrics,
+                "spine_authority_revocation_reload_failures_total",
+                1,
+            )
+            .await;
+            let mut conn = raw_connect(origin).await;
+            let (answer, invocation) = call(&mut conn, &steady, &query(), 1).await;
+            assert_ran(&answer, &invocation, "while the source is unreadable");
+            std::fs::remove_file(dir.path().join("revocations").join("broken.rev")).unwrap();
+
+            // A working grant is refused once its revocation is loaded.
+            let text = files::revocation_text(
+                &files::issue_revocation(
+                    &node_key(),
+                    files::grant_ids(&steady.chain).unwrap()[0],
+                    files::unix_now(),
+                    [7; 16],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let staging = dir.path().join("revoked.tmp");
+            std::fs::write(&staging, text).unwrap();
+            std::fs::rename(&staging, dir.path().join("revocations").join("steady.rev")).unwrap();
+            wait_metric(metrics, "spine_authority_revocation_records", 1).await;
+            let (answer, _) = call(&mut conn, &steady, &query(), 2).await;
+            assert_refused(&answer, 8, "after the revocation was loaded");
+            // The covering grant of everyone else is untouched.
+            let (answer, invocation) = call(&mut conn, &everything, &query(), 200).await;
+            assert_ran(&answer, &invocation, "an unrevoked chain");
+            drop(conn);
+
+            // The typed client: a plain method fails with `authority_required`
+            // and says what to do; with credentials it works, enforced.
+            let mut client = connect(&mut node, dir.path(), origin).await;
+            let error = client
+                .query_knowledge("", Vec::new(), 10)
+                .await
+                .unwrap_err();
+            assert_eq!(code_of(&error), "authority_required");
+            assert!(
+                error.to_string().contains("attach credentials"),
+                "{error:#}"
+            );
+            let outcome = client
+                .request_authorized::<serde_json::Value>(
+                    &everything.credentials,
+                    &scope_for(&query(), node_pub()),
+                    &query(),
+                )
+                .await
+                .unwrap();
+            assert!(outcome.enforced());
+            assert!(outcome.receipt.is_some());
+            assert!(outcome.reply.is_ok());
+            let mut client = client.with_credentials(everything.credentials.clone());
+            within(
+                "typed store",
+                client.store_knowledge("typed", serde_json::json!(1), Vec::new()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                within("typed delete", client.delete_knowledge("typed"))
+                    .await
+                    .unwrap(),
+                1
+            );
+
+            // The WebSocket listener runs the same gate.
+            let url = format!("ws://127.0.0.1:{}", origin + 1);
+            let mut ws = within("websocket connect", AgentClient::connect_ws(&url))
+                .await
+                .unwrap();
+            assert_eq!(ws.authority(), AuthorityMode::Required);
+            let error = ws.query_knowledge("", Vec::new(), 10).await.unwrap_err();
+            assert_eq!(code_of(&error), "authority_required");
+            let mut ws = ws.with_credentials(everything.credentials.clone());
+            within(
+                "websocket store",
+                ws.store_knowledge("ws", serde_json::json!(1), Vec::new()),
+            )
+            .await
+            .unwrap();
+
+            // What the node counted.
+            let text = metrics_text(metrics).await;
+            assert_eq!(metric(&text, "spine_authority_enforcing", None), 1);
+            assert!(metric(&text, "spine_authority_authorised_total", None) > 21);
+            assert!(metric(&text, "spine_authority_receipts_total", None) > 21);
+        })
+        .await
+        .expect("required acceptance deadline exceeded");
+    }
+
+    /// Spent nonces and charges are in the node's record store: a restart
+    /// neither forgets that a nonce was used nor resets a limit.
+    #[tokio::test]
+    async fn required_restart_keeps_spent_nonces_and_charges() {
+        let _isolated = PROCESS_TEST.lock().await;
+        tokio::time::timeout(std::time::Duration::from_secs(300), async {
+            let dir = tempfile::tempdir().unwrap();
+            let (origin, metrics) = (origin_port(), port());
+            prepare(dir.path(), &config(origin, metrics));
+            let limited = principal(
+                31,
+                &Shape {
+                    limits: files::limits(Some(2), None, None, None),
+                    ..Shape::everything()
+                },
+            );
+            let mut node = launch(dir.path());
+            drop(connect(&mut node, dir.path(), origin).await);
+            let mut conn = raw_connect(origin).await;
+            let (answer, invocation) = call(&mut conn, &limited, &query(), 1).await;
+            assert_ran(&answer, &invocation, "the first call");
+            drop(conn);
+            drop(node);
+
+            let mut node = launch(dir.path());
+            drop(connect(&mut node, dir.path(), origin).await);
+            let mut conn = raw_connect(origin).await;
+            // The same nonce, signed afresh for this connection: spent.
+            let (answer, _) = call(&mut conn, &limited, &query(), 1).await;
+            assert_refused(&answer, 9, "a nonce spent before the restart");
+            // The second call is the last the grant allows, the third is not:
+            // the first call's charge survived.
+            let (answer, invocation) = call(&mut conn, &limited, &query(), 2).await;
+            assert_ran(&answer, &invocation, "the second call");
+            let (answer, _) = call(&mut conn, &limited, &query(), 3).await;
+            assert_refused(&answer, 11, "the third call, after a restart");
+        })
+        .await
+        .expect("restart acceptance deadline exceeded");
+    }
+
+    /// An application call from a mesh peer is refused: the mesh envelope
+    /// carries no grant, so no node in `required` serves one.
+    #[tokio::test]
+    async fn required_refuses_an_inbound_mesh_application_call() {
+        use spine_protocol::tasks::TaskOperation;
+        let _isolated = PROCESS_TEST.lock().await;
+        tokio::time::timeout(std::time::Duration::from_secs(300), async {
+            let required_dir = tempfile::tempdir().unwrap();
+            let caller_dir = tempfile::tempdir().unwrap();
+            let (origin, metrics, mesh) = (origin_port(), port(), port());
+            let mut config = config(origin, metrics);
+            config.namespace.enabled = true;
+            config.namespace.port = mesh;
+            config.namespace.maintain_secs = 1;
+            prepare(required_dir.path(), &config);
+            let mut worker = launch(required_dir.path());
+            let client = connect(&mut worker, required_dir.path(), origin).await;
+            let everything = principal(3, &Shape::everything());
+            let mut client = client.with_credentials(everything.credentials.clone());
+            let status = within("namespace status", client.namespace_status())
+                .await
+                .unwrap();
+            let worker_id = status["agent_id"].as_str().unwrap().to_owned();
+
+            let (caller_port, caller_mesh) = (origin_port(), port());
+            let mut caller_node = start(
+                caller_dir.path(),
+                caller_port,
+                caller_mesh,
+                &[format!("127.0.0.1:{mesh}")],
+            );
+            let mut caller = connect(&mut caller_node, caller_dir.path(), caller_port).await;
+            let operation = serde_json::to_value(TaskOperation::Capabilities).unwrap();
+            let deadline = std::time::Instant::now() + MINUTE;
+            loop {
+                match within(
+                    "mesh call",
+                    caller.mesh_call(&worker_id, node_pub(), operation.clone()),
+                )
+                .await
+                {
+                    Ok(value) => panic!("the application call ran: {value}"),
+                    Err(error) => {
+                        if remote_code(&error) == Some("unsupported") {
+                            break;
+                        }
+                        // Not routed yet.
+                        assert!(std::time::Instant::now() < deadline, "{error:#}");
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .expect("mesh acceptance deadline exceeded");
+    }
+
+    /// A node that cannot honour `required` does not start, and says why.
+    #[tokio::test]
+    async fn required_is_refused_at_startup_when_it_cannot_be_honoured() {
+        let _isolated = PROCESS_TEST.lock().await;
+        tokio::time::timeout(std::time::Duration::from_secs(300), async {
+            type Break = fn(&Path, &mut spine_core::SpineConfig);
+            let cases: [(&str, Break, &str); 4] = [
+                (
+                    "no revocation source",
+                    |_, c| c.authority.revocations_path = String::new(),
+                    "revocations_path",
+                ),
+                (
+                    "a revocation source that cannot be read",
+                    |_, c| c.authority.revocations_path = "missing-directory".into(),
+                    "could not be read at start-up",
+                ),
+                (
+                    "no node key file",
+                    |dir, _| std::fs::remove_file(dir.join("spine-node.key")).unwrap(),
+                    "node key",
+                ),
+                (
+                    "mesh tasks",
+                    |_, c| {
+                        c.namespace.enabled = true;
+                        c.namespace.tasks_enabled = true;
+                        c.namespace.task_peers = vec!["ab".repeat(32)];
+                    },
+                    "tasks_enabled",
+                ),
+            ];
+            for (what, apply, needle) in cases {
+                let dir = tempfile::tempdir().unwrap();
+                let mut config = config(origin_port(), port());
+                prepare(dir.path(), &config);
+                apply(dir.path(), &mut config);
+                std::fs::write(
+                    dir.path().join("spine.toml"),
+                    toml::to_string(&config).unwrap(),
+                )
+                .unwrap();
+                let mut node = launch(dir.path());
+                let mut status = None;
+                for _ in 0..1200 {
+                    if let Some(s) = node.0.try_wait().unwrap() {
+                        status = Some(s);
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                let status = status.unwrap_or_else(|| panic!("{what}: the node kept running"));
+                assert!(!status.success(), "{what}");
+                let log = std::fs::read_to_string(dir.path().join("server.log")).unwrap();
+                assert!(log.contains(needle), "{what}: {log}");
+            }
+        })
+        .await
+        .expect("startup acceptance deadline exceeded");
+    }
 }

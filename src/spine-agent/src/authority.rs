@@ -9,6 +9,12 @@
 //!
 //! # What a client may and may not conclude
 //!
+//! * In mode `required` the node refuses a plain request with
+//!   `authority_required` and an `AUTH_REQUEST` its gate refuses with
+//!   `authority_step_N`; [`Outcome::enforced`] is true. A client with
+//!   [`Credentials`] attached ([`AgentClient::with_credentials`]) sends every
+//!   method as an `AUTH_REQUEST`; one without gets a typed `authority_required`
+//!   error ([`explain_required`]) that says so.
 //! * In mode `audit` the node checks the invocation and **enforces nothing**:
 //!   the command runs whatever the verdict and the answer does not say what the
 //!   verdict was. [`Outcome::enforced`] is false. A receipt shows that the
@@ -39,7 +45,7 @@ use spine_authority::{
 use spine_protocol::auth::{
     check_receipt_body, command_op, encode_auth_request, random_nonce, result_digest,
 };
-use spine_protocol::body::Reply;
+use spine_protocol::body::{Reply, ERR_AUTHORITY_REQUIRED};
 use spine_protocol::frame::FrameType;
 use spine_protocol::hello::AuthorityMode;
 use spine_protocol::identify::SigningKey;
@@ -62,6 +68,74 @@ pub struct Scope {
     /// The one resource the command touches: `{owner: node key, path:
     /// ["node", <area>]}`.
     pub resource: ResourceName,
+}
+
+/// The scope an invocation must carry for `command` on the node with key
+/// `node`: the action, effect class and node resource that `classify` in
+/// `spine-core` gives it (`docs/spec/03-authority.md`, "Command
+/// classification").
+///
+/// This crate does not depend on `spine-core`, so the table is repeated here;
+/// the daemon's acceptance tests check it against `classify` for all 21
+/// commands. One entry differs in a build of the daemon with the `research`
+/// feature: `store_knowledge` is `irreversible` there, and a node in that build
+/// cannot run `authority.mode = "required"` at all.
+pub fn scope_for(command: &BrowserCommand, node: PublicKey) -> Scope {
+    let (action, effect, area) = match command {
+        BrowserCommand::Navigate { .. } => (Action::Invoke, Effect::Irreversible, "outbound"),
+        BrowserCommand::GetUR => (Action::Read, Effect::Read, "session"),
+        BrowserCommand::GetRawHTML => (Action::Read, Effect::Read, "session"),
+        BrowserCommand::ExecuteBinary(_) => (Action::Invoke, Effect::Irreversible, "binaries"),
+        BrowserCommand::StoreKnowledge { .. } => (Action::Invoke, Effect::Reversible, "knowledge"),
+        BrowserCommand::QueryKnowledge { .. } => (Action::Read, Effect::Read, "knowledge"),
+        BrowserCommand::GetBinaryCapabilities => (Action::Read, Effect::Read, "session"),
+        BrowserCommand::ResolveName { .. } => (Action::Invoke, Effect::Reversible, "names"),
+        BrowserCommand::ResolveNames { .. } => (Action::Invoke, Effect::Reversible, "names"),
+        BrowserCommand::FindProviders { .. } => (Action::Invoke, Effect::Reversible, "names"),
+        BrowserCommand::PublishName { .. } => (Action::Publish, Effect::Irreversible, "names"),
+        BrowserCommand::FetchName { .. } => (Action::Invoke, Effect::Reversible, "names"),
+        BrowserCommand::CrawlNames { .. } => (Action::Invoke, Effect::Reversible, "names"),
+        BrowserCommand::PublishResource { .. } => {
+            (Action::Publish, Effect::Irreversible, "resources")
+        }
+        BrowserCommand::ReadResource { .. } => (Action::Read, Effect::Read, "resources"),
+        BrowserCommand::NamespaceStatus => (Action::Read, Effect::Read, "status"),
+        BrowserCommand::MeshCall { .. } => (Action::Invoke, Effect::Irreversible, "mesh"),
+        BrowserCommand::ToolCall(_) => (Action::Invoke, Effect::Irreversible, "tools"),
+        BrowserCommand::CapabilityQuery(_) => (Action::Read, Effect::Read, "tools"),
+        BrowserCommand::DeleteResource { .. } => {
+            (Action::Publish, Effect::Irreversible, "resources")
+        }
+        BrowserCommand::DeleteKnowledge { .. } => (Action::Invoke, Effect::Reversible, "knowledge"),
+    };
+    Scope {
+        action,
+        effect,
+        resource: ResourceName {
+            owner: node,
+            path: vec!["node".to_string(), area.to_string()],
+        },
+    }
+}
+
+/// Replaces the text of an `authority_required` answer with one that tells a
+/// developer what to do; any other error is returned unchanged. The code stays
+/// `authority_required`, so a caller branches on it with
+/// [`spine_protocol::native::remote_code`] as for any other refusal.
+pub fn explain_required(error: NativeError) -> NativeError {
+    match error {
+        NativeError::Remote { code, details, .. } if code == ERR_AUTHORITY_REQUIRED => {
+            NativeError::Remote {
+                code,
+                message: "this node requires authority for every request: attach credentials \
+                          (a grant chain, the key it is for and the node's key) with \
+                          AgentClient::with_credentials, or use request_authorized"
+                    .to_string(),
+                details,
+            }
+        }
+        other => other,
+    }
 }
 
 /// What a client holds to call a node with authority: the key it signs with,
@@ -117,6 +191,11 @@ impl Credentials {
     /// The node the invocations are for.
     pub fn node(&self) -> PublicKey {
         self.node
+    }
+
+    /// The encoded grants of the chain, root first.
+    pub fn chain(&self) -> &[Vec<u8>] {
+        &self.chain
     }
 
     /// The signed invocation for one command.
@@ -430,6 +509,53 @@ mod tests {
         // Another command, another op.
         let other = c.invocation(&scope(), b"x", session, NOW, nonce).unwrap();
         assert_ne!(other.body.op, body.op);
+    }
+
+    #[test]
+    fn the_scope_of_a_command_names_the_nodes_area() {
+        let node = public(&key(9));
+        let scope = scope_for(&navigate(), node);
+        assert_eq!(scope, super::scope_for(&navigate(), node));
+        assert_eq!(scope.action, Action::Invoke);
+        assert_eq!(scope.effect, Effect::Irreversible);
+        assert_eq!(scope.resource.path, vec!["node", "outbound"]);
+        let get_ur = scope_for(&BrowserCommand::GetUR, node);
+        assert_eq!((get_ur.action, get_ur.effect), (Action::Read, Effect::Read));
+        assert_eq!(get_ur.resource.path, vec!["node", "session"]);
+    }
+
+    #[test]
+    fn an_authority_required_answer_is_explained_and_nothing_else_is() {
+        let error = NativeError::Remote {
+            code: ERR_AUTHORITY_REQUIRED.to_string(),
+            message: "this node requires authority for every request".to_string(),
+            details: None,
+        };
+        match explain_required(error) {
+            NativeError::Remote { code, message, .. } => {
+                assert_eq!(code, "authority_required");
+                assert!(message.contains("attach credentials"), "{message}");
+            }
+            other => panic!("{other}"),
+        }
+        let other = NativeError::Remote {
+            code: "rate_limit".to_string(),
+            message: "slow down".to_string(),
+            details: None,
+        };
+        match explain_required(other) {
+            NativeError::Remote { code, message, .. } => {
+                assert_eq!(
+                    (code.as_str(), message.as_str()),
+                    ("rate_limit", "slow down")
+                );
+            }
+            other => panic!("{other}"),
+        }
+        assert!(matches!(
+            explain_required(NativeError::Eof),
+            NativeError::Eof
+        ));
     }
 
     // ---- A node that speaks the carrier, in-process.

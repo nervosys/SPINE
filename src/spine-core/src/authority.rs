@@ -16,10 +16,10 @@
 //! # Where it is called
 //!
 //! The daemon calls the gate for an `AUTH_REQUEST` (`docs/spec/00-wire.md`
-//! 8.5) in mode `audit`, through [`crate::authority_audit`], and only to log
-//! and count the verdict: the command runs whatever it is. Nothing refuses a
-//! command on the gate's word yet, so `authority.mode = "required"` is still
-//! refused at startup ([`crate::config::AuthorityConfig`]).
+//! 8.5) through [`crate::authority_audit`]. In mode `audit` the verdict is only
+//! logged and counted: the command runs whatever it is. In mode `required` a
+//! refusal stops the command and a plain `REQUEST` is refused outright; the
+//! gate is the same in both.
 //!
 //! # What the carrier supplies
 //!
@@ -43,15 +43,17 @@
 //! also name a `did:`-rooted resource owned by the record's key; that
 //! resource is not extracted or checked here.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
 use spine_authority::{
-    verify_encoded_with_invocation, Action, ChargeError, Decision, Denial, Effect, Grant, GrantId,
-    GrantSpec, Invocation, IssueError, LedgerConfig, Limits, MemoryLedger, PublicKey, Receipt,
-    ReceiptError, ResourceName, ResourcePattern, RevocationBounds, RevocationSet, Spent,
-    UsageLedger, VerifyContext, MAX_CHAIN_DEPTH, MAX_CLOCK_SKEW_SECS,
+    verify_encoded_with_invocation, Action, Chain, ChargeError, Decision, Denial, Effect,
+    FeedError, Grant, GrantId, GrantSpec, Invocation, IssueError, LedgerConfig, Limits,
+    MemoryLedger, PublicKey, Receipt, ReceiptError, ResourceName, ResourcePattern, Revocation,
+    RevocationBounds, RevocationSet, RevocationView, Spent, UsageLedger, VerifyContext,
+    MAX_CHAIN_DEPTH, MAX_CLOCK_SKEW_SECS,
 };
 use spine_protocol::BrowserCommand;
 use spine_storage::StorageBackend;
@@ -230,6 +232,129 @@ pub fn classify(command: &BrowserCommand) -> Requirement {
         }
     };
     Requirement::of(action, effect, area)
+}
+
+/// The wire name of a command. Exhaustive, like [`classify`].
+fn command_name(command: &BrowserCommand) -> &'static str {
+    match command {
+        BrowserCommand::Navigate { .. } => "navigate",
+        BrowserCommand::GetUR => "get_ur",
+        BrowserCommand::GetRawHTML => "get_raw_html",
+        BrowserCommand::ExecuteBinary(_) => "execute_binary",
+        BrowserCommand::StoreKnowledge { .. } => "store_knowledge",
+        BrowserCommand::QueryKnowledge { .. } => "query_knowledge",
+        BrowserCommand::GetBinaryCapabilities => "get_binary_capabilities",
+        BrowserCommand::ResolveName { .. } => "resolve_name",
+        BrowserCommand::ResolveNames { .. } => "resolve_names",
+        BrowserCommand::FindProviders { .. } => "find_providers",
+        BrowserCommand::PublishName { .. } => "publish_name",
+        BrowserCommand::FetchName { .. } => "fetch_name",
+        BrowserCommand::CrawlNames { .. } => "crawl_names",
+        BrowserCommand::PublishResource { .. } => "publish_resource",
+        BrowserCommand::ReadResource { .. } => "read_resource",
+        BrowserCommand::NamespaceStatus => "namespace_status",
+        BrowserCommand::MeshCall { .. } => "mesh_call",
+        BrowserCommand::ToolCall(_) => "tool_call",
+        BrowserCommand::CapabilityQuery(_) => "capability_query",
+        BrowserCommand::DeleteResource { .. } => "delete_resource",
+        BrowserCommand::DeleteKnowledge { .. } => "delete_knowledge",
+    }
+}
+
+/// What a caller must be granted for each of the 21 commands, by wire name, in
+/// the order of [`spine_protocol::COMMAND_NAMES`]. Built by classifying one
+/// representative of each command, so it cannot disagree with [`classify`].
+/// For tools that tell an operator what a grant allows.
+pub fn command_requirements() -> Vec<(&'static str, Requirement)> {
+    representative_commands()
+        .iter()
+        .map(|command| (command_name(command), classify(command)))
+        .collect()
+}
+
+/// One well-formed value of each of the 21 commands, in the order of
+/// [`spine_protocol::COMMAND_NAMES`]. For tools and tests that must go through
+/// every command; none of them is meant to succeed against a node.
+pub fn representative_commands() -> Vec<BrowserCommand> {
+    let null = serde_json::Value::Null;
+    vec![
+        BrowserCommand::Navigate {
+            url: "https://example.org/".to_string(),
+        },
+        BrowserCommand::GetUR,
+        BrowserCommand::GetRawHTML,
+        BrowserCommand::ExecuteBinary(spine_protocol::SpineBinary {
+            instructions: Vec::new(),
+            data: Vec::new(),
+            render_start: 0,
+            exported_functions: std::collections::BTreeMap::new(),
+            capabilities: Vec::new(),
+        }),
+        BrowserCommand::StoreKnowledge {
+            key: "k".to_string(),
+            value: null.clone(),
+            tags: Vec::new(),
+        },
+        BrowserCommand::QueryKnowledge {
+            query: String::new(),
+            tags: Vec::new(),
+            limit: 1,
+        },
+        BrowserCommand::GetBinaryCapabilities,
+        BrowserCommand::ResolveName {
+            name: "spine://cap:web.search/".to_string(),
+            if_none_match: None,
+        },
+        BrowserCommand::ResolveNames { names: Vec::new() },
+        BrowserCommand::FindProviders {
+            capability: "web.search".to_string(),
+            limit: None,
+        },
+        BrowserCommand::PublishName {
+            record: null.clone(),
+        },
+        BrowserCommand::FetchName {
+            name: "spine://cap:web.search/".to_string(),
+            if_none_match: None,
+        },
+        BrowserCommand::CrawlNames {
+            seed: "spine://cap:web.search/".to_string(),
+            max_depth: None,
+            max_visits: None,
+        },
+        BrowserCommand::PublishResource {
+            record: null.clone(),
+            content_type: "text/plain".to_string(),
+            data: Vec::new(),
+        },
+        BrowserCommand::ReadResource {
+            hash: [0u8; 32],
+            offset: 0,
+            max_bytes: 1,
+        },
+        BrowserCommand::NamespaceStatus,
+        BrowserCommand::MeshCall {
+            peer_id: String::new(),
+            peer_key: [0u8; 32],
+            payload: null,
+        },
+        BrowserCommand::ToolCall(spine_protocol::ToolCall {
+            name: "spine.content/hash".to_string(),
+            args: serde_json::Value::Null,
+            trace: None,
+        }),
+        BrowserCommand::CapabilityQuery(spine_protocol::CapabilityQuery {
+            selector: spine_protocol::CapabilitySelector::All,
+        }),
+        BrowserCommand::DeleteResource {
+            hash: [0u8; 32],
+            owner: [0u8; 32],
+            proof: [0u8; 64],
+        },
+        BrowserCommand::DeleteKnowledge {
+            key: "k".to_string(),
+        },
+    ]
 }
 
 /// The pattern that covers the whole resource tree of the node with this key:
@@ -457,6 +582,49 @@ impl UsageLedger for GateLedger {
     }
 }
 
+/// Most signed revocation records one gate holds at once, over its whole life.
+/// Records are never dropped while the node runs (a revocation is permanent),
+/// so a reload that would take the union past this refuses instead.
+pub const MAX_GATE_REVOCATIONS: usize = 65_536;
+
+/// What the gate knows about revocation (step 8): grant ids the operator
+/// vouches for ([`AuthorityGate::revoke`]), signed records from a local source
+/// ([`AuthorityGate::add_revocation_records`]), and the time the data is
+/// complete as of.
+#[derive(Debug, Default)]
+struct GateRevocations {
+    set: RevocationSet,
+    /// Verified records by the grant they name.
+    records: BTreeMap<GrantId, Vec<Revocation>>,
+    count: usize,
+}
+
+impl RevocationView for GateRevocations {
+    fn is_revoked(&self, id: &GrantId) -> bool {
+        self.set.revoked.contains(id) || self.records.contains_key(id)
+    }
+
+    /// A vouched id counts whoever vouched. A signed record counts only if its
+    /// signer issued the revoked grant or one above it in this chain
+    /// ([`Revocation::is_authorized_by`]).
+    fn chain_revoked(&self, chain: &Chain, ids: &[GrantId]) -> bool {
+        if ids.len() != chain.len() {
+            return true;
+        }
+        ids.iter().any(|id| {
+            self.set.revoked.contains(id)
+                || self
+                    .records
+                    .get(id)
+                    .is_some_and(|records| records.iter().any(|r| r.is_authorized_by(chain)))
+        })
+    }
+
+    fn data_age_secs(&self, now: u64) -> Option<u64> {
+        self.set.data_age_secs(now)
+    }
+}
+
 /// An invocation the gate accepted and charged. The command may now run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Authorized {
@@ -477,7 +645,7 @@ pub struct AuthorityGate {
     recipient: PublicKey,
     trusted_roots: Vec<PublicKey>,
     settings: GateSettings,
-    revocations: RwLock<RevocationSet>,
+    revocations: RwLock<GateRevocations>,
     ledger: Mutex<GateLedger>,
 }
 
@@ -540,7 +708,7 @@ impl AuthorityGate {
             recipient,
             trusted_roots,
             settings,
-            revocations: RwLock::new(RevocationSet::default()),
+            revocations: RwLock::new(GateRevocations::default()),
             ledger: Mutex::new(ledger),
         }
     }
@@ -623,22 +791,93 @@ impl AuthorityGate {
     /// Marks a grant as revoked. Permanent for the life of the gate. The
     /// caller vouches for the id: no signed record is checked here.
     pub fn revoke(&self, id: GrantId) {
-        let mut set = self
+        let mut state = self
             .revocations
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        set.revoke(id);
+        state.set.revoke(id);
+    }
+
+    /// Replaces the staleness bounds of step 8. Call before the gate is shared.
+    pub fn set_revocation_bounds(&mut self, bounds: RevocationBounds) {
+        self.settings.revocation_bounds = bounds;
+    }
+
+    /// Takes in signed revocation records from a local source and states that
+    /// the gate's revocation data is complete as of `as_of` (Unix seconds,
+    /// only moving forward).
+    ///
+    /// Every record must pass [`Revocation::verify`] (version and signature),
+    /// or nothing is taken in. Records already held stay: a revocation is
+    /// permanent, so a record that has gone from the source does not un-revoke
+    /// anything for the life of the gate. Whether the signer had the right to
+    /// revoke the grant is decided per chain at step 8, not here. Refused
+    /// without change if the union would pass [`MAX_GATE_REVOCATIONS`].
+    /// Returns the number of records held after the call.
+    pub fn add_revocation_records(
+        &self,
+        records: Vec<Revocation>,
+        as_of: u64,
+    ) -> Result<usize, FeedError> {
+        for record in &records {
+            record.verify()?;
+        }
+        let mut state = self
+            .revocations
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut fresh: Vec<Revocation> = Vec::new();
+        for record in records {
+            let known = state
+                .records
+                .get(&record.body.grant)
+                .is_some_and(|held| held.contains(&record));
+            if !known && !fresh.contains(&record) {
+                fresh.push(record);
+            }
+        }
+        if state.count.saturating_add(fresh.len()) > MAX_GATE_REVOCATIONS {
+            return Err(FeedError::TooMany);
+        }
+        for record in fresh {
+            state.count += 1;
+            state
+                .records
+                .entry(record.body.grant)
+                .or_default()
+                .push(record);
+        }
+        let newest = state.set.as_of.map_or(as_of, |current| current.max(as_of));
+        state.set.as_of = Some(newest);
+        Ok(state.count)
+    }
+
+    /// Whether step 8 would find a grant of `chain` revoked, as of the data
+    /// held now. `ids` are the ids of `chain.grants`, in order. Read-only.
+    pub fn is_chain_revoked(&self, chain: &Chain, ids: &[GrantId]) -> bool {
+        self.revocations
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .chain_revoked(chain, ids)
+    }
+
+    /// Signed revocation records held.
+    pub fn revocation_record_count(&self) -> usize {
+        self.revocations
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .count
     }
 
     /// States that the gate's revocation set is complete as of `as_of` (Unix
     /// seconds). The time only moves forward; an earlier value is ignored.
     pub fn refresh_revocations(&self, as_of: u64) {
-        let mut set = self
+        let mut state = self
             .revocations
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let newest = set.as_of.map_or(as_of, |current| current.max(as_of));
-        set.as_of = Some(newest);
+        let newest = state.set.as_of.map_or(as_of, |current| current.max(as_of));
+        state.set.as_of = Some(newest);
     }
 
     /// The time as of which the revocation set was last stated complete.
@@ -647,6 +886,7 @@ impl AuthorityGate {
         self.revocations
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .set
             .as_of
     }
 
@@ -1021,6 +1261,17 @@ mod tests {
         BrowserCommand::ResolveName {
             name: NAME.to_string(),
             if_none_match: None,
+        }
+    }
+
+    #[test]
+    fn the_representative_commands_are_the_21_in_wire_order() {
+        let names: Vec<&str> = command_requirements().iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, COMMAND_NAMES.to_vec());
+        let commands = representative_commands();
+        assert_eq!(commands.len(), 21);
+        for (command, name) in commands.iter().zip(COMMAND_NAMES) {
+            assert_eq!(wire_name(command), name);
         }
     }
 
