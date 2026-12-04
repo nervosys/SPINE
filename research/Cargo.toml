@@ -78,7 +78,7 @@ wasmtime = "36"
 wat = "1"
 rand = "0.8"
 sha2 = "0.10"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = "3"
 tracing = "0.1"
 # Consolidated here on 2026-08-25. Eight crates had been declaring this
 # independently as "5", "5.5" and "6", so the lock carried 5.5.3 and 6.2.1

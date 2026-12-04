@@ -69,8 +69,12 @@ impl std::fmt::Debug for Ed25519Keypair {
 impl Ed25519Keypair {
     /// Generate a new random keypair using a CSPRNG.
     pub fn generate() -> Self {
-        let mut csprng = rand::thread_rng();
-        let signing_key = SigningKey::generate(&mut csprng);
+        // ed25519-dalek 3 takes a rand_core 0.10 RNG in `SigningKey::generate`,
+        // while the workspace uses rand 0.8: draw the 32-byte seed ourselves.
+        let mut seed = [0u8; ED25519_SEED_LEN];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut seed);
+        let signing_key = SigningKey::from_bytes(&seed);
+        seed.fill(0);
         let cached_pub = signing_key.verifying_key().to_bytes();
         Self {
             signing_key,
