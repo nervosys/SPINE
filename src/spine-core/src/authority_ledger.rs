@@ -493,7 +493,7 @@ impl DurableLedger {
         let written = self.backend.put(
             NONCE_NAMESPACE,
             &nonce_key(&key.0, &key.1),
-            &encode_nonce(plan.nonce.horizon),
+            &encode_nonce(plan.nonce.time),
         );
         if let Err(error) = written {
             log::error!("authority ledger: writing a nonce failed: {error}");
