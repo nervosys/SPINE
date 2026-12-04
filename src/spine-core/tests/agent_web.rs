@@ -2867,6 +2867,8 @@ fn metric(text: &str, name: &str, series: Option<&str>) -> u64 {
 struct AuthAnswer {
     receipt: Option<Vec<u8>>,
     response: Vec<u8>,
+    /// The digest of the handshake of the connection that answered.
+    transcript: [u8; 32],
 }
 
 /// The authority parts of a test: the node's key, and an agent whose key holds
@@ -2971,6 +2973,7 @@ async fn send_auth_body(conn: &mut RawConnection, body: Vec<u8>) -> AuthAnswer {
                 return AuthAnswer {
                     receipt,
                     response: frame.body,
+                    transcript: conn.transcript().digest(),
                 }
             }
             other => panic!("unexpected {other:?}"),
@@ -3039,8 +3042,14 @@ async fn audit_checks_every_auth_request_and_enforces_nothing() {
         let answer = send_auth_body(&mut conn, body.clone()).await;
         assert_eq!(answer.response, plain);
         let receipt = answer.receipt.expect("a receipt for an authorised request");
-        spine_agent::authority::verify_receipt(&receipt, &authority.node(), &invocation, &plain)
-            .unwrap();
+        spine_agent::authority::verify_receipt(
+            &receipt,
+            &authority.node(),
+            &invocation,
+            &plain,
+            &answer.transcript,
+        )
+        .unwrap();
 
         // The same bytes again: the nonce is spent, the gate refuses, the
         // command runs all the same, and there is no receipt.
@@ -3354,8 +3363,14 @@ mod required_mode {
                 code_in(&answer.response)
             )
         });
-        spine_agent::authority::verify_receipt(receipt, &node_pub(), invocation, &answer.response)
-            .unwrap_or_else(|e| panic!("{what}: {e:#}"));
+        spine_agent::authority::verify_receipt(
+            receipt,
+            &node_pub(),
+            invocation,
+            &answer.response,
+            &answer.transcript,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e:#}"));
     }
 
     /// The gate refused at `step`: that code and no receipt.
