@@ -400,9 +400,11 @@ In `required` the order is: the gate authorises, the ledger row is written, the 
 
 ### 8.6 RECEIPT
 
-A `RECEIPT` (`0x13`, server to client, the id of the `AUTH_REQUEST` it answers) is the node's signed statement that it authorised and executed one invocation. It is the closed map `{body: map, sig: bytes of 64}` that `spine-authority` `Receipt::encode` writes: `body` has `v`, `recipient` (the node's key), `invocation` (the id of the invocation), `leaf`, `allowed` (true), `effect` (the class the gate recorded), `step` (null), `calls`, `cost`, `bytes` (what was charged), `result` and `time` (the node's clock when the receipt was made). The body is at most 512 bytes (`auth.rs` `MAX_RECEIPT_BYTES`). `sig` is the node's Ed25519 signature over the receipt domain and the body (`03-authority.md` Receipt).
+A `RECEIPT` (`0x13`, server to client, the id of the `AUTH_REQUEST` it answers) is the node's signed statement that it authorised and executed one invocation. It is the closed map `{body: map, sig: bytes of 64}` that `spine-authority` `Receipt::encode` writes: `body` has `v`, `recipient` (the node's key), `invocation` (the id of the invocation), `leaf`, `allowed` (true), `effect` (the class the gate recorded), `step` (null), `calls`, `cost`, `bytes` (what was charged), `result`, `transcript` and `time` (the node's clock when the receipt was made). The body is at most 512 bytes (`auth.rs` `MAX_RECEIPT_BYTES`). `sig` is the node's Ed25519 signature over the receipt domain and the body (`03-authority.md` Receipt).
 
 `result` is `SHA-256("spine-wire-result-v1" 00 || B)` where `B` is the body of the `RESPONSE` the node sends for that id, as sent: an answer too large to send is replaced by an `internal` error before the digest is taken, so the receipt is always for the bytes the client receives (`auth.rs` `result_digest`; `main.rs` `fit_response`).
+
+`transcript` is `SHA-256("spine-wire-transcript-v1" 00 || SHA-256(H) || SHA-256(A))`, where `H` is the body of the `HELLO` frame and `A` the body of the `HELLO_ACK` frame of this connection, exactly as sent (the two hashes `IDENTIFY` signs, 6.6). The node fills it from its own record of the handshake; a client compares it with the value it computes from its own copy and refuses a receipt that differs (`identify.rs` `Transcript::digest`). The receipt is thus for one connection. `HELLO_ACK` is not signed, so this names the handshake each side saw; it is not channel binding.
 
 Rules of the state of an id (`connection.rs` `Tracker`):
 

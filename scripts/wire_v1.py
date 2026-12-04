@@ -80,6 +80,7 @@ U32_MAX = 2**32 - 1
 JSON_SAFE_INT = 2**53
 AUTHORITY_MODES = ["off", "audit", "required"]
 IDENTIFY_DOMAIN = b"spine-wire-identify-v1\x00"
+TRANSCRIPT_DOMAIN = b"spine-wire-transcript-v1\x00"
 DELETE_RESOURCE_DOMAIN = b"spine-wire-delete-resource-v2\x00"
 # The fixed test key of every delete-proof vector.
 DELETE_SEED = bytes([0x21]) * 32
@@ -1177,7 +1178,7 @@ CONVENTIONS = [
     "an 'ack' (with the whole 'ack_frame') or a 'close' with its code and 'supported'. CLOSE 'message' text is not specified and not part of a vector.",
     "hello_acks: HELLO_ACK bodies ('body_hex', described by 'body') that a client accepts ('expect' ok) or refuses with the CLOSE code in 'expect' (section 6.3).",
     "identify: an IDENTIFY body ('body_hex') judged against the connection whose HELLO and HELLO_ACK bodies are 'hello_body' and 'ack_body'. 'expect' is 'valid' "
-    "or the CLOSE code. A valid vector also gives the test 'seed' (Ed25519 signatures are deterministic), the proven 'key', the signed 'message' M (section 6.6) and the 'signature'.",
+    "or the CLOSE code. A valid vector also gives the test 'seed' (Ed25519 signatures are deterministic), the proven 'key', the signed 'message' M (section 6.6) and the 'signature'. Every vector also gives the 'transcript' digest of the handshake that a RECEIPT carries (section 8.6).",
     "identify_sessions: 'hello_frame' and 'local' make a handshake; the server then receives the 'frames' (hex) in order. 'expect' is "
     "{result: ok, identity: hex or null} when all are accepted and the stream then ends, or {result: close, code} at the first one refused.",
     "name_results: a RESPONSE 'ok' value for resolve_name (section 12.5), 'body_hex' described by 'body'. 'expect' is 'ok' or 'invalid' (the body is "
@@ -2150,6 +2151,12 @@ def identify_message(hello_body_bytes, ack_body_bytes, channel, key):
             + bytes([len(channel)]) + bytes(channel) + bytes(key))
 
 
+def transcript_digest(hello_body_bytes, ack_body_bytes):
+    """The digest of a handshake that a RECEIPT carries (section 8.6):
+    SHA-256("spine-wire-transcript-v1" 00 || SHA-256(H) || SHA-256(A))."""
+    return sha256(TRANSCRIPT_DOMAIN + sha256(hello_body_bytes) + sha256(ack_body_bytes))
+
+
 def identify_body(key, sig, channel=b"", **extra):
     body = {"key": key, "sig": sig, "channel": channel}
     body.update(extra)
@@ -2208,7 +2215,8 @@ def make_identify():
     def add(name, body_value, expect, note=None, ack=None, body_bytes=None):
         h, a = hello_b, ack or ack_b
         body = body_bytes if body_bytes is not None else encode(body_value)
-        v = {"name": name, "hello_body": h.hex(), "ack_body": a.hex(), "body_hex": body.hex(), "expect": expect}
+        v = {"name": name, "hello_body": h.hex(), "ack_body": a.hex(), "transcript": transcript_digest(h, a).hex(),
+             "body_hex": body.hex(), "expect": expect}
         if body_bytes is None:
             v["body"] = to_desc(body_value)
         if expect == "valid":
@@ -2496,7 +2504,7 @@ RECEIPT_EXAMPLE = {
     "body": {
         "v": 1, "recipient": b"\x09" * 32, "invocation": b"\x0a" * 32, "leaf": b"\x0b" * 32,
         "allowed": True, "effect": "irreversible", "step": None, "calls": 1, "cost": 0, "bytes": 0,
-        "result": b"\x0c" * 32, "time": 1700000001,
+        "result": b"\x0c" * 32, "transcript": b"\x0e" * 32, "time": 1700000001,
     },
     "sig": b"\x0d" * 64,
 }
@@ -3009,6 +3017,8 @@ def check_identify(v):
     hello_b, ack_b, body = (bytes.fromhex(v[k]) for k in ("hello_body", "ack_body", "body_hex"))
     parse_hello(FRAME_TYPES["HELLO"], hello_b)
     parse_hello_ack(FRAME_TYPES["HELLO_ACK"], ack_b)
+    if transcript_digest(hello_b, ack_b).hex() != v["transcript"]:
+        return "the transcript digest is not the stored one"
     if "body" in v and encode(from_desc(v["body"])) != body:
         return "the description gives %s, not body_hex" % encode(from_desc(v["body"])).hex()[:80]
     expect = v["expect"]

@@ -18,6 +18,7 @@
 //! | `cost` | unsigned integer | charged against `cost` limits; 0 when denied |
 //! | `bytes` | unsigned integer | charged against `bytes` limits; 0 when denied |
 //! | `result` | byte string, 32 | digest of the result, opaque to this crate; all zero when denied |
+//! | `transcript` | byte string, 32 | digest of the handshake of the connection the invocation arrived on, opaque to this crate; all zero when the receipt is not tied to a connection |
 //! | `time` | unsigned integer | when it was performed or refused, Unix seconds |
 //!
 //! A denial receipt carries the step number and nothing else about why: no
@@ -81,6 +82,12 @@ pub struct ReceiptBody {
     /// Digest of the result. All zero when denied.
     #[serde(with = "crate::bytes::fixed")]
     pub result: [u8; 32],
+    /// Digest of the handshake of the connection the invocation arrived on
+    /// (`spine_protocol::identify::Transcript::digest`), so a receipt cannot be
+    /// shown as the answer on another connection. Opaque here; all zero for a
+    /// receipt that is not tied to a connection.
+    #[serde(with = "crate::bytes::fixed")]
+    pub transcript: [u8; 32],
     /// When it was performed or refused, Unix seconds.
     pub time: u64,
 }
@@ -166,6 +173,7 @@ fn body_for(
     invocation: &Invocation,
     verdict: &Result<Decision, Denial>,
     result: [u8; 32],
+    transcript: [u8; 32],
     time: u64,
 ) -> Result<ReceiptBody, ReceiptError> {
     let invocation_id = invocation.id().map_err(ReceiptError::Cbor)?;
@@ -181,6 +189,7 @@ fn body_for(
         cost: 0,
         bytes: 0,
         result: [0u8; 32],
+        transcript,
         time,
     };
     match verdict {
@@ -223,7 +232,9 @@ impl Receipt {
     ///
     /// For an allowed verdict the receipt records the effect class, one call,
     /// the decision's cost and bytes, and `result`. For a denial it records the
-    /// step number only and ignores `result`.
+    /// step number only and ignores `result`. The receipt's `transcript` is all
+    /// zero: it is not tied to a connection. A node that serves connections
+    /// uses [`Receipt::issue_for_transcript`].
     pub fn issue(
         signer: &SigningKey,
         invocation: &Invocation,
@@ -231,10 +242,23 @@ impl Receipt {
         result: [u8; 32],
         time: u64,
     ) -> Result<Receipt, ReceiptError> {
+        Receipt::issue_for_transcript(signer, invocation, verdict, result, [0u8; 32], time)
+    }
+
+    /// [`Receipt::issue`] for an invocation that arrived on the connection
+    /// whose handshake digest is `transcript`, which the receipt then carries.
+    pub fn issue_for_transcript(
+        signer: &SigningKey,
+        invocation: &Invocation,
+        verdict: &Result<Decision, Denial>,
+        result: [u8; 32],
+        transcript: [u8; 32],
+        time: u64,
+    ) -> Result<Receipt, ReceiptError> {
         if signer.verifying_key().to_bytes() != invocation.body.recipient {
             return Err(ReceiptError::NotRecipient);
         }
-        let body = body_for(invocation, verdict, result, time)?;
+        let body = body_for(invocation, verdict, result, transcript, time)?;
         Receipt::sign_unchecked(signer, body).map_err(ReceiptError::Cbor)
     }
 
@@ -291,7 +315,8 @@ impl Receipt {
     /// invocation id, last grant and recipient, and the outcome and amounts
     /// the verdict implies. The signature is not checked here; see
     /// [`Receipt::verify`]. The result digest is not compared: this crate does
-    /// not know the result.
+    /// not know the result, and the transcript is not compared either: it is
+    /// the connection's, which only the caller knows.
     pub fn matches(
         &self,
         invocation: &Invocation,
@@ -307,7 +332,13 @@ impl Receipt {
         if self.body.recipient != invocation.body.recipient {
             return Err(ReceiptError::WrongRecipient);
         }
-        let expected = body_for(invocation, verdict, self.body.result, self.body.time)?;
+        let expected = body_for(
+            invocation,
+            verdict,
+            self.body.result,
+            self.body.transcript,
+            self.body.time,
+        )?;
         if self.body != expected {
             return Err(ReceiptError::OutcomeMismatch);
         }

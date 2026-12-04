@@ -756,6 +756,11 @@ fn check_identify(v: &Value) -> Result<(), String> {
     let ack_body = unhex(text(v, "ack_body")?)?;
     let body = unhex(text(v, "body_hex")?)?;
     let transcript = Transcript::of_bodies(&hello_body, &ack_body);
+    same_bytes(
+        "transcript digest",
+        &transcript.digest(),
+        &unhex(text(v, "transcript")?)?,
+    )?;
     let want = text(v, "expect")?;
     match (want, judge_identify(&body, &transcript)) {
         ("valid", Ok((identify, key))) => {

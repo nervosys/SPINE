@@ -799,18 +799,26 @@ impl AuthorityNode {
     /// The `RECEIPT` body for an invocation the gate authorised, once its
     /// command has been answered with a `RESPONSE` whose body is
     /// `response_body` (the body the daemon sends, after any replacement of an
-    /// answer too large to send). `None`, and a log line and a count, when the
+    /// answer too large to send). `transcript` is the digest of the
+    /// connection's handshake, which the receipt carries. `None`, and a log line and a count, when the
     /// receipt could not be made: the command has run and the client simply
     /// gets no receipt.
     pub fn issue_receipt(
         &self,
         authorized: &Authorized,
         response_body: &[u8],
+        transcript: [u8; 32],
         now: u64,
     ) -> Option<Vec<u8>> {
         let (gate, signer) = (self.gate.as_ref()?, self.signer.as_ref()?);
         let made = gate
-            .receipt(signer, authorized, result_digest(response_body), now)
+            .receipt(
+                signer,
+                authorized,
+                result_digest(response_body),
+                transcript,
+                now,
+            )
             .map_err(|e| e.to_string())
             .and_then(|receipt| receipt.encode().map_err(|e| e.to_string()))
             .and_then(|bytes| {
@@ -1115,7 +1123,7 @@ mod tests {
         let response_body = [0xa1, 0x62, b'o', b'k', 0x01];
         let bytes = w
             .node
-            .issue_receipt(&authorized, &response_body, NOW + 1)
+            .issue_receipt(&authorized, &response_body, [0x5a; 32], NOW + 1)
             .unwrap();
         assert!(bytes.len() <= 512);
         spine_protocol::auth::check_receipt_body(&bytes).unwrap();
@@ -1124,6 +1132,7 @@ mod tests {
         assert!(receipt.body.allowed);
         assert_eq!(receipt.body.result, result_digest(&response_body));
         assert_eq!(receipt.body.time, NOW + 1);
+        assert_eq!(receipt.body.transcript, [0x5a; 32]);
         assert_eq!(receipt.body.effect, Some(Effect::Irreversible));
         assert_eq!(w.node.counts().receipts, 1);
     }
@@ -1302,10 +1311,13 @@ mod tests {
         else {
             panic!("expected an authorisation");
         };
-        let one = w.node.issue_receipt(&authorized, &[0xa0], NOW).unwrap();
+        let one = w
+            .node
+            .issue_receipt(&authorized, &[0xa0], [0; 32], NOW)
+            .unwrap();
         let two = w
             .node
-            .issue_receipt(&authorized, &[0xa1, 0x00, 0x00], NOW)
+            .issue_receipt(&authorized, &[0xa1, 0x00, 0x00], [0; 32], NOW)
             .unwrap();
         let (one, two) = (
             Receipt::decode(&one).unwrap(),

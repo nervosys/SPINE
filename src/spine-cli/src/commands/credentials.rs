@@ -1,5 +1,5 @@
-//! The credentials every connecting subcommand attaches when a node asks for
-//! authority (`--auth-chain`, `--auth-key`, `--auth-node-key`, or `SPINE_CHAIN`, `SPINE_KEY`,
+//! The credentials every connecting subcommand attaches when given
+//! (against a node in mode `off` they make a command fail, not go unsigned) (`--auth-chain`, `--auth-key`, `--auth-node-key`, or `SPINE_CHAIN`, `SPINE_KEY`,
 //! `SPINE_NODE_KEY`).
 //!
 //! Given all three, the CLI sends each command as an `AUTH_REQUEST` signed

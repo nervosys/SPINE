@@ -980,7 +980,9 @@ impl AuthorityGate {
 
     /// The signed receipt for an invocation this gate authorized, once the
     /// command has run. `signer` must be the node's key, `result_hash` is a
-    /// digest of the result (opaque to layer 3) and `time` is when it ran.
+    /// digest of the result (opaque to layer 3), `transcript` is the digest of
+    /// the handshake of the connection the command arrived on (put in the
+    /// receipt) and `time` is when it ran.
     ///
     /// There is no receipt for a refusal here: the gate can refuse for a
     /// reason that is not a [`Denial`], and whether to sign refusals at all
@@ -990,13 +992,21 @@ impl AuthorityGate {
         signer: &SigningKey,
         authorized: &Authorized,
         result_hash: [u8; 32],
+        transcript: [u8; 32],
         time: u64,
     ) -> Result<Receipt, ReceiptError> {
         if authorized.invocation.body.recipient != self.recipient {
             return Err(ReceiptError::NotRecipient);
         }
         let verdict: Result<Decision, Denial> = Ok(authorized.decision.clone());
-        Receipt::issue(signer, &authorized.invocation, &verdict, result_hash, time)
+        Receipt::issue_for_transcript(
+            signer,
+            &authorized.invocation,
+            &verdict,
+            result_hash,
+            transcript,
+            time,
+        )
     }
 }
 
@@ -1959,9 +1969,10 @@ mod tests {
         let authorized = world.attempt(&command, world.body(&command, 1)).unwrap();
         let receipt = world
             .gate
-            .receipt(&world.node, &authorized, [0xee; 32], NOW)
+            .receipt(&world.node, &authorized, [0xee; 32], [0x5a; 32], NOW)
             .unwrap();
         assert_eq!(receipt.verify(&public(&world.node)), Ok(()));
+        assert_eq!(receipt.body.transcript, [0x5a; 32]);
         let verdict: Result<Decision, Denial> = Ok(authorized.decision.clone());
         assert_eq!(receipt.matches(&authorized.invocation, &verdict), Ok(()));
         assert_eq!(receipt.body.effect, Some(Effect::Irreversible));
@@ -1971,7 +1982,7 @@ mod tests {
         assert_eq!(
             world
                 .gate
-                .receipt(&world.agent, &authorized, [0xee; 32], NOW),
+                .receipt(&world.agent, &authorized, [0xee; 32], [0x5a; 32], NOW),
             Err(ReceiptError::NotRecipient)
         );
     }

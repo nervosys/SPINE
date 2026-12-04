@@ -166,26 +166,55 @@ fn a_bad_signature_is_refused() {
 }
 
 #[test]
+fn a_receipt_carries_the_transcript_it_was_issued_for() {
+    let f = fixture();
+    let transcript = [0x5a; 32];
+    let receipt =
+        Receipt::issue_for_transcript(&f.w.recipient, &f.inv, &f.allowed, RESULT, transcript, NOW)
+            .unwrap();
+    assert_eq!(receipt.body.transcript, transcript);
+    assert_eq!(receipt.verify(&public(&f.w.recipient)), Ok(()));
+    assert_eq!(receipt.matches(&f.inv, &f.allowed), Ok(()));
+    // A denial carries it too.
+    let denial = Receipt::issue_for_transcript(
+        &f.w.recipient,
+        &f.inv,
+        &Err(Denial::Revoked),
+        RESULT,
+        transcript,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(denial.body.transcript, transcript);
+    // `issue` is not tied to a connection.
+    let plain = Receipt::issue(&f.w.recipient, &f.inv, &f.allowed, RESULT, NOW).unwrap();
+    assert_eq!(plain.body.transcript, [0u8; 32]);
+    // The transcript is under the signature, and is another receipt's bytes.
+    assert_ne!(plain.encode().unwrap(), receipt.encode().unwrap());
+}
+
+#[test]
 fn tampering_with_any_field_is_refused() {
     let f = fixture();
     let receipt = Receipt::issue(&f.w.recipient, &f.inv, &f.allowed, RESULT, NOW).unwrap();
     let who = public(&f.w.recipient);
 
     // Fields that keep the receipt well formed break the signature.
-    let tampers: [fn(&mut ReceiptBody); 8] = [
+    let tampers: [fn(&mut ReceiptBody); 9] = [
         |b| b.invocation[0] ^= 1,
         |b| b.leaf[0] ^= 1,
         |b| b.effect = Some(Effect::Read),
         |b| b.cost += 1,
         |b| b.bytes += 1,
         |b| b.result[0] ^= 1,
+        |b| b.transcript[0] ^= 1,
         |b| b.time += 1,
         |b| b.recipient[0] ^= 1,
     ];
     for (index, tamper) in tampers.iter().enumerate() {
         let mut t = receipt.clone();
         tamper(&mut t.body);
-        let expected = if index == 7 {
+        let expected = if index == 8 {
             ReceiptError::WrongRecipient
         } else {
             ReceiptError::BadSignature

@@ -2638,6 +2638,9 @@ struct Job {
     /// (`docs/spec/00-wire.md` 6.6; the acceptance test
     /// `an_identified_client_gets_the_answers_an_anonymous_one_gets`).
     identity: Option<[u8; 32]>,
+    /// The digest of this connection's handshake
+    /// (`spine_protocol::identify::Transcript::digest`): what its receipts carry.
+    transcript: [u8; 32],
     /// This connection's `HELLO_ACK.binding`: what a `delete_resource` proof
     /// is bound to, and the `session` of an invocation.
     binding: [u8; 32],
@@ -2866,6 +2869,7 @@ async fn read_requests<S>(
                         body: frame.body,
                         identity: reader.identity(),
                         binding: reader.binding(),
+                        transcript: reader.transcript().digest(),
                     };
                     if jobs.send(job).await.is_err() {
                         break;
@@ -2968,6 +2972,7 @@ async fn run_commands(
             },
         };
         let request_id = job.request_id;
+        let transcript = job.transcript;
         let mut authorized: Option<Box<Authorized>> = None;
         let answer = tokio::select! {
             _ = flagged(&mut over_seen) => break,
@@ -2980,7 +2985,7 @@ async fn run_commands(
             if let Some(body) =
                 state
                     .authority
-                    .issue_receipt(&authorized, &response.body, unix_now())
+                    .issue_receipt(&authorized, &response.body, transcript, unix_now())
             {
                 let receipt = Frame {
                     frame_type: FrameType::Receipt,

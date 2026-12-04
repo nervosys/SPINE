@@ -48,7 +48,22 @@ pub struct Transcript {
     pub ack: [u8; 32],
 }
 
+/// The domain separator of [`Transcript::digest`]: the text, then a zero byte.
+pub const TRANSCRIPT_DOMAIN: &[u8] = b"spine-wire-transcript-v1\x00";
+
 impl Transcript {
+    /// One 32-byte value for the whole handshake:
+    /// `SHA-256("spine-wire-transcript-v1" || 0x00 || SHA-256(HELLO body) ||
+    /// SHA-256(HELLO_ACK body))`. A node puts it in the receipts it signs, so a
+    /// receipt names the connection it was made on.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut message = Vec::with_capacity(TRANSCRIPT_DOMAIN.len() + 64);
+        message.extend_from_slice(TRANSCRIPT_DOMAIN);
+        message.extend_from_slice(&self.hello);
+        message.extend_from_slice(&self.ack);
+        sha256(&message)
+    }
+
     /// The transcript of a handshake whose two bodies are given.
     pub fn of_bodies(hello_body: &[u8], ack_body: &[u8]) -> Transcript {
         Transcript {

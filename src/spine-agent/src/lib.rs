@@ -290,9 +290,12 @@ where
     /// Attaches credentials: from now on every command method of this client
     /// is sent as an `AUTH_REQUEST` signed with them, with the scope that
     /// [`authority::scope_for`] gives the command, when the node's mode is
-    /// `audit` or `required`. For a node in mode `off` the credentials are not
-    /// used and commands go as plain requests, since such a node takes no
-    /// `AUTH_REQUEST`. The node must be the one the credentials name.
+    /// `audit` or `required`. A node in mode `off` takes no `AUTH_REQUEST` and
+    /// enforces nothing, so a command to it fails with an error and nothing is
+    /// sent: credentials are a statement that the caller expects the node to
+    /// check them, and a silent plain request would drop that. Credentials
+    /// made with [`authority::Credentials::with_require_enforced`] also refuse
+    /// a node in `audit`. The node must be the one the credentials name.
     ///
     /// Without credentials, a node in mode `required` answers every command
     /// `authority_required`, which these methods report with a message that
@@ -401,24 +404,22 @@ where
     }
 
     /// One command, one reply: as an `AUTH_REQUEST` when credentials are
-    /// attached and the node takes one, otherwise as a plain request whose
+    /// attached (an error if the node takes none), otherwise as a plain request whose
     /// `authority_required` refusal is explained ([`authority::explain_required`]).
     async fn call_native<T>(&mut self, command: &BrowserCommand) -> Result<T, native::NativeError>
     where
         T: serde::Serialize + serde::de::DeserializeOwned,
     {
         if let Some(credentials) = self.credentials.clone() {
-            if self.conn.authority() != AuthorityMode::Off {
-                let scope = authority::scope_for(command, credentials.node());
-                let outcome = self
-                    .request_authorized::<T>(&credentials, &scope, command)
-                    .await
-                    .map_err(|error| match error.downcast::<native::NativeError>() {
-                        Ok(native) => native,
-                        Err(other) => native::NativeError::Unexpected(other.to_string()),
-                    })?;
-                return outcome.reply.map_err(native::NativeError::from);
-            }
+            let scope = authority::scope_for(command, credentials.node());
+            let outcome = self
+                .request_authorized::<T>(&credentials, &scope, command)
+                .await
+                .map_err(|error| match error.downcast::<native::NativeError>() {
+                    Ok(native) => native,
+                    Err(other) => native::NativeError::Unexpected(other.to_string()),
+                })?;
+            return outcome.reply.map_err(native::NativeError::from);
         }
         native::call(&mut self.conn, command)
             .await

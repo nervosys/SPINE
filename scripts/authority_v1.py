@@ -872,7 +872,7 @@ def verify_inner(c):
 REVOCATION_BODY_KEYS = ["v", "revoker", "grant", "revoked_at", "nonce"]
 HEAD_BODY_KEYS = ["v", "publisher", "seq", "as_of", "count", "digest"]
 RECEIPT_BODY_KEYS = ["v", "recipient", "invocation", "leaf", "allowed", "effect", "step", "calls",
-                     "cost", "bytes", "result", "time"]
+                     "cost", "bytes", "result", "transcript", "time"]
 
 
 def decode_signed(data, limit, shape_ok):
@@ -919,7 +919,8 @@ def receipt_shape_ok(r):
             and (b["effect"] is None or b["effect"] in EFFECTS)
             and (b["step"] is None or is_uint(b["step"], U64_MAX))
             and is_uint(b["calls"], U64_MAX) and is_uint(b["cost"], U64_MAX)
-            and is_uint(b["bytes"], U64_MAX) and is_bytes(b["result"], 32) and is_uint(b["time"], U64_MAX))
+            and is_uint(b["bytes"], U64_MAX) and is_bytes(b["result"], 32)
+            and is_bytes(b["transcript"], 32) and is_uint(b["time"], U64_MAX))
 
 
 def decode_revocation(data):
@@ -1082,7 +1083,7 @@ def check_receipt(data, expected_recipient):
     return "ok"
 
 
-def receipt_body_for(inv_bytes, verdict, result, time):
+def receipt_body_for(inv_bytes, verdict, result, time, transcript=bytes(32)):
     """The receipt body a verdict on the invocation produces, or the string
     'DecisionMismatch'. `verdict` is {ok: true, leaf, invoker, nonce, effect,
     cost, bytes} or {ok: false, step}."""
@@ -1090,7 +1091,7 @@ def receipt_body_for(inv_bytes, verdict, result, time):
     ib = inv["body"]
     body = {"v": RECEIPT_VERSION, "recipient": ib["recipient"], "invocation": invocation_id(inv_bytes),
             "leaf": ib["leaf"], "allowed": False, "effect": None, "step": None, "calls": 0, "cost": 0,
-            "bytes": 0, "result": bytes(32), "time": time}
+            "bytes": 0, "result": bytes(32), "transcript": transcript, "time": time}
     if verdict["ok"]:
         if not (bytes.fromhex(verdict["leaf"]) == ib["leaf"] and bytes.fromhex(verdict["invoker"]) == ib["invoker"]
                 and bytes.fromhex(verdict["nonce"]) == ib["nonce"]):
@@ -1113,7 +1114,7 @@ def match_receipt(data, inv_bytes, verdict):
         return "LeafMismatch"
     if b["recipient"] != ib["recipient"]:
         return "WrongRecipient"
-    expected = receipt_body_for(inv_bytes, verdict, b["result"], b["time"])
+    expected = receipt_body_for(inv_bytes, verdict, b["result"], b["time"], b["transcript"])
     if expected == "DecisionMismatch":
         return expected
     return "ok" if b == expected else "OutcomeMismatch"
@@ -1846,9 +1847,12 @@ def make_head(signer, seq, as_of, revs, v=FEED_HEAD_VERSION, count=None, digest=
     return sign_object(FEED_HEAD_DOMAIN, signer, body)
 
 
+RECEIPT_TRANSCRIPT = bytes([0x5A]) * 32
+
+
 def make_receipt(signer, inv_record, verdict, v=RECEIPT_VERSION, result=bytes([0xCD]) * 32, time=NOW,
-                 **changes):
-    body = receipt_body_for(inv_record["encoded"], verdict, result, time)
+                 transcript=RECEIPT_TRANSCRIPT, **changes):
+    body = receipt_body_for(inv_record["encoded"], verdict, result, time, transcript)
     assert body != "DecisionMismatch"
     body["v"] = v
     body.update(changes)
@@ -2340,7 +2344,7 @@ def make_receipt_records():
             "body": {"v": b["v"], "recipient": b["recipient"].hex(), "invocation": b["invocation"].hex(),
                      "leaf": b["leaf"].hex(), "allowed": b["allowed"], "effect": b["effect"], "step": b["step"],
                      "calls": b["calls"], "cost": b["cost"], "bytes": b["bytes"], "result": b["result"].hex(),
-                     "time": b["time"]},
+                     "transcript": b["transcript"].hex(), "time": b["time"]},
             "signed_bytes": r["signed"].hex(),
             "signature": r["sig"].hex(),
             "encoded": r["encoded"].hex(),
@@ -2494,7 +2498,7 @@ def check_new_sections(doc, keys):
         # feed's digest is fixed.
         if h["body"]["count"] == 0:
             expect_(h["body"]["digest"] == feed_digest([]).hex(), "feed_heads/" + h["label"] + ": empty digest")
-    check_signed_records("receipts", doc["receipts"], RECEIPT_DOMAIN, ["recipient", "invocation", "leaf", "result"],
+    check_signed_records("receipts", doc["receipts"], RECEIPT_DOMAIN, ["recipient", "invocation", "leaf", "result", "transcript"],
                          "recipient", decode_receipt, keys)
     counts["receipts"] = len(doc["receipts"])
 

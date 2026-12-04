@@ -1357,6 +1357,12 @@ impl<S: AsyncRead + Unpin> ConnectionReader<S> {
         self.shared.lock().binding
     }
 
+    /// The hashes of this connection's two handshake bodies (see
+    /// [`Connection::transcript`]).
+    pub fn transcript(&self) -> Transcript {
+        self.shared.lock().transcript
+    }
+
     /// The key an accepted `IDENTIFY` proved, once the reader has returned
     /// it. It grants nothing.
     pub fn identity(&self) -> Option<[u8; 32]> {

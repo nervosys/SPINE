@@ -180,6 +180,7 @@ pub struct Credentials {
     node: PublicKey,
     max_clock_skew_secs: u64,
     lifetime_secs: u64,
+    require_enforced: bool,
 }
 
 impl Credentials {
@@ -216,7 +217,23 @@ impl Credentials {
             node,
             max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
             lifetime_secs: DEFAULT_INVOCATION_LIFETIME_SECS,
+            require_enforced: false,
         })
+    }
+
+    /// Makes the client refuse, before it signs or sends anything, a node
+    /// whose mode is not `required`. In `audit` a node runs a command its gate
+    /// refused, so a client that needs the grants to limit what runs should
+    /// set this. Default `false`: `audit` is accepted. A node in mode `off`
+    /// is an error whatever this is set to.
+    pub fn with_require_enforced(mut self, require: bool) -> Credentials {
+        self.require_enforced = require;
+        self
+    }
+
+    /// Whether only a node in mode `required` is accepted.
+    pub fn require_enforced(&self) -> bool {
+        self.require_enforced
     }
 
     /// Sets how far, in seconds, the node's clock may differ from this
@@ -332,12 +349,15 @@ impl<T> Outcome<T> {
 /// The body has the receipt shape and size; it decodes canonically; it is
 /// well formed, signed by `node` and valid; it records an allowed invocation;
 /// it names this invocation and its last grant; and its `result` is the digest
-/// of `response_body` ([`result_digest`]).
+/// of `response_body` ([`result_digest`]); and its `transcript` is
+/// `transcript`, the digest of this connection's own handshake, so a receipt
+/// the node made for another connection is refused.
 pub fn verify_receipt(
     body: &[u8],
     node: &PublicKey,
     invocation: &Invocation,
     response_body: &[u8],
+    transcript: &[u8; 32],
 ) -> anyhow::Result<Receipt> {
     check_receipt_body(body).map_err(|e| anyhow::anyhow!("the receipt: {e}"))?;
     let receipt = Receipt::decode(body).map_err(|e| anyhow::anyhow!("the receipt: {e}"))?;
@@ -359,6 +379,10 @@ pub fn verify_receipt(
     anyhow::ensure!(
         receipt.body.result == result_digest(response_body),
         "the receipt is for another answer"
+    );
+    anyhow::ensure!(
+        receipt.body.transcript == *transcript,
+        "the receipt is for another connection"
     );
     Ok(receipt)
 }
@@ -395,7 +419,8 @@ where
     /// returns the answer and the checked receipt.
     ///
     /// Fails without signing or sending anything if the node's mode is `off`,
-    /// if this connection proved an identity other than the credentials' key
+    /// if the credentials require a node in `required`
+    /// ([`Credentials::require_enforced`]) and it is not, if this connection proved an identity other than the credentials' key
     /// (the node would refuse it at step 9), or if the node's clock is further
     /// from this machine's than [`Credentials::max_clock_skew_secs`]. The
     /// invocation is dated from this machine's clock. An `Err` result is for a failure of the
@@ -415,6 +440,11 @@ where
         anyhow::ensure!(
             mode != AuthorityMode::Off,
             "the node's authority mode is off: it takes no authority requests"
+        );
+        anyhow::ensure!(
+            !credentials.require_enforced || mode == AuthorityMode::Required,
+            "the node's authority mode is {mode:?}, and these credentials require a node that \
+             enforces (`required`): nothing was signed"
         );
         if let Some(identity) = self.conn.identity() {
             anyhow::ensure!(
@@ -472,6 +502,7 @@ where
                 &credentials.node,
                 &invocation,
                 &response_body,
+                &self.conn.transcript().digest(),
             )?),
             None => None,
         };
@@ -673,6 +704,8 @@ mod tests {
         WrongSigner,
         /// A receipt for another invocation.
         OtherInvocation,
+        /// A genuine receipt of a node, made on another connection.
+        OtherConnection,
         /// A receipt that is a refusal.
         Denial,
     }
@@ -681,6 +714,7 @@ mod tests {
         signer: &SigningKey,
         invocation: &Invocation,
         result: [u8; 32],
+        transcript: [u8; 32],
         mutate: impl FnOnce(&mut ReceiptBody),
     ) -> Vec<u8> {
         let mut body = ReceiptBody {
@@ -695,6 +729,7 @@ mod tests {
             cost: 0,
             bytes: 0,
             result,
+            transcript,
             time: NOW,
         };
         mutate(&mut body);
@@ -743,21 +778,25 @@ mod tests {
 
                 let response = response_ok_body(&serde_json::json!({"navigated": true})).unwrap();
                 let digest = result_digest(&response);
+                let t = conn.transcript().digest();
                 let receipt = match behaviour {
-                    Behaviour::Honest => Some(receipt_for(&node, &invocation, digest, |_| {})),
+                    Behaviour::Honest => Some(receipt_for(&node, &invocation, digest, t, |_| {})),
                     Behaviour::NoReceipt => None,
                     Behaviour::WrongDigest => {
-                        Some(receipt_for(&node, &invocation, [9; 32], |_| {}))
+                        Some(receipt_for(&node, &invocation, [9; 32], t, |_| {}))
                     }
                     Behaviour::WrongSigner => {
-                        Some(receipt_for(&key(77), &invocation, digest, |_| {}))
+                        Some(receipt_for(&key(77), &invocation, digest, t, |_| {}))
                     }
                     Behaviour::OtherInvocation => {
-                        Some(receipt_for(&node, &invocation, digest, |b| {
+                        Some(receipt_for(&node, &invocation, digest, t, |b| {
                             b.invocation = [1; 32];
                         }))
                     }
-                    Behaviour::Denial => Some(receipt_for(&node, &invocation, [0; 32], |b| {
+                    Behaviour::OtherConnection => {
+                        Some(receipt_for(&node, &invocation, digest, [0x77; 32], |_| {}))
+                    }
+                    Behaviour::Denial => Some(receipt_for(&node, &invocation, [0; 32], t, |b| {
                         b.allowed = false;
                         b.effect = None;
                         b.step = Some(9);
@@ -810,6 +849,7 @@ mod tests {
         let receipt = outcome.receipt.expect("a receipt");
         assert!(receipt.body.allowed);
         assert_eq!(receipt.body.recipient, public(&key(9)));
+        assert_ne!(receipt.body.transcript, [0u8; 32]);
         assert_eq!(outcome.mode, AuthorityMode::Audit);
         // Audit enforces nothing, and the outcome says so.
         assert!(!Outcome::<()> {
@@ -857,6 +897,7 @@ mod tests {
             Behaviour::WrongDigest,
             Behaviour::WrongSigner,
             Behaviour::OtherInvocation,
+            Behaviour::OtherConnection,
             Behaviour::Denial,
         ] {
             let mut c = client(AuthorityMode::Audit, behaviour).await;
@@ -893,6 +934,53 @@ mod tests {
             .request_authorized::<serde_json::Value>(&credentials(), &scope(), &navigate())
             .await
             .unwrap_err();
+        assert!(error.to_string().contains("off"), "{error}");
+        assert_eq!(c.conn.in_flight_len(), 0);
+        drop(c);
+        assert!(tokio::time::timeout(LIMIT, server).await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn credentials_that_require_enforcement_refuse_a_node_that_audits() {
+        let required = credentials().with_require_enforced(true);
+        assert!(required.require_enforced());
+        assert!(!credentials().require_enforced());
+        let mut c = client(AuthorityMode::Audit, Behaviour::Honest).await;
+        let error = c
+            .request_authorized::<serde_json::Value>(&required, &scope(), &navigate())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("nothing was signed"), "{error}");
+        assert_eq!(c.conn.in_flight_len(), 0);
+        // Without the requirement the same node is accepted.
+        let outcome = c
+            .request_authorized::<serde_json::Value>(&credentials(), &scope(), &navigate())
+            .await
+            .unwrap();
+        assert!(outcome.reply.is_ok());
+    }
+
+    #[tokio::test]
+    async fn credentials_attached_to_a_node_in_off_are_an_error_not_a_plain_request() {
+        let (client_io, server_io) = duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut conn = Connection::server_handshake(
+                server_io,
+                &native::local_config(),
+                native::DEFAULT_HELLO_DEADLINE,
+            )
+            .await
+            .unwrap();
+            // Nothing arrives: not an `AUTH_REQUEST`, and not a plain request.
+            matches!(conn.recv().await, Ok(None) | Err(_))
+        });
+        let mut c = tokio::time::timeout(LIMIT, AgentClient::over(client_io))
+            .await
+            .unwrap()
+            .unwrap()
+            .with_credentials(credentials());
+        assert_eq!(c.authority(), AuthorityMode::Off);
+        let error = c.get_ur().await.unwrap_err();
         assert!(error.to_string().contains("off"), "{error}");
         assert_eq!(c.conn.in_flight_len(), 0);
         drop(c);

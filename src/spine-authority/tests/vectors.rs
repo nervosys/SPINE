@@ -641,6 +641,11 @@ fn receipts_decode_and_re_encode_to_the_vector() {
         assert_eq!(number(b, "cost"), body.cost, "{w}: cost");
         assert_eq!(number(b, "bytes"), body.bytes, "{w}: bytes");
         assert_eq!(text(b, "result"), hex(&body.result), "{w}: result");
+        assert_eq!(
+            text(b, "transcript"),
+            hex(&body.transcript),
+            "{w}: transcript"
+        );
         assert_eq!(number(b, "time"), body.time, "{w}: time");
     }
 }
