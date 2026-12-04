@@ -601,3 +601,4 @@ Every decision below is provisional and the project owner's to overturn. Nothing
 2. Nonces are governed by a monotone, durable low-water mark, not the wall clock (P56). New denial `InvocationBelowFloor`, step 9.
 3. The client dates invocations from its own clock; `HELLO_ACK.time` only measures skew; invocations carry `exp` (C2.3, C3.3, P57).
 4. `op` is domain separated: `SHA-256("spine-authority-op-v1" || 0x00 || command_bytes)` (P58).
+5. A `delete_resource` proof is good once per connection (P59). The message is `"spine-wire-delete-resource-v2" 00 || hash || binding || owner || nonce`, the command carries a 16-byte `nonce`, and the node refuses a repeated `(owner, nonce)` on a connection, and any beyond 1024, as `delete_refused`.

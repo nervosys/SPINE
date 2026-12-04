@@ -950,7 +950,10 @@ mod tests {
             assert_eq!(c.conn.in_flight_len(), 0);
             drop(c);
             // The node never saw an AUTH_REQUEST.
-            assert_eq!(tokio::time::timeout(LIMIT, server).await.unwrap().unwrap(), None);
+            assert_eq!(
+                tokio::time::timeout(LIMIT, server).await.unwrap().unwrap(),
+                None
+            );
         }
     }
 

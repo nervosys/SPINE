@@ -722,26 +722,59 @@ fn read_failure(error: &spine_core::resources::ReadError) -> WireError {
     fail(code, error.to_string())
 }
 
+/// The `(owner, nonce)` pairs of the `delete_resource` commands one connection
+/// has had a valid proof for, kept for the life of the connection so that a
+/// proof cannot be replayed on it. At most
+/// [`spine_protocol::resource::MAX_DELETE_NONCES_PER_CONNECTION`] are kept; a
+/// delete beyond that is refused rather than forgetting one.
+#[derive(Debug, Default)]
+struct DeleteNonces {
+    seen: std::collections::HashSet<([u8; 32], [u8; 16])>,
+}
+
+impl DeleteNonces {
+    /// Records the pair. `false` if it was already there, or if the connection
+    /// already holds the most it may.
+    fn admit(&mut self, owner: [u8; 32], nonce: [u8; 16]) -> bool {
+        if self.seen.len() >= spine_protocol::resource::MAX_DELETE_NONCES_PER_CONNECTION {
+            return false;
+        }
+        self.seen.insert((owner, nonce))
+    }
+}
+
 /// The answer to `delete_resource`. The proof is checked first, against the
-/// `owner` the request names and this connection's `binding`, before the store
-/// is read, so a caller that cannot prove a key learns nothing about what the
-/// store holds. A proof that does not verify is `delete_refused`. A valid proof
-/// is then looked up under that owner: a blob it owns is deleted
+/// `owner` the request names, this connection's `binding` and the request's
+/// `nonce`, before the store is read, so a caller that cannot prove a key
+/// learns nothing about what the store holds. A proof that does not verify is
+/// `delete_refused`; so is a valid proof whose `(owner, nonce)` this
+/// connection has already used, and any proof once the connection holds 1024
+/// pairs (so a proof made for this connection cannot be replayed on it). A
+/// valid, new proof is then looked up under that owner: a blob it owns is deleted
 /// (`deleted: true`); no blob, or a blob another publisher holds, answers
 /// `deleted: false` alike, so a caller with any key at all cannot tell the two
 /// apart. The name record that binds the resource is not touched.
 fn delete_resource(
     state: &BrowserState,
     binding: [u8; 32],
+    used: &mut DeleteNonces,
     hash: [u8; 32],
     owner: [u8; 32],
+    nonce: [u8; 16],
     proof: [u8; 64],
 ) -> Answer {
     use spine_core::resources::DeleteError;
-    if !spine_protocol::resource::verify_delete_proof(&owner, &hash, &binding, &proof) {
+    if !spine_protocol::resource::verify_delete_proof(&owner, &hash, &binding, &nonce, &proof) {
         return Err(fail(
             ERR_DELETE_REFUSED,
             "the delete proof does not verify".into(),
+        ));
+    }
+    if !used.admit(owner, nonce) {
+        return Err(fail(
+            ERR_DELETE_REFUSED,
+            "the delete proof was already used on this connection, or the connection has used too many"
+                .into(),
         ));
     }
     match state.resources.delete(owner, hash) {
@@ -2901,6 +2934,7 @@ async fn run_commands(
     max_frame: u32,
 ) {
     let mut session_lease: Option<SessionLease> = None;
+    let mut delete_nonces = DeleteNonces::default();
     let tool_rate = RateLease {
         state: state.clone(),
         id: Uuid::new_v4().to_string(),
@@ -2937,7 +2971,7 @@ async fn run_commands(
         let mut authorized: Option<Box<Authorized>> = None;
         let answer = tokio::select! {
             _ = flagged(&mut over_seen) => break,
-            answer = answer_job(&state, &mut session_lease, &tool_rate, &command_rate, job, &mut authorized) => answer,
+            answer = answer_job(&state, &mut session_lease, &mut delete_nonces, &tool_rate, &command_rate, job, &mut authorized) => answer,
         };
         let response = fit_response(request_id, &answer, max_frame);
         // A command the gate authorised and that ran gets its receipt first,
@@ -3020,6 +3054,7 @@ async fn admit_auth_job(
 async fn answer_job(
     state: &Arc<BrowserState>,
     session_lease: &mut Option<SessionLease>,
+    delete_nonces: &mut DeleteNonces,
     tool_rate: &RateLease,
     command_rate: &RateLease,
     job: Job,
@@ -3106,9 +3141,22 @@ async fn answer_job(
             // deleted nothing, and `delete_resource` is bound to the connection
             // by its proof.
             let command = match command {
-                BrowserCommand::DeleteResource { hash, owner, proof } => {
+                BrowserCommand::DeleteResource {
+                    hash,
+                    owner,
+                    nonce,
+                    proof,
+                } => {
                     COMMANDS_TOTAL.inc();
-                    return delete_resource(state, job.binding, hash, owner, proof);
+                    return delete_resource(
+                        state,
+                        job.binding,
+                        delete_nonces,
+                        hash,
+                        owner,
+                        nonce,
+                        proof,
+                    );
                 }
                 BrowserCommand::DeleteKnowledge { key } => {
                     COMMANDS_TOTAL.inc();

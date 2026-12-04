@@ -492,24 +492,26 @@ Commands with no fields: `get_ur`, `get_raw_html`, `get_binary_capabilities`, `n
 | `capability_query` | `selector` | `CapabilitySelector` | no | |
 | `delete_resource` | `hash` | 32 bytes | no | yes |
 | | `owner` | 32 bytes | no | yes |
+| | `nonce` | 16 bytes | no | yes |
 | | `proof` | 64 bytes | no | yes |
 | `delete_knowledge` | `key` | text | no | |
 
-A byte field of the wrong length (not 32 bytes for the 32-byte fields, not 64 for `proof`) is `invalid_request`.
+A byte field of the wrong length (not 32 bytes for the 32-byte fields, not 16 for `nonce`, not 64 for `proof`) is `invalid_request`.
 
-**`delete_resource`** removes the bytes of a blob that `publish_resource` stored; `hash` is its resource id, `owner` the Ed25519 public key that published it, and `proof` that key's signature, made for this connection, over the message
+**`delete_resource`** removes the bytes of a blob that `publish_resource` stored; `hash` is its resource id, `owner` the Ed25519 public key that published it, `nonce` 16 bytes the client chooses, and `proof` that key's signature, made for this connection, over the message
 
 ```
-M = "spine-wire-delete-resource-v1" 00 || hash (32 bytes) || binding (32 bytes)
+M = "spine-wire-delete-resource-v2" 00 || hash (32 bytes) || binding (32 bytes) || owner (32 bytes) || nonce (16 bytes)
 ```
 
-where the domain text is 29 ASCII bytes followed by one zero byte and `binding` is the `HELLO_ACK.binding` of this connection (6.3). `M` is 94 bytes. The signature is Ed25519, verified strictly as in 6.6 (`S` below the group order, a small-order key or `R` refused). The domain text is unique to this message, so a signature made for `IDENTIFY` or for anything else does not verify, and a proof made for another connection does not verify on this one: a captured request cannot be replayed on another connection. Within one connection a proof can be repeated, which deletes nothing the second time (see below).
+where the domain text is 29 ASCII bytes followed by one zero byte and `binding` is the `HELLO_ACK.binding` of this connection (6.3). `M` is 142 bytes. The signature is Ed25519, verified strictly as in 6.6 (`S` below the group order, a small-order key or `R` refused). The domain text is unique to this message, so a signature made for `IDENTIFY` or for anything else does not verify, and a proof made for another connection does not verify on this one: a captured request cannot be replayed on another connection. Within one connection a proof is good once: the node keeps each `(owner, nonce)` pair it has accepted for the life of the connection and refuses the same pair again (step 3 below). A client draws a fresh random `nonce` for every command.
 
 The daemon checks, in this order:
 
 1. The body decodes (7.4): else `unknown_command` or `invalid_request`, as for any command, and a byte field of the wrong length is `invalid_request`.
 2. The proof: strict verification of `proof` over `M` under `owner`. A proof that does not verify, including any proof under a small-order `owner` (the all-zero key of an ownerless blob is one), is `delete_refused`. Nothing else is read or changed before this step.
-3. The store: the blob is deleted when it exists and `owner` is exactly the key recorded as its publisher; the reply is `{deleted: true}`. A hash nobody holds, and a hash held by another key, are both `{deleted: false}`, a success: a client that proves some key learns nothing about blobs that key does not own.
+3. The nonce: the `(owner, nonce)` pair must not have been used by a `delete_resource` with a valid proof on this connection. A repeat is `delete_refused`. The node remembers at most 1024 pairs per connection; once it holds 1024, every further `delete_resource` is `delete_refused` (it does not forget an old pair to make room). The pair is recorded when the proof verifies, before the store is read, so a command that finds nothing to delete still uses its nonce.
+4. The store: the blob is deleted when it exists and `owner` is exactly the key recorded as its publisher; the reply is `{deleted: true}`. A hash nobody holds, and a hash held by another key, are both `{deleted: false}`, a success: a client that proves some key learns nothing about blobs that key does not own.
 
 Who may delete: only the recorded publisher, which is the key the store recorded when it accepted the blob. That key is the name's inception key (`02-names.md` decision 42), the key of the record's own name. For a name whose key has rotated, the current key is not the recorded publisher and cannot delete; the superseded inception key can. That is the same rule as for storing and for the per-publisher quota, and section 16, item 25 records it as a limit. Deleting is allowed while a name still refers to the blob: the name record is not touched, `resolve_name` still answers, and `read_resource` of the hash then answers `resource_not_found`, as for any hash nobody holds. The accounted bytes (the row length plus 1,024) are released from both the publisher's share and the store total. A repeat is `{deleted: false}`. The blob can be published again.
 
@@ -650,7 +652,7 @@ Complete list a v1 daemon produces (`body.rs` `ALL_ERROR_CODES`, 64 codes), with
 | `record_rejected` | `publish_name`: the store refused the record (signature or policy); `publish_resource`: the same after the bytes were stored (a blob this request added is removed) | `main.rs` `handle_command` |
 | `publish_failed` | `publish_resource`: the store refused the blob (record verification, over 8 MiB, no signed resource id, id or content-type mismatch, no room under the accounted-byte quota after eviction; storage rules in 04-objects.md section 4.4) | `main.rs`; `resources.rs` `put_as`, which stores for the key that signed the record |
 | `resource_not_found` | `read_resource`: no blob for the hash | `main.rs` `handle_command` |
-| `delete_refused` | `delete_resource`: `proof` does not verify strictly over `M` (12.2) under `owner` for this connection's `binding`. A valid proof of a key that does not own the blob is not this code (`deleted: false`) | `main.rs` `delete_resource`; `resource.rs` `verify_delete_proof` |
+| `delete_refused` | `delete_resource`: `proof` does not verify strictly over `M` (12.2) under `owner` for this connection's `binding` and `nonce`; or the `(owner, nonce)` pair was already used on this connection, or the connection has used 1024. A valid proof of a key that does not own the blob is not this code (`deleted: false`) | `main.rs` `delete_resource`; `resource.rs` `verify_delete_proof` |
 | `invalid_seed` | `crawl_names`: `seed` does not parse as a name | `main.rs` `handle_command` |
 | `invalid_args` | `tool_call` of a known tool: `args.text` is not text or exceeds 1 MiB (the tool name is checked first) | `tools.rs` `invoke` |
 | `unsupported_tool` | `tool_call`: the name is neither tool, whatever `args` holds | `tools.rs` `invoke` |
@@ -713,7 +715,7 @@ Configuration keys are in `spine.toml` (`SPINE_CONFIG_PATH`) unless an environme
 | `AUTH_REQUEST` chain | at most 8 grants, root first; the gate refuses more at step 1 (`MAX_CHAIN_DEPTH`); every grant at most `MAX_GRANT_BYTES` | `spine-authority`; fixed | `authority_step_1` (mode `required`); counted in `audit` |
 | `RECEIPT` body | at most 512 bytes | `auth.rs` `MAX_RECEIPT_BYTES`; fixed | `protocol_violation` |
 | Authority gate | `[authority]`: `mode` `off` (default), `audit` or `required`; `trusted_roots` (64 hex characters each); `skew_secs` 0 to 300; `max_invocation_age_secs` 1 to 3600; `revocations_path`; `revocations_reload_secs` 1 to 3600 (30); `revocations_max_age_secs` at least the reload period and at most 86400 (120); the node key is `[namespace] key_path` | `config.rs` `AuthorityConfig` | startup refused (`required` also when `validate_for_node` fails) |
-| `delete_resource` proof | 64 bytes, over a 94-byte message | `resource.rs` `DELETE_RESOURCE_DOMAIN`; fixed | `delete_refused` |
+| `delete_resource` proof | 64 bytes, over a 142-byte message | `resource.rs` `DELETE_RESOURCE_DOMAIN`; fixed | `delete_refused` |
 | Resource upload | 8 MiB (`MAX_RESOURCE_BYTES`) | `resource.rs`; fixed | `publish_failed` |
 | Resource read chunk | 1 to 65,536 bytes | `resource.rs` `MAX_RESOURCE_CHUNK`; fixed | `invalid_request` |
 | Resource store | 256 MiB of accounted bytes (row length plus 1,024 per blob), 64 MiB fair share per publisher; see 04-objects.md section 4.4 | `resources.rs` `MAX_STORED_BYTES`; fixed | `publish_failed` |

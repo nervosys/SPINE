@@ -769,7 +769,10 @@ mod tests {
             time: 300,
         });
         assert_eq!(restored.nonce_count(), 2);
-        assert_eq!(restored.expire(250, 190).nonces, vec![([7u8; 32], [2u8; 16])]);
+        assert_eq!(
+            restored.expire(250, 190).nonces,
+            vec![([7u8; 32], [2u8; 16])]
+        );
         assert_eq!(restored.nonce_count(), 1);
     }
 
@@ -792,7 +795,9 @@ mod tests {
     fn a_forgotten_nonce_is_not_replayable_after_the_clock_steps_back() {
         let mut ledger = MemoryLedger::new();
         let t0 = 1_000u64;
-        ledger.charge(&decision(1, 1, t0, Limits::default())).unwrap();
+        ledger
+            .charge(&decision(1, 1, t0, Limits::default()))
+            .unwrap();
         assert!(ledger.nonce_seen(&[7u8; 32], &[1u8; 16]));
         assert_eq!(ledger.low_water(), t0 - 60);
 
@@ -835,6 +840,8 @@ mod tests {
             ledger.charge(&decision(1, 1, 400, Limits::default())),
             Err(ChargeError::NonceReplayed)
         );
-        ledger.charge(&decision(1, 1, 561, Limits::default())).unwrap();
+        ledger
+            .charge(&decision(1, 1, 561, Limits::default()))
+            .unwrap();
     }
 }

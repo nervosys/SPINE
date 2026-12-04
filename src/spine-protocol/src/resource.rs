@@ -8,47 +8,75 @@ pub use crate::identify::SigningKey;
 
 /// The domain separator at the start of the message a `delete_resource` proof
 /// signs: the text, then a zero byte. No other signed object of SPINE uses it.
-pub const DELETE_RESOURCE_DOMAIN: &[u8] = b"spine-wire-delete-resource-v1\x00";
+pub const DELETE_RESOURCE_DOMAIN: &[u8] = b"spine-wire-delete-resource-v2\x00";
+
+/// Most `(owner, nonce)` pairs a node remembers for one connection's
+/// `delete_resource` commands. A delete beyond it is refused `delete_refused`.
+pub const MAX_DELETE_NONCES_PER_CONNECTION: usize = 1024;
+
+/// Size of the `nonce` of a `delete_resource` command, in bytes.
+pub const DELETE_NONCE_BYTES: usize = 16;
 
 /// The message a `delete_resource` proof signs:
 ///
 /// ```text
-/// "spine-wire-delete-resource-v1" || 0x00 || hash (32 bytes) || binding (32 bytes)
+/// "spine-wire-delete-resource-v2" || 0x00 || hash (32) || binding (32) || owner (32) || nonce (16)
 /// ```
 ///
 /// `binding` is `HELLO_ACK.binding` of the connection the command is sent on,
-/// so a proof made for one connection does not verify on another.
-pub fn delete_resource_message(hash: &[u8; 32], binding: &[u8; 32]) -> Vec<u8> {
-    let mut message = Vec::with_capacity(DELETE_RESOURCE_DOMAIN.len() + 64);
+/// so a proof made for one connection does not verify on another. `owner` is
+/// the signer's own key, so a proof cannot be moved to another owner's
+/// command. `nonce` is carried by the command, and the node refuses a second
+/// `delete_resource` with the same `(owner, nonce)` on one connection, so a
+/// proof cannot be replayed on the connection it was made for.
+pub fn delete_resource_message(
+    hash: &[u8; 32],
+    binding: &[u8; 32],
+    owner: &[u8; 32],
+    nonce: &[u8; DELETE_NONCE_BYTES],
+) -> Vec<u8> {
+    let mut message = Vec::with_capacity(DELETE_RESOURCE_DOMAIN.len() + 112);
     message.extend_from_slice(DELETE_RESOURCE_DOMAIN);
     message.extend_from_slice(hash);
     message.extend_from_slice(binding);
+    message.extend_from_slice(owner);
+    message.extend_from_slice(nonce);
     message
 }
 
 /// The proof `signing` gives for deleting the resource `hash` on the
-/// connection whose `HELLO_ACK.binding` is `binding`.
-pub fn sign_delete_proof(signing: &SigningKey, hash: &[u8; 32], binding: &[u8; 32]) -> [u8; 64] {
+/// connection whose `HELLO_ACK.binding` is `binding`, with this `nonce`. The
+/// owner in the message is `signing`'s own public key.
+pub fn sign_delete_proof(
+    signing: &SigningKey,
+    hash: &[u8; 32],
+    binding: &[u8; 32],
+    nonce: &[u8; DELETE_NONCE_BYTES],
+) -> [u8; 64] {
+    let owner = signing.verifying_key().to_bytes();
     signing
-        .sign(&delete_resource_message(hash, binding))
+        .sign(&delete_resource_message(hash, binding, &owner, nonce))
         .to_bytes()
 }
 
 /// Whether `proof` is a valid signature by `owner` over the delete message for
-/// `hash` and `binding`. Strict Ed25519 verification, as `IDENTIFY` uses
-/// (`VerifyingKey::verify_strict`: RFC 8032 with `S` below the group order, a
-/// small-order key or `R` refused). A key that is not a valid point is false.
+/// `hash`, `binding`, `owner` and `nonce`. Strict Ed25519 verification, as
+/// `IDENTIFY` uses (`VerifyingKey::verify_strict`: RFC 8032 with `S` below the
+/// group order, a small-order key or `R` refused). A key that is not a valid
+/// point is false. That the `(owner, nonce)` pair is new on the connection is
+/// the node's check, not this function's.
 pub fn verify_delete_proof(
     owner: &[u8; 32],
     hash: &[u8; 32],
     binding: &[u8; 32],
+    nonce: &[u8; DELETE_NONCE_BYTES],
     proof: &[u8; 64],
 ) -> bool {
     let Ok(key) = VerifyingKey::from_bytes(owner) else {
         return false;
     };
     key.verify_strict(
-        &delete_resource_message(hash, binding),
+        &delete_resource_message(hash, binding, owner, nonce),
         &Signature::from_bytes(proof),
     )
     .is_ok()
@@ -83,36 +111,55 @@ mod tests {
 
     #[test]
     fn the_delete_message_has_a_fixed_layout() {
-        let message = delete_resource_message(&[0xaa; 32], &[0xbb; 32]);
-        assert_eq!(message.len(), 30 + 32 + 32);
-        assert_eq!(&message[..30], b"spine-wire-delete-resource-v1\x00");
+        let message = delete_resource_message(&[0xaa; 32], &[0xbb; 32], &[0xcc; 32], &[0xdd; 16]);
+        assert_eq!(message.len(), 30 + 32 + 32 + 32 + 16);
+        assert_eq!(&message[..30], b"spine-wire-delete-resource-v2\x00");
         assert_eq!(&message[30..62], &[0xaa; 32]);
-        assert_eq!(&message[62..], &[0xbb; 32]);
+        assert_eq!(&message[62..94], &[0xbb; 32]);
+        assert_eq!(&message[94..126], &[0xcc; 32]);
+        assert_eq!(&message[126..], &[0xdd; 16]);
     }
 
     #[test]
     fn a_delete_proof_verifies_only_for_its_key_hash_and_binding() {
         let key = owner_key();
         let owner = key.verifying_key().to_bytes();
-        let proof = sign_delete_proof(&key, &[1; 32], &[2; 32]);
-        assert!(verify_delete_proof(&owner, &[1; 32], &[2; 32], &proof));
-        // Another connection, another blob, another key, a changed signature.
-        assert!(!verify_delete_proof(&owner, &[1; 32], &[3; 32], &proof));
-        assert!(!verify_delete_proof(&owner, &[9; 32], &[2; 32], &proof));
+        let nonce = [4; 16];
+        let proof = sign_delete_proof(&key, &[1; 32], &[2; 32], &nonce);
+        assert!(verify_delete_proof(
+            &owner, &[1; 32], &[2; 32], &nonce, &proof
+        ));
+        // Another connection, another blob, another nonce, another key, a
+        // changed signature.
+        assert!(!verify_delete_proof(
+            &owner, &[1; 32], &[3; 32], &nonce, &proof
+        ));
+        assert!(!verify_delete_proof(
+            &owner, &[9; 32], &[2; 32], &nonce, &proof
+        ));
+        assert!(!verify_delete_proof(
+            &owner, &[1; 32], &[2; 32], &[5; 16], &proof
+        ));
         let other = SigningKey::from_bytes(&[0x22; 32])
             .verifying_key()
             .to_bytes();
-        assert!(!verify_delete_proof(&other, &[1; 32], &[2; 32], &proof));
+        assert!(!verify_delete_proof(
+            &other, &[1; 32], &[2; 32], &nonce, &proof
+        ));
         let mut bad = proof;
         bad[0] ^= 1;
-        assert!(!verify_delete_proof(&owner, &[1; 32], &[2; 32], &bad));
+        assert!(!verify_delete_proof(
+            &owner, &[1; 32], &[2; 32], &nonce, &bad
+        ));
     }
 
     #[test]
     fn a_small_order_owner_never_verifies() {
         // The all-zero key (the store's `LOCAL_OWNER`) is a small-order point:
         // strict verification refuses it whatever the signature.
-        assert!(!verify_delete_proof(&[0; 32], &[1; 32], &[2; 32], &[0; 64]));
+        assert!(!verify_delete_proof(
+            &[0; 32], &[1; 32], &[2; 32], &[3; 16], &[0; 64]
+        ));
     }
 
     #[test]
@@ -120,14 +167,15 @@ mod tests {
         let command = crate::BrowserCommand::DeleteResource {
             hash: [1; 32],
             owner: [2; 32],
+            nonce: [4; 16],
             proof: [3; 64],
         };
         let bytes = cbor::to_vec(&command).unwrap();
-        // a1, "delete_resource", a3, "hash", bytes(32) ...
+        // a1, "delete_resource", a4, "hash", bytes(32) ...
         assert_eq!(bytes[0], 0xa1);
         assert_eq!(bytes[1], 0x6f);
         assert_eq!(&bytes[2..17], b"delete_resource");
-        assert_eq!(bytes[17], 0xa3);
+        assert_eq!(bytes[17], 0xa4);
         let back: crate::BrowserCommand = cbor::from_slice(&bytes).unwrap();
         assert_eq!(back, command);
         let knowledge = crate::BrowserCommand::DeleteKnowledge { key: "k".into() };

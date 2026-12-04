@@ -199,29 +199,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
     /// delete, or a blob another publisher holds, which the origin does not
     /// tell apart). A proof the origin does not accept is
     /// [`spine_protocol::native::NativeError::Remote`] with the code
-    /// `delete_refused`. The name record that bound the resource is not
+    /// `delete_refused`; so is a second delete on this connection with a
+    /// `(owner, nonce)` it has already seen, which this method avoids by
+    /// drawing a fresh 16-byte nonce from the operating system for each call. The name record that bound the resource is not
     /// touched: a later read answers `resource_not_found`.
     pub async fn delete_resource(
         &mut self,
         hash: [u8; 32],
         owner: &spine_protocol::resource::SigningKey,
     ) -> Result<bool> {
-        let proof = spine_protocol::resource::sign_delete_proof(owner, &hash, &self.binding());
-        self.delete_resource_with_proof(hash, owner.verifying_key().to_bytes(), proof)
+        let nonce = spine_protocol::auth::random_nonce();
+        let proof =
+            spine_protocol::resource::sign_delete_proof(owner, &hash, &self.binding(), &nonce);
+        self.delete_resource_with_proof(hash, owner.verifying_key().to_bytes(), nonce, proof)
             .await
     }
 
     /// [`Self::delete_resource`] with a proof made elsewhere (an offline signer,
     /// or a test of a refused proof). The proof must be for this connection's
-    /// [`AgentClient::binding`].
+    /// [`AgentClient::binding`], the owner's key and `nonce`
+    /// ([`spine_protocol::resource::sign_delete_proof`]), and a `nonce` is used
+    /// once per owner and connection.
     pub async fn delete_resource_with_proof(
         &mut self,
         hash: [u8; 32],
         owner: [u8; 32],
+        nonce: [u8; 16],
         proof: [u8; 64],
     ) -> Result<bool> {
         let value: serde_json::Value = self
-            .send_request(BrowserCommand::DeleteResource { hash, owner, proof })
+            .send_request(BrowserCommand::DeleteResource {
+                hash,
+                owner,
+                nonce,
+                proof,
+            })
             .await?;
         value["deleted"]
             .as_bool()

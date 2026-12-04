@@ -278,19 +278,19 @@ async fn delete_resource_needs_the_publishers_proof_made_for_this_connection() {
         assert_eq!(report["stored"], true);
 
         // A proof by another key, for the publisher's `owner` field.
-        let forged = sign_delete_proof(&stranger, &id, &client.binding());
+        let forged = sign_delete_proof(&stranger, &id, &client.binding(), &[1; 16]);
         let refused = within(
             "forged proof",
-            client.delete_resource_with_proof(id, owner, forged),
+            client.delete_resource_with_proof(id, owner, [1; 16], forged),
         )
         .await
         .unwrap_err();
         assert_eq!(code_of(&refused), "delete_refused");
         // The publisher's own proof, made for the other connection's binding.
-        let elsewhere = sign_delete_proof(&publisher, &id, &other.binding());
+        let elsewhere = sign_delete_proof(&publisher, &id, &other.binding(), &[2; 16]);
         let refused = within(
             "proof for another connection",
-            client.delete_resource_with_proof(id, owner, elsewhere),
+            client.delete_resource_with_proof(id, owner, [2; 16], elsewhere),
         )
         .await
         .unwrap_err();
@@ -309,6 +309,23 @@ async fn delete_resource_needs_the_publishers_proof_made_for_this_connection() {
         )
         .await
         .unwrap());
+        // A proof is good once on its connection: the same `(owner, nonce)`
+        // again is refused, although the signature still verifies.
+        let nonce = [0x5a; 16];
+        let once = sign_delete_proof(&publisher, &[0x98; 32], &client.binding(), &nonce);
+        assert!(!within(
+            "first use of a nonce",
+            client.delete_resource_with_proof([0x98; 32], owner, nonce, once)
+        )
+        .await
+        .unwrap());
+        let replayed = within(
+            "the same proof again",
+            client.delete_resource_with_proof([0x98; 32], owner, nonce, once),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code_of(&replayed), "delete_refused");
         // Nothing above removed the blob.
         let read = within(
             "read before the delete",

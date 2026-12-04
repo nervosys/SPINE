@@ -348,6 +348,7 @@ pub fn representative_commands() -> Vec<BrowserCommand> {
         BrowserCommand::DeleteResource {
             hash: [0u8; 32],
             owner: [0u8; 32],
+            nonce: [0u8; 16],
             proof: [0u8; 64],
         },
         BrowserCommand::DeleteKnowledge {
@@ -1101,6 +1102,7 @@ mod tests {
             BrowserCommand::DeleteResource {
                 hash: [0u8; 32],
                 owner: [0u8; 32],
+                nonce: [0u8; 16],
                 proof: [0u8; 64],
             },
             BrowserCommand::DeleteKnowledge {
@@ -1348,6 +1350,7 @@ mod tests {
         let delete_resource = classify(&BrowserCommand::DeleteResource {
             hash: [0u8; 32],
             owner: [0u8; 32],
+            nonce: [0u8; 16],
             proof: [0u8; 64],
         });
         assert_eq!(delete_resource.action, Action::Publish);

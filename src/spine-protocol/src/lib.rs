@@ -474,15 +474,20 @@ pub enum BrowserCommand {
     // ---- Deletion (`docs/spec/00-wire.md` 12.2, 12.4).
     /// Delete a stored resource. `proof` is the publisher's Ed25519 signature
     /// over the message of [`resource::delete_resource_message`], which holds
-    /// this connection's `HELLO_ACK.binding`, so it cannot be replayed on
-    /// another connection. The name record that binds the resource is not
-    /// touched.
+    /// this connection's `HELLO_ACK.binding` (so it cannot be replayed on
+    /// another connection), the owner's key and `nonce`. The node refuses a
+    /// second `delete_resource` with the same `(owner, nonce)` on one
+    /// connection, so it cannot be replayed on this one either. The name record
+    /// that binds the resource is not touched.
     #[serde(rename = "delete_resource")]
     DeleteResource {
         #[serde(with = "wirefmt::byte_array")]
         hash: [u8; 32],
         #[serde(with = "wirefmt::byte_array")]
         owner: [u8; 32],
+        /// 16 bytes, used once per owner and connection.
+        #[serde(with = "wirefmt::byte_array")]
+        nonce: [u8; 16],
         #[serde(with = "wirefmt::byte_array")]
         proof: [u8; 64],
     },

@@ -342,6 +342,7 @@ fn table() -> Vec<(&'static str, BrowserCommand, Value)> {
             BrowserCommand::DeleteResource {
                 hash: [0x11; 32],
                 owner: [0x22; 32],
+                nonce: [0x44; 16],
                 proof: [0x33; 64],
             },
             json!({"deleted": true}),
@@ -1006,6 +1007,7 @@ fn delete_resource_fields() -> Vec<(&'static str, Cbor)> {
     vec![
         ("hash", bytes_of(32, 0x11)),
         ("owner", bytes_of(32, 0x22)),
+        ("nonce", bytes_of(16, 0x44)),
         ("proof", bytes_of(64, 0x33)),
     ]
 }
@@ -1018,6 +1020,7 @@ fn delete_commands_are_read_strictly() {
         Ok(BrowserCommand::DeleteResource {
             hash: [0x11; 32],
             owner: [0x22; 32],
+            nonce: [0x44; 16],
             proof: [0x33; 64],
         })
     );
@@ -1057,6 +1060,15 @@ fn delete_commands_are_read_strictly() {
                 Some(Cbor::Array((0..64).map(|_| int(3)).collect())),
             ),
         ),
+        (
+            "a nonce of 15 bytes",
+            with("nonce", Some(bytes_of(15, 0x44))),
+        ),
+        (
+            "a nonce of 17 bytes",
+            with("nonce", Some(bytes_of(17, 0x44))),
+        ),
+        ("no nonce", with("nonce", None)),
         ("no proof", with("proof", None)),
         ("no owner", with("owner", None)),
         ("no hash", with("hash", None)),

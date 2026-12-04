@@ -432,7 +432,14 @@ fn arb_command() -> impl Strategy<Value = BrowserCommand> {
                 let mut proof = [0u8; 64];
                 proof[..32].copy_from_slice(&low);
                 proof[32..].copy_from_slice(&high);
-                BrowserCommand::DeleteResource { hash, owner, proof }
+                let mut nonce = [0u8; 16];
+                nonce.copy_from_slice(&hash[..16]);
+                BrowserCommand::DeleteResource {
+                    hash,
+                    owner,
+                    nonce,
+                    proof,
+                }
             })
             .boxed(),
         arb_text()

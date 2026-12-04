@@ -80,9 +80,10 @@ U32_MAX = 2**32 - 1
 JSON_SAFE_INT = 2**53
 AUTHORITY_MODES = ["off", "audit", "required"]
 IDENTIFY_DOMAIN = b"spine-wire-identify-v1\x00"
-DELETE_RESOURCE_DOMAIN = b"spine-wire-delete-resource-v1\x00"
+DELETE_RESOURCE_DOMAIN = b"spine-wire-delete-resource-v2\x00"
 # The fixed test key of every delete-proof vector.
 DELETE_SEED = bytes([0x21]) * 32
+DELETE_NONCE = bytes([0x66]) * 16
 # The fixed test key of every IDENTIFY vector (Ed25519 signatures are deterministic).
 IDENTIFY_SEED = bytes([0x11]) * 32
 DEFAULT_BINDING = bytes([0x42]) * 32
@@ -165,7 +166,7 @@ COMMAND_FIELDS = {
     "mesh_call": (["peer_id", "peer_key", "payload"], []),
     "tool_call": (["name", "args"], ["trace"]),
     "capability_query": (["selector"], []),
-    "delete_resource": (["hash", "owner", "proof"], []),
+    "delete_resource": (["hash", "owner", "nonce", "proof"], []),
     "delete_knowledge": (["key"], []),
 }
 
@@ -176,7 +177,7 @@ BYTE_FIELDS = {
     "fetch_name": {"if_none_match": 32},
     "read_resource": {"hash": 32},
     "mesh_call": {"peer_key": 32},
-    "delete_resource": {"hash": 32, "owner": 32, "proof": 64},
+    "delete_resource": {"hash": 32, "owner": 32, "nonce": 16, "proof": 64},
 }
 TEXT_FIELDS = {"delete_knowledge": ["key"]}
 
@@ -1183,9 +1184,9 @@ CONVENTIONS = [
     "not a name resolution a decoder accepts). Entries of a succession log are checked for shape only: their signatures are not part of the wire layer.",
     "ed25519_strict: 'public', 'message' and 'signature' (hex) with the verdict of plain RFC 8032 verification ('plain') and of verify_strict ('strict'); "
     "a conforming server uses the strict one (section 6.6).",
-    "delete_proofs: the proof of a delete_resource request (section 12.2). 'owner', 'hash', 'binding' (the connection's HELLO_ACK binding) and 'proof' are hex; "
-    "'expect' is 'valid' when strict Ed25519 verification of the message \"spine-wire-delete-resource-v1\" 00 || hash || binding under 'owner' accepts, else 'invalid'. "
-    "A valid vector also gives the test 'seed' (signatures are deterministic) and the signed 'message'. The daemon's order is: verify the proof first (a failure is delete_refused), then look the blob up under 'owner'.",
+    "delete_proofs: the proof of a delete_resource request (section 12.2). 'owner', 'hash', 'binding' (the connection's HELLO_ACK binding), 'nonce' (16 bytes, carried by the command) and 'proof' are hex; "
+    "'expect' is 'valid' when strict Ed25519 verification of the message \"spine-wire-delete-resource-v2\" 00 || hash || binding || owner || nonce under 'owner' accepts, else 'invalid'. "
+    "A valid vector also gives the test 'seed' (signatures are deterministic) and the signed 'message'. The daemon's order is: verify the proof first (a failure is delete_refused), then refuse an (owner, nonce) pair already used on the connection (delete_refused; at most 1024 pairs are remembered per connection, more is delete_refused), then look the blob up under 'owner'.",
     "invalid_commands: REQUEST bodies ('body_hex', described by 'body') that a daemon answers with the error code 'code' (invalid_request or unknown_command, sections 7.4, 12.1, 12.2).",
     "delete_results: the ok value of a delete reply (section 12.4), 'body_hex' described by 'body', for the command named in 'command'. 'expect' is 'ok' or 'invalid' (a closed map {deleted}: a boolean for delete_resource, an unsigned integer for delete_knowledge).",
     "auth_requests: AUTH_REQUEST bodies (section 8.5), 'body_hex' described by 'body'. 'expect' is 'ok' or the answer code (invalid_request or unknown_command). "
@@ -1642,11 +1643,15 @@ def make_valid_frames():
     add("request_capability_query_unit_selector", "REQUEST", 12, command("capability_query", {"selector": "all"}), "command")
     add("request_capability_query_exact", "REQUEST", 13, command("capability_query", {"selector": {"exact": "spine:cap/x"}}), "command")
     add("request_delete_resource", "REQUEST", 17,
-        command("delete_resource", {"hash": b"\x11" * 32, "owner": b"\x22" * 32, "proof": b"\x33" * 64}), "command",
-        note="three byte strings of 32, 32 and 64 bytes (section 12.2); the proof here is filler")
+        command("delete_resource", {"hash": b"\x11" * 32, "owner": b"\x22" * 32, "nonce": b"\x44" * 16,
+                                    "proof": b"\x33" * 64}), "command",
+        note="four byte strings of 32, 32, 16 and 64 bytes (section 12.2); the proof here is filler")
     add("request_delete_resource_signed", "REQUEST", 18,
         command("delete_resource", {"hash": DELETE_HASH, "owner": names_v1.ed25519_public(DELETE_SEED),
-                                    "proof": names_v1.ed25519_sign(DELETE_SEED, delete_message(DELETE_HASH, DEFAULT_BINDING))}),
+                                    "nonce": DELETE_NONCE,
+                                    "proof": names_v1.ed25519_sign(DELETE_SEED, delete_message(
+                                        DELETE_HASH, DEFAULT_BINDING, names_v1.ed25519_public(DELETE_SEED),
+                                        DELETE_NONCE))}),
         "command", note="the proof of the first valid vector of delete_proofs, on the connection whose binding is 42 repeated")
     add("request_delete_knowledge", "REQUEST", 19, command("delete_knowledge", {"key": "k"}), "command",
         note="one text field (section 12.2)")
@@ -2284,18 +2289,21 @@ def make_identify():
 DELETE_HASH = bytes(range(32))
 
 
-def delete_message(hash_, binding):
+def delete_message(hash_, binding, owner, nonce):
     """The message a delete_resource proof signs (section 12.2):
-    "spine-wire-delete-resource-v1" 00 || hash (32) || binding (32)."""
-    if len(hash_) != 32 or len(binding) != 32:
-        raise ValueError("the hash and the binding are 32 bytes each")
-    return DELETE_RESOURCE_DOMAIN + bytes(hash_) + bytes(binding)
+    "spine-wire-delete-resource-v2" 00 || hash (32) || binding (32) || owner (32) || nonce (16)."""
+    if len(hash_) != 32 or len(binding) != 32 or len(owner) != 32 or len(nonce) != 16:
+        raise ValueError("the hash, the binding and the owner are 32 bytes each, the nonce 16")
+    return DELETE_RESOURCE_DOMAIN + bytes(hash_) + bytes(binding) + bytes(owner) + bytes(nonce)
 
 
-def delete_proof_valid(owner, hash_, binding, proof):
+def delete_proof_valid(owner, hash_, binding, nonce, proof):
     """What the daemon does first with a delete_resource request: strict
-    Ed25519 verification of the message against the `owner` the request names."""
-    return names_v1.ed25519_verify(bytes(owner), delete_message(hash_, binding), bytes(proof), strict=True)
+    Ed25519 verification of the message against the `owner` the request names.
+    Whether the (owner, nonce) pair is new on the connection is the next check
+    and is not part of these vectors' verdicts."""
+    return names_v1.ed25519_verify(bytes(owner), delete_message(hash_, binding, owner, nonce), bytes(proof),
+                                   strict=True)
 
 
 def make_delete_proofs():
@@ -2308,31 +2316,43 @@ def make_delete_proofs():
     binding = DEFAULT_BINDING
     other_binding = bytes([0x43]) * 32
     hash_ = DELETE_HASH
-    good = names_v1.ed25519_sign(seed, delete_message(hash_, binding))
+    nonce = DELETE_NONCE
+    other_nonce = bytes([0x67]) * 16
+    good = names_v1.ed25519_sign(seed, delete_message(hash_, binding, owner, nonce))
 
-    def add(name, owner_key, hash_value, binding_value, proof, expect, note, seed_value=None):
+    def add(name, owner_key, hash_value, binding_value, proof, expect, note, seed_value=None, nonce_value=nonce):
         v = {"name": name, "owner": owner_key.hex(), "hash": hash_value.hex(), "binding": binding_value.hex(),
-             "proof": proof.hex(), "expect": expect, "note": note}
+             "nonce": nonce_value.hex(), "proof": proof.hex(), "expect": expect, "note": note}
         if expect == "valid":
             v["seed"] = seed_value.hex()
-            v["message"] = delete_message(hash_value, binding_value).hex()
+            v["message"] = delete_message(hash_value, binding_value, owner_key, nonce_value).hex()
         out.append(v)
 
     add("valid", owner, hash_, binding, good, "valid",
-        "the signature by the owner over the domain, the hash and the connection's binding (section 12.2)", seed)
+        "the signature by the owner over the domain, the hash, the connection's binding, the owner's own key and the nonce (section 12.2)", seed)
     add("valid_another_blob_and_connection", owner, bytes([0xaa]) * 32, other_binding,
-        names_v1.ed25519_sign(seed, delete_message(bytes([0xaa]) * 32, other_binding)), "valid",
+        names_v1.ed25519_sign(seed, delete_message(bytes([0xaa]) * 32, other_binding, owner, nonce)), "valid",
         "another hash and another binding sign another message", seed)
-    add("valid_another_owner", other_owner, hash_, binding, names_v1.ed25519_sign(other_seed, delete_message(hash_, binding)),
+    add("valid_another_nonce", owner, hash_, binding,
+        names_v1.ed25519_sign(seed, delete_message(hash_, binding, owner, other_nonce)), "valid",
+        "another nonce signs another message; the node refuses a second use of a nonce on one connection, which is its check and not the signature's", seed, other_nonce)
+    add("valid_another_owner", other_owner, hash_, binding,
+        names_v1.ed25519_sign(other_seed, delete_message(hash_, binding, other_owner, nonce)),
         "valid", "the check is against the owner the request names; whether that key owns the blob is the next step", other_seed)
     add("invalid_proof_for_another_connection", owner, hash_, binding,
-        names_v1.ed25519_sign(seed, delete_message(hash_, other_binding)), "invalid",
+        names_v1.ed25519_sign(seed, delete_message(hash_, other_binding, owner, nonce)), "invalid",
         "signed for a connection with another binding: a captured proof does not verify elsewhere (section 12.2)")
     add("invalid_proof_for_another_hash", owner, hash_, binding,
-        names_v1.ed25519_sign(seed, delete_message(bytes([0xbb]) * 32, binding)), "invalid",
+        names_v1.ed25519_sign(seed, delete_message(bytes([0xbb]) * 32, binding, owner, nonce)), "invalid",
         "the signature covers the hash")
+    add("invalid_proof_for_another_nonce", owner, hash_, binding,
+        names_v1.ed25519_sign(seed, delete_message(hash_, binding, owner, other_nonce)), "invalid",
+        "the signature covers the nonce the command carries (here the command carries another)")
+    add("invalid_message_names_another_owner", owner, hash_, binding,
+        names_v1.ed25519_sign(seed, delete_message(hash_, binding, other_owner, nonce)), "invalid",
+        "the signature covers the owner's key: a message that names another owner does not verify for this one")
     add("invalid_signed_by_another_key", owner, hash_, binding,
-        names_v1.ed25519_sign(other_seed, delete_message(hash_, binding)), "invalid",
+        names_v1.ed25519_sign(other_seed, delete_message(hash_, binding, owner, nonce)), "invalid",
         "a proof by another key for the owner the request names")
     add("invalid_owner_is_another_key", other_owner, hash_, binding, good, "invalid",
         "the proof verifies only under the key that made it")
@@ -2351,12 +2371,16 @@ def make_delete_proofs():
     add("invalid_all_zero_owner_and_proof", bytes(32), hash_, binding, bytes(64), "invalid",
         "the key of an ownerless blob is all zeros: no proof can be made for it, so such a blob cannot be deleted through the wire")
     add("invalid_signed_with_the_identify_domain", owner, hash_, binding,
-        names_v1.ed25519_sign(seed, IDENTIFY_DOMAIN + hash_ + binding), "invalid",
+        names_v1.ed25519_sign(seed, IDENTIFY_DOMAIN + hash_ + binding + owner + nonce), "invalid",
         "the domain string is unique to this message: a signature over another domain does not verify")
     add("invalid_message_without_the_domain", owner, hash_, binding,
-        names_v1.ed25519_sign(seed, hash_ + binding), "invalid", "the domain is part of the message")
+        names_v1.ed25519_sign(seed, hash_ + binding + owner + nonce), "invalid", "the domain is part of the message")
     add("invalid_hash_and_binding_swapped", owner, hash_, binding,
-        names_v1.ed25519_sign(seed, DELETE_RESOURCE_DOMAIN + binding + hash_), "invalid", "the layout is hash then binding")
+        names_v1.ed25519_sign(seed, DELETE_RESOURCE_DOMAIN + binding + hash_ + owner + nonce), "invalid",
+        "the layout is hash then binding then owner then nonce")
+    add("invalid_the_v1_layout", owner, hash_, binding,
+        names_v1.ed25519_sign(seed, b"spine-wire-delete-resource-v1\x00" + hash_ + binding), "invalid",
+        "the first layout (no owner, no nonce) is not accepted")
     return out
 
 
@@ -2373,7 +2397,7 @@ def make_invalid_commands():
             v["note"] = note
         out.append(v)
 
-    good = {"hash": b"\x11" * 32, "owner": key32, "proof": key64}
+    good = {"hash": b"\x11" * 32, "owner": key32, "nonce": b"\x44" * 16, "proof": key64}
 
     def with_(**changes):
         fields = dict(good)
@@ -2387,17 +2411,20 @@ def make_invalid_commands():
     add("delete_resource_owner_64_bytes", with_(owner=b"\x22" * 64), "invalid_request", wrong)
     add("delete_resource_proof_63_bytes", with_(proof=b"\x33" * 63), "invalid_request", wrong)
     add("delete_resource_proof_65_bytes", with_(proof=b"\x33" * 65), "invalid_request", wrong)
+    add("delete_resource_nonce_15_bytes", with_(nonce=b"\x44" * 15), "invalid_request", wrong)
+    add("delete_resource_nonce_17_bytes", with_(nonce=b"\x44" * 17), "invalid_request", wrong)
+    add("delete_resource_nonce_is_text", with_(nonce="44" * 16), "invalid_request", "a byte string is not text")
     add("delete_resource_proof_32_bytes", with_(proof=key32), "invalid_request", "a 32-byte value where the proof is 64")
     add("delete_resource_proof_empty", with_(proof=b""), "invalid_request", wrong)
     add("delete_resource_hash_is_text", with_(hash="11" * 32), "invalid_request", "a byte string is not text")
     add("delete_resource_proof_is_64_ints", with_(proof=[3] * 64), "invalid_request",
         "a byte string is never an array of integers (section 5 rule 7)")
     add("delete_resource_proof_is_null", with_(proof=None), "invalid_request", "a required field is not optional")
-    for missing in ("hash", "owner", "proof"):
+    for missing in ("hash", "owner", "nonce", "proof"):
         fields = dict(good)
         del fields[missing]
         add("delete_resource_without_%s" % missing, {"delete_resource": fields}, "invalid_request",
-            "all three fields are required (section 12.2)")
+            "all four fields are required (section 12.2)")
     add("delete_resource_extra_field", with_(extra=1), "invalid_request", "a command's fields are a closed map (section 5 rule 8)")
     add("delete_resource_bare_name", "delete_resource", "invalid_request", "a command with fields is not a bare name (section 12.1)")
     add("delete_resource_fields_not_a_map", {"delete_resource": [b"\x11" * 32]}, "invalid_request")
@@ -2527,7 +2554,8 @@ def make_auth_requests():
         "the command is judged as a REQUEST body is (section 8.5)")
     add("command_is_an_integer", {"auth": good_auth, "command": 7}, "invalid_request")
     add("command_delete_resource_short_hash",
-        {"auth": good_auth, "command": {"delete_resource": {"hash": b"\x11" * 31, "owner": b"\x22" * 32, "proof": b"\x33" * 64}}},
+        {"auth": good_auth, "command": {"delete_resource": {"hash": b"\x11" * 31, "owner": b"\x22" * 32,
+                                                                    "nonce": b"\x44" * 16, "proof": b"\x33" * 64}}},
         "invalid_request", "a byte field of the wrong length (section 12.2)")
     add("unknown_command", {"auth": good_auth, "command": "delete_everything"}, "unknown_command",
         "a command outside the 21 is unknown_command, as for a REQUEST (section 7.4)")
@@ -3017,17 +3045,17 @@ def check_name_result(v):
 
 
 def check_delete_proof(v):
-    owner, hash_, binding, proof = (bytes.fromhex(v[k]) for k in ("owner", "hash", "binding", "proof"))
-    verdict = "valid" if delete_proof_valid(owner, hash_, binding, proof) else "invalid"
+    owner, hash_, binding, nonce, proof = (bytes.fromhex(v[k]) for k in ("owner", "hash", "binding", "nonce", "proof"))
+    verdict = "valid" if delete_proof_valid(owner, hash_, binding, nonce, proof) else "invalid"
     if verdict != v["expect"]:
         return "judged %s, expected %s" % (verdict, v["expect"])
     if verdict == "valid":
         seed = bytes.fromhex(v["seed"])
-        message = delete_message(hash_, binding)
+        message = delete_message(hash_, binding, owner, nonce)
         if message.hex() != v["message"]:
             return "message is %s, not the stored one" % message.hex()[:80]
-        if not message.startswith(DELETE_RESOURCE_DOMAIN) or len(message) != 30 + 32 + 32:
-            return "the message is not domain || hash || binding"
+        if not message.startswith(DELETE_RESOURCE_DOMAIN) or len(message) != 30 + 32 + 32 + 32 + 16:
+            return "the message is not domain || hash || binding || owner || nonce"
         if names_v1.ed25519_public(seed) != owner:
             return "owner differs from the key of the seed"
         if names_v1.ed25519_sign(seed, message) != proof:

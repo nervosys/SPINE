@@ -875,6 +875,10 @@ fn the_ledger_behaves_as_the_vectors_state() {
             number(q, "grant_count"),
             "{w}: grant count"
         );
-        assert_eq!(ledger.low_water(), number(q, "floor"), "{w}: low-water mark");
+        assert_eq!(
+            ledger.low_water(),
+            number(q, "floor"),
+            "{w}: low-water mark"
+        );
     }
 }

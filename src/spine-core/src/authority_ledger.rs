@@ -1014,7 +1014,8 @@ mod tests {
     }
 
     #[test]
-    fn the_low_water_mark_is_durable_and_a_replay_after_a_clock_step_back_is_refused_across_a_reload() {
+    fn the_low_water_mark_is_durable_and_a_replay_after_a_clock_step_back_is_refused_across_a_reload(
+    ) {
         let backend = Arc::new(FlakyBackend::new());
         let mut ledger = open_on(&backend, 1_000);
         ledger

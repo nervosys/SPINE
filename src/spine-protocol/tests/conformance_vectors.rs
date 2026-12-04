@@ -601,25 +601,26 @@ fn check_delete_proof(v: &Value) -> Result<(), String> {
     let owner: [u8; 32] = fixed_bytes(v, "owner")?;
     let hash: [u8; 32] = fixed_bytes(v, "hash")?;
     let binding: [u8; 32] = fixed_bytes(v, "binding")?;
+    let nonce: [u8; 16] = fixed_bytes(v, "nonce")?;
     let proof: [u8; 64] = fixed_bytes(v, "proof")?;
     let want = match text(v, "expect")? {
         "valid" => true,
         "invalid" => false,
         other => return Err(format!("unknown expected verdict {other:?}")),
     };
-    let got = resource::verify_delete_proof(&owner, &hash, &binding, &proof);
+    let got = resource::verify_delete_proof(&owner, &hash, &binding, &nonce, &proof);
     if got != want {
         return Err(format!("verify_delete_proof gave {got}, want {want}"));
     }
     if want {
-        let message = resource::delete_resource_message(&hash, &binding);
+        let message = resource::delete_resource_message(&hash, &binding, &owner, &nonce);
         same_bytes("signed message", &message, &unhex(text(v, "message")?)?)?;
         let seed: [u8; 32] = fixed_bytes(v, "seed")?;
         let signing = SigningKey::from_bytes(&seed);
         if signing.verifying_key().to_bytes() != owner {
             return Err("owner is not the key of the seed".to_string());
         }
-        let again = resource::sign_delete_proof(&signing, &hash, &binding);
+        let again = resource::sign_delete_proof(&signing, &hash, &binding, &nonce);
         same_bytes("proof signed by the seed", &again, &proof)?;
     }
     Ok(())

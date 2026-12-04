@@ -392,7 +392,10 @@ fn a_replay_after_a_backward_clock_step_is_refused_not_accepted() {
 
     // The clock steps back to the invocation's own time and the same bytes
     // arrive again: inside the freshness window, nonce forgotten.
-    assert_eq!(accept(&mut w, 1, &ledger), Err(Denial::InvocationBelowFloor));
+    assert_eq!(
+        accept(&mut w, 1, &ledger),
+        Err(Denial::InvocationBelowFloor)
+    );
 }
 
 #[test]
