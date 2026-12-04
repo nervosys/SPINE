@@ -237,7 +237,7 @@ def verify_cached(public, msg, sig):
 # ---------------------------------------------------------------------------
 
 GRANT_DOMAIN = b"spine-authority-grant-v1\x00"
-GRANT_ID_DOMAIN = b"spine-authority-grant-id-v1\x00"
+GRANT_ID_DOMAIN = b"spine-authority-grant-id-v2\x00"
 INVOCATION_DOMAIN = b"spine-authority-invocation-v1\x00"
 GRANT_VERSION = 1
 INVOCATION_VERSION = 1
@@ -245,11 +245,11 @@ REVOCATION_VERSION = 1
 FEED_HEAD_VERSION = 1
 RECEIPT_VERSION = 1
 REVOCATION_DOMAIN = b"spine-authority-revocation-v1\x00"
-REVOCATION_ID_DOMAIN = b"spine-authority-revocation-id-v1\x00"
+REVOCATION_ID_DOMAIN = b"spine-authority-revocation-id-v2\x00"
 FEED_HEAD_DOMAIN = b"spine-authority-feed-head-v1\x00"
 FEED_DIGEST_DOMAIN = b"spine-authority-feed-digest-v1\x00"
 RECEIPT_DOMAIN = b"spine-authority-receipt-v1\x00"
-INVOCATION_ID_DOMAIN = b"spine-authority-invocation-id-v1\x00"
+INVOCATION_ID_DOMAIN = b"spine-authority-invocation-id-v2\x00"
 MAX_REVOCATION_BYTES = 512
 MAX_FEED_HEAD_BYTES = 512
 MAX_RECEIPT_BYTES = 512
@@ -653,8 +653,13 @@ def decode_invocation(data):
     return i
 
 
+def body_id(domain, encoded):
+    """An id covers the canonical encoding of the body only, never the signature."""
+    return hashlib.sha256(domain + encode(cbor_decode(encoded)["body"])).digest()
+
+
 def grant_id(encoded):
-    return hashlib.sha256(GRANT_ID_DOMAIN + encoded).digest()
+    return body_id(GRANT_ID_DOMAIN, encoded)
 
 
 # ---------------------------------------------------------------------------
@@ -924,11 +929,11 @@ def decode_receipt(data):
 
 
 def revocation_id(encoded):
-    return hashlib.sha256(REVOCATION_ID_DOMAIN + encoded).digest()
+    return body_id(REVOCATION_ID_DOMAIN, encoded)
 
 
 def invocation_id(encoded):
-    return hashlib.sha256(INVOCATION_ID_DOMAIN + encoded).digest()
+    return body_id(INVOCATION_ID_DOMAIN, encoded)
 
 
 def feed_digest(ids):

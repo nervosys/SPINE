@@ -24,8 +24,8 @@ it, and it has had no external review.
 Deterministic CBOR from `spine-cbor`. Keys, hashes, ids, nonces and signatures
 are byte strings. Signed bytes are `"spine-authority-grant-v1\0"` followed by
 the CBOR of the body; the grant id is SHA-256 over
-`"spine-authority-grant-id-v1\0"` and the whole encoded grant
-(`{"body", "sig"}`). Invocations use `"spine-authority-invocation-v1\0"`.
+`"spine-authority-grant-id-v2\0"` and the CBOR of the body alone (the
+signature is not covered). Invocations use `"spine-authority-invocation-v1\0"`.
 Decoding rejects non-deterministic input, unknown or missing fields, wrong
 types and lengths, and anything that does not re-encode to the same bytes.
 
@@ -48,9 +48,10 @@ in NUL.
 | `FeedHead` | `spine-authority-feed-head-v1` | `v`, `publisher` (bytes 32), `seq`, `as_of`, `count` (uint), `digest` (bytes 32) |
 | `Receipt` | `spine-authority-receipt-v1` | `v`, `recipient`, `invocation`, `leaf`, `allowed` (bool), `effect` (text or null), `step` (uint or null), `calls`, `cost`, `bytes`, `result` (bytes 32), `time` |
 
-Ids: a revocation's id is SHA-256 over `spine-authority-revocation-id-v1` and
-its encoding; an invocation's id (`Invocation::id`, cited by receipts) over
-`spine-authority-invocation-id-v1` and its encoding. A head's digest is SHA-256
+Ids cover the body, never the signature: a revocation's id is SHA-256 over
+`spine-authority-revocation-id-v2` and the CBOR of its body; an invocation's id
+(`Invocation::id`, cited by receipts) over `spine-authority-invocation-id-v2`
+and the CBOR of its body. A head's digest is SHA-256
 over `spine-authority-feed-digest-v1` and the sorted revocation ids.
 
 * **Who may revoke.** The issuer of the grant, or of any grant above it in the

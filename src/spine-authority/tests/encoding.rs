@@ -70,10 +70,10 @@ fn signed_bytes_are_the_domain_then_the_cbor_of_the_body() {
 }
 
 #[test]
-fn the_id_is_sha256_over_its_domain_and_the_whole_encoding() {
+fn the_id_is_sha256_over_its_domain_and_the_body_encoding() {
     let g = leaf();
-    let encoded = g.encode().unwrap();
-    assert_eq!(GRANT_ID_DOMAIN, b"spine-authority-grant-id-v1\0");
+    let encoded = spine_cbor::to_vec(&g.body).unwrap();
+    assert_eq!(GRANT_ID_DOMAIN, b"spine-authority-grant-id-v2\0");
     let mut h = Sha256::new();
     h.update(GRANT_ID_DOMAIN);
     h.update(encoded.as_slice());
@@ -81,6 +81,13 @@ fn the_id_is_sha256_over_its_domain_and_the_whole_encoding() {
     assert_eq!(g.id().unwrap(), expected);
     // Domain separation: not the plain hash.
     let plain: [u8; 32] = Sha256::digest(encoded.as_slice()).into();
+    // The signature is not covered: a copy with other signature bytes (a
+    // second signature over the same body) has the same id.
+    let mut other = g.clone();
+    other.signature[0] ^= 0xff;
+    other.signature[63] ^= 0x01;
+    assert_ne!(other.signature, g.signature);
+    assert_eq!(other.id().unwrap(), g.id().unwrap());
     assert_ne!(g.id().unwrap(), plain);
     // Three different domains.
     assert_ne!(GRANT_DOMAIN, GRANT_ID_DOMAIN);

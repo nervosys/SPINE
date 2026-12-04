@@ -10,7 +10,8 @@
 //! deterministic CBOR, a map with text keys, byte strings for keys, ids and
 //! signatures. The signed bytes are [`REVOCATION_DOMAIN`] followed by the CBOR
 //! of the body. The id of a revocation ([`Revocation::id`]) is SHA-256 over
-//! [`REVOCATION_ID_DOMAIN`] and the whole encoding.
+//! [`REVOCATION_ID_DOMAIN`] and the CBOR of the body; the signature is not
+//! covered.
 //!
 //! | Key | CBOR type | Meaning |
 //! | --- | --- | --- |
@@ -75,7 +76,7 @@ pub const FEED_HEAD_VERSION: u64 = 1;
 pub const REVOCATION_DOMAIN: &[u8] = b"spine-authority-revocation-v1\0";
 
 /// Prefix of the hash that is a revocation's id.
-pub const REVOCATION_ID_DOMAIN: &[u8] = b"spine-authority-revocation-id-v1\0";
+pub const REVOCATION_ID_DOMAIN: &[u8] = b"spine-authority-revocation-id-v2\0";
 
 /// Prefix of the signed bytes of a feed head.
 pub const FEED_HEAD_DOMAIN: &[u8] = b"spine-authority-feed-head-v1\0";
@@ -176,9 +177,9 @@ impl Revocation {
     }
 
     /// The id of the record: SHA-256 over [`REVOCATION_ID_DOMAIN`] and the
-    /// encoding.
+    /// CBOR of the body. The signature is not covered.
     pub fn id(&self) -> Result<RevocationId, CborError> {
-        let encoded = self.encode()?;
+        let encoded = spine_cbor::to_vec(&self.body)?;
         let mut hasher = Sha256::new();
         hasher.update(REVOCATION_ID_DOMAIN);
         hasher.update(encoded.as_slice());

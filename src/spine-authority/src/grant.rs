@@ -12,8 +12,11 @@
 //! * The encoding of a whole grant is the CBOR of a map with two entries:
 //!   `body` (the body map) and `sig` (64 bytes).
 //! * The id of a grant ([`Grant::id`]) is SHA-256 over [`GRANT_ID_DOMAIN`]
-//!   followed by the whole encoding. It is the parent reference of a child and
-//!   the revocation handle.
+//!   followed by the CBOR of the body, that is, of the grant without its
+//!   signature. The signature is not part of the id: two signatures over one
+//!   body (a re-issue, a randomised signer) are one grant with one id, so
+//!   revoking the id revokes every copy. It is the parent reference of a child
+//!   and the revocation handle.
 //!
 //! # Body fields
 //!
@@ -52,7 +55,7 @@ pub const GRANT_VERSION: u64 = 1;
 pub const GRANT_DOMAIN: &[u8] = b"spine-authority-grant-v1\0";
 
 /// Prefix of the hash that is a grant's id.
-pub const GRANT_ID_DOMAIN: &[u8] = b"spine-authority-grant-id-v1\0";
+pub const GRANT_ID_DOMAIN: &[u8] = b"spine-authority-grant-id-v2\0";
 
 /// Most grants in a chain.
 pub const MAX_CHAIN_DEPTH: usize = 8;
@@ -511,9 +514,10 @@ impl Grant {
         spine_cbor::to_vec(self)
     }
 
-    /// The id of the grant: SHA-256 over [`GRANT_ID_DOMAIN`] and the encoding.
+    /// The id of the grant: SHA-256 over [`GRANT_ID_DOMAIN`] and the CBOR of
+    /// the body. The signature is not covered.
     pub fn id(&self) -> Result<GrantId, CborError> {
-        let encoded = self.encode()?;
+        let encoded = spine_cbor::to_vec(&self.body)?;
         let mut hasher = Sha256::new();
         hasher.update(GRANT_ID_DOMAIN);
         hasher.update(encoded.as_slice());

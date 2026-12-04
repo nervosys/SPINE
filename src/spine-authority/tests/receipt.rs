@@ -81,9 +81,13 @@ fn the_invocation_id_is_a_domain_separated_hash_of_the_signed_invocation() {
     let f = fixture();
     let mut hasher = Sha256::new();
     hasher.update(INVOCATION_ID_DOMAIN);
-    hasher.update(f.inv.encode().unwrap().as_slice());
+    hasher.update(spine_cbor::to_vec(&f.inv.body).unwrap().as_slice());
     let expected: [u8; 32] = hasher.finalize().into();
     assert_eq!(f.inv.id().unwrap(), expected);
+    // The signature is not covered.
+    let mut resigned = f.inv.clone();
+    resigned.signature[0] ^= 0xff;
+    assert_eq!(resigned.id().unwrap(), f.inv.id().unwrap());
 }
 
 #[test]

@@ -138,7 +138,7 @@ Domain `spine-authority-revocation-v1`. Maximum encoded size 512 bytes.
 | `revoked_at` | unsigned integer | When the statement was made, Unix seconds. |
 | `nonce` | byte string, 16 | Makes otherwise identical records distinct. |
 
-The id of a record is SHA-256 over `spine-authority-revocation-id-v1` (with its NUL) and the whole encoded record.
+The id of a record is SHA-256 over `spine-authority-revocation-id-v2` (with its NUL) and the canonical encoding of `body`; the signature is not covered (P55).
 
 **Who may revoke, and how a verifier checks it.** The issuer of the revoked grant, or the issuer of any grant above it in the chain (the root's issuer may revoke any grant below the root). The record carries no chain, so the right is checked at step 8 against the chain being verified: a record counts for that chain only if the revoked grant is in the chain and the revoker is the `iss` of that grant or of a grant earlier in the chain. A record whose revoker issued nothing at or above the revoked grant in the presented chain is ignored for that chain. Because step 8 asks about every grant of the chain, revoking a grant revokes everything delegated from it. A revocation is permanent; there is no record that undoes one.
 
@@ -178,7 +178,7 @@ Domain `spine-authority-receipt-v1`. Maximum encoded size 512 bytes. Signed by t
 | --- | --- | --- |
 | `v` | unsigned integer | Format version, 1. |
 | `recipient` | byte string, 32 | The signer, the party that performed the invocation. |
-| `invocation` | byte string, 32 | SHA-256 over `spine-authority-invocation-id-v1` (with its NUL) and the whole encoded signed invocation. |
+| `invocation` | byte string, 32 | SHA-256 over `spine-authority-invocation-id-v2` (with its NUL) and the canonical encoding of the invocation's `body`; the signature is not covered (P55). |
 | `leaf` | byte string, 32 | Id of the last grant, as the invocation cites it. |
 | `allowed` | boolean | Whether the invocation was allowed and performed. |
 | `effect` | text or null | The effect class performed; null when denied. |
@@ -406,7 +406,7 @@ The pure core of this layer is implemented in `src/spine-authority` (grant and i
 | P12 (Q5) | `calls` counts one per invocation; `cost` and `bytes` are the amounts the invocation declares; `rate` is calls per rolling 60 seconds. All are charged against every grant of the chain. `Some(0)` is a real limit. A grant without limits does not consult the ledger. | `cost` has no unit until layer 5 defines declared cost. Charging only the leaf would let a delegate exceed its delegator by splitting. |
 | P13 | Verification is read-only. The caller records the nonce and charges (`Decision`) in the same atomic step that performs the operation. | A ledger that charges inside `verify` hides the atomicity requirement but forces a mutable, I/O-capable parameter into a pure function. |
 | P14 | The invocation's `effect` is the class the invoker declares; the verifier does not know the true class of an operation. | A layer-5 registry from operation to effect class would let step 10 compare a computed class. |
-| P15 | A grant id is SHA-256 over a domain and the whole signed encoding including the signature. | The draft says "hash of its signed bytes" without saying whether the signature is included. With deterministic Ed25519 the two coincide in practice. |
+| P15 | Superseded by P55 (stage 6). A grant id was SHA-256 over a domain and the whole signed encoding including the signature. | The draft says "hash of its signed bytes" without saying whether the signature is included. It was assumed that with deterministic Ed25519 the two coincide; they do not once an issuer signs the same body twice with a randomised signer, or a body is re-issued by a different signing implementation. |
 | P16 | `session` is an opaque 32-byte value supplied by the verifier and signed in the invocation. | Layer 1 may define a handshake hash or channel id; the field type may change. |
 | P17 | A refusal is one of several variants per step (`Denial::step` gives the step number alone, as the draft says). | Reporting only the step follows the draft sentence literally and loses information a caller may want. |
 | P18 | `delegable` is a `u32`, strictly lower per link; a chain has at most 8 grants and an encoded grant at most 4096 bytes. | Different caps change constants only. Larger post-quantum signatures (Q4) would not fit the grant bound. |
@@ -446,6 +446,8 @@ The pure core of this layer is implemented in `src/spine-authority` (grant and i
 | P52 | The authority log is limited to 20 lines a second, with a suppressed counter. | One line per refused request lets a flood fill the disk; dropping logs entirely hides refusals (the counters stay exact). |
 | P53 | The gateway does not use `required`. | Giving the gateway a chain makes it the holder of ambient authority for every caller; passing callers' chains through needs a gateway protocol change. |
 | P54 | The default mode stays `off`. Recommendation, not done: make `audit` the default in the next minor release, and require `required` (or an explicit `off`) for a non-loopback `host` after one release of field use. | Changing the default changes what every existing deployment does on upgrade; the owner decides. |
+
+| P55 | Ids do not cover the signature (stage 6). A grant id is SHA-256 over `spine-authority-grant-id-v2` (with its NUL) and the canonical encoding of the grant's `body`. A revocation id and an invocation id are the same over `spine-authority-revocation-id-v2` and `spine-authority-invocation-id-v2`. The v1 domains are removed, not accepted. | With the signature inside the id (P15), an issuer who signed one body twice held two ids for one grant: revoking one left the other valid, and a `parent` link named only one of them. The 16-byte `nonce` of the body keeps distinct grants distinct, so nothing is lost. Provisional: the owner's to overturn. |
 
 Open questions touched (none is resolved): 1 (P8, P19 to P23, P35), 4 (P18 and P27, bounds assume 64-byte signatures), 5 (P12, P26), 6 (P6), 7 (P7, P22, P26, P36). Question 3 (privacy) is touched by P10 and P24. Question 2 (confused deputy) is not touched. P28 to P44 are the choices of the node enforcement component and its durable ledger and are no more settled than the rest.
 

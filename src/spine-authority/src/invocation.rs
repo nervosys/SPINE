@@ -37,7 +37,7 @@ pub const INVOCATION_VERSION: u64 = 1;
 pub const INVOCATION_DOMAIN: &[u8] = b"spine-authority-invocation-v1\0";
 
 /// Prefix of the hash that is an invocation's id.
-pub const INVOCATION_ID_DOMAIN: &[u8] = b"spine-authority-invocation-id-v1\0";
+pub const INVOCATION_ID_DOMAIN: &[u8] = b"spine-authority-invocation-id-v2\0";
 
 /// The id of an invocation: see [`Invocation::id`].
 pub type InvocationId = [u8; 32];
@@ -126,10 +126,10 @@ impl Invocation {
     }
 
     /// The id of the invocation: SHA-256 over [`INVOCATION_ID_DOMAIN`] and the
-    /// encoding of the whole signed invocation (the same convention as
+    /// CBOR of the body; the signature is not covered (the same convention as
     /// [`crate::Grant::id`]). Receipts cite it.
     pub fn id(&self) -> Result<InvocationId, CborError> {
-        let encoded = self.encode()?;
+        let encoded = spine_cbor::to_vec(&self.body)?;
         let mut hasher = Sha256::new();
         hasher.update(INVOCATION_ID_DOMAIN);
         hasher.update(encoded.as_slice());

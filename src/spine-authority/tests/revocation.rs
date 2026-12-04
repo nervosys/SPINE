@@ -103,9 +103,32 @@ fn a_revocation_round_trips_and_has_the_documented_domains() {
 
     let mut hasher = Sha256::new();
     hasher.update(REVOCATION_ID_DOMAIN);
-    hasher.update(bytes.as_slice());
+    hasher.update(spine_cbor::to_vec(&r.body).unwrap().as_slice());
     let expected: [u8; 32] = hasher.finalize().into();
     assert_eq!(r.id().unwrap(), expected);
+    // The signature is not covered.
+    let mut other = r.clone();
+    other.signature[0] ^= 0xff;
+    assert_eq!(other.id().unwrap(), r.id().unwrap());
+}
+
+#[test]
+fn a_revocation_of_an_id_refuses_every_signed_copy_of_the_grant() {
+    let w = World::new();
+    let grants = w.grants();
+    // A second signature over the very same body: the stored signature bytes
+    // differ, the grant is the same grant.
+    let mut copy = grants.clone();
+    copy[1].signature[0] ^= 0xff;
+    assert_ne!(copy[1].signature, grants[1].signature);
+    assert_eq!(ids(&copy), ids(&grants));
+
+    let revoked_id = ids(&grants)[1];
+    let mut set = w.revocations();
+    set.revoke(revoked_id);
+    for chain in [&grants, &copy] {
+        assert!(set.chain_revoked(&Chain::new(chain.clone()), ids(chain).as_slice()));
+    }
 }
 
 #[test]
