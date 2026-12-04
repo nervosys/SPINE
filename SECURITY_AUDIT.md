@@ -58,7 +58,7 @@ All four earlier findings shared one shape (vetted primitives, standard composit
 
 ### 2.2 Stage 6 review
 
-Fixed in the stage 6 review (`docs/spec/00-wire-revision.md` section G; decisions P55 to P63 of `docs/spec/03-authority.md`, each provisional and the owner's to overturn). The author of the change could not build or run anything; the build and test suites have still to be run in CI.
+Fixed in the stage 6 review (`docs/spec/00-wire-revision.md` section G; decisions P55 to P63 of `docs/spec/03-authority.md`, each provisional and the owner's to overturn). The change passed the CI build and test suites on 2026-12-04; that is what those tests cover and not a proof.
 
 1. Grant and invocation ids cover the signed body, not the signature, so a re-encoded signature no longer gives a second id (P55).
 2. The nonce table's low-water mark only rises and is durable, so a restart cannot reopen the replay window (P56).

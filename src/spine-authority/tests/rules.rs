@@ -377,3 +377,44 @@ fn a_nonce_is_recorded_only_when_every_check_passed() {
     let mut room = MemoryLedger::new();
     assert_eq!(room.charge(&decision), Ok(()));
 }
+
+/// A bad signature leaves nothing behind. The nonce lookup runs before the
+/// invocation signature is checked (decision P63), which is safe only while
+/// that lookup is a read: an invocation with a fresh nonce and a signature
+/// that does not verify is refused, records no nonce and does not move the
+/// low-water mark, and the same nonce under a good signature is then accepted.
+#[test]
+fn a_bad_signature_records_no_nonce_and_moves_no_mark() {
+    let w = World::new();
+    let grants = w.grants();
+    let invoker = public(&w.keys[3]);
+    let mut body = w.inv.clone();
+    body.time = NOW;
+    body.exp = NOW + 60;
+    body.leaf = grants.last().unwrap().id().unwrap();
+    let good = Invocation::sign(&w.keys[3], body).unwrap();
+    let mut bad = good.clone();
+    bad.signature[0] ^= 1;
+
+    let roots = w.roots();
+    let c = ctx(&w, &roots);
+    let mut ledger = MemoryLedger::new();
+    let before = ledger.floor();
+    let check = |inv: &Invocation, ledger: &MemoryLedger| {
+        verify(
+            &Chain::new(grants.clone()),
+            inv,
+            &c,
+            &RevocationSet::current(NOW),
+            ledger,
+        )
+    };
+    assert_eq!(check(&bad, &ledger), Err(Denial::InvocationSignature));
+    assert!(!ledger.nonce_seen(&invoker, &w.inv.nonce));
+    assert_eq!(ledger.nonce_count(), 0);
+    assert_eq!(ledger.floor(), before);
+
+    let decision = check(&good, &ledger).unwrap();
+    ledger.charge(&decision).unwrap();
+    assert!(ledger.nonce_seen(&invoker, &w.inv.nonce));
+}

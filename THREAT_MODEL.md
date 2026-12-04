@@ -165,10 +165,10 @@ Each threat gives the asset, the adversary, what is enforced today and where, an
 
 ## Stage 6 review: fixed and remaining
 
-Fixed in the stage 6 review (`docs/spec/00-wire-revision.md` section G; decisions P55 to P63 of `docs/spec/03-authority.md`, each provisional and the owner's to overturn). The author of the change could not build or run anything; the build and test suites have still to be run in CI.
+Fixed in the stage 6 review (`docs/spec/00-wire-revision.md` section G; decisions P55 to P63 of `docs/spec/03-authority.md`, each provisional and the owner's to overturn). The change passed the CI build and test suites on 2026-12-04; that is what those tests cover and not a proof.
 
 1. Grant and invocation ids cover the signed body, not the signature, so a re-encoded signature no longer gives a second id (P55).
-2. The nonce table's low-water mark only rises and is durable, so a restart cannot reopen the replay window (P56).
+2. The nonce table's low-water mark only rises and is durable, so a restart cannot reopen the replay window (P56). The cost is availability: the mark follows the node's clock forward, so a clock stepped far ahead by mistake (a bad time source, a wrong hardware clock) leaves a mark in the future, and once the clock is corrected the node refuses every invocation until real time reaches the mark. Nothing caps how far the mark moves in one step and there is no operator command to lower it; lowering it by hand means deleting the ledger's mark, which gives up the replay protection for invocations made before the deletion. Both are open.
 3. An invocation carries `exp`; the client dates it from its own clock and the verifier bounds skew and lifetime (P57).
 4. Invocation and grant signatures are domain separated by `op` (P58).
 5. A `delete_resource` proof carries a nonce, and a connection refuses a repeated `(owner, nonce)` pair, up to 1,024 per connection (P59).
