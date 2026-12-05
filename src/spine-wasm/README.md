@@ -24,7 +24,8 @@ error that names the budget. All are `pub const` in the crate root.
 | `MAX_INSTRUCTIONS` | 65,536 | instructions per program, checked before any compiling |
 | `MAX_STRING_DATA_BYTES` | 64 KiB | string data a program carries (the guest memory is one page) |
 | `DEFAULT_FUEL_BUDGET` | 1,000,000,000 | guest instructions plus host work, per run |
-| `DEFAULT_EXECUTION_DEADLINE` | 2 s | wall-clock time of the guest, from its start, checked at every host call; `WasmRuntime::with_deadline` changes it |
+| `DEFAULT_EXECUTION_DEADLINE` | 2 s | wall-clock time of the guest, from its start, checked at every host call and, by epoch interruption, at function entries and loop headers; `WasmRuntime::with_deadline` changes it |
+| `EPOCH_TICK` | 100 ms | period of the epoch ticker thread each `WasmRuntime` runs; the epoch check is accurate to about one tick |
 | `HOST_CALL_FUEL` | 64 | fuel charged per host call, plus one unit per byte it reads or scans |
 | `DEFAULT_MAX_MEMORY_PAGES` | 256 (16 MiB) | guest linear memory, enforced by a wasmtime `ResourceLimiter` |
 | `MAX_STACK_DEPTH` | 1,024 | host value stack |
@@ -37,13 +38,15 @@ error that names the budget. All are `pub const` in the crate root.
 
 Sizes are checked before anything is allocated. Fuel bounds the work, and
 `DEFAULT_EXECUTION_DEADLINE` bounds the time: a run past it is stopped at its
-next host call with `host budget exceeded: deadline`. The deadline is checked
-in the host calls rather than with wasmtime epoch interruption, because the
-generated guest is one loop-free function that does its work through host
-calls, and epoch checks sit only at function entry and loop headers. It runs
-from the moment the guest starts: building, parsing and compiling the module
-come before it and are bounded by `MAX_INSTRUCTIONS`, and one host call is not
-interrupted (each is bounded by the byte and value budgets).
+next check with `host budget exceeded: deadline`. The generated guest is one
+loop-free function that works through host calls, so the check in each host
+call sees every step; wasmtime epoch interruption (a ticker thread advances
+the epoch every `EPOCH_TICK`; wasmtime checks it at function entry and loop
+headers) is the second line, and stops a loop with no host call should one
+ever get into the guest. It runs from the moment the guest starts: building,
+parsing and compiling the module come before it and are bounded by
+`MAX_INSTRUCTIONS`, and one host call is not interrupted (each is bounded by
+the byte and value budgets).
 `WasmStats::memory_used_bytes` is the guest's linear memory, not the host
 values.
 

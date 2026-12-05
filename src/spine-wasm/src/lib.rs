@@ -141,13 +141,15 @@ pub const MAX_STRING_DATA_BYTES: usize = 64 * 1024;
 pub const HOST_CALL_FUEL: u64 = 64;
 
 /// Wall-clock time one `execute()` may spend running the guest, measured
-/// from the moment the guest starts and checked at every host call.
+/// from the moment the guest starts. It is checked at every host call, and
+/// by epoch interruption at every function entry and loop header.
 ///
 /// Fuel bounds the work, not the time: it counts instructions and bytes, so
 /// a run that is within its fuel can still be slow on a loaded machine, and
 /// the daemon runs programs on blocking threads that cannot be cancelled. A
-/// run past this deadline is stopped at its next host call with an error
-/// that names the deadline.
+/// run past this deadline is stopped at its next check with an error that
+/// names the deadline. The epoch check has the granularity of
+/// [`EPOCH_TICK`].
 ///
 /// Not covered: building the WAT, parsing it and compiling the module happen
 /// before the guest starts, and are bounded by [`MAX_INSTRUCTIONS`] and
@@ -155,6 +157,13 @@ pub const HOST_CALL_FUEL: u64 = 64;
 /// interrupted either; each is bounded by the byte and value budgets above.
 /// Use [`WasmRuntime::with_deadline`] for another value.
 pub const DEFAULT_EXECUTION_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Period of the epoch ticker: the runtime advances the engine's epoch this
+/// often, and a run's epoch deadline is counted in these ticks, so the epoch
+/// check can fire up to one tick late (and, because the tick in progress when
+/// the guest starts counts, one tick early; the deadline is rounded up and
+/// one tick is added to cover that).
+pub const EPOCH_TICK: Duration = Duration::from_millis(100);
 
 /// Rough per-node overhead used when estimating the size of a value.
 const VALUE_OVERHEAD: usize = 16;
@@ -439,26 +448,45 @@ fn host<'a>(caller: &'a Caller<'_, StoreData>) -> std::sync::MutexGuard<'a, Host
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The detail of the `deadline` budget violation, shared by the host-call
+/// check and the epoch trap so a caller sees one kind of deadline error.
+fn deadline_detail(allowed: Duration) -> String {
+    format!("execution ran past its {allowed:?} wall-clock deadline")
+}
+
+/// Number of epoch ticks for a run allowed `deadline`: rounded up, plus one
+/// for the tick in progress when the guest starts. A deadline too large to
+/// count, and a zero one (which is enforced at host calls only, as before),
+/// get a number of ticks no run reaches.
+fn epoch_ticks(deadline: Duration) -> u64 {
+    const NEVER: u64 = 1 << 40;
+    if deadline.is_zero() {
+        return NEVER;
+    }
+    let tick = EPOCH_TICK.as_nanos();
+    let ticks = deadline.as_nanos().div_ceil(tick).saturating_add(1);
+    u64::try_from(ticks).unwrap_or(NEVER).min(NEVER)
+}
+
 /// Charge `units` of fuel for host work. Guest instructions are metered
 /// by wasmtime; this makes host calls (and the bytes they read, scan or
 /// build) draw on the same budget, so total work is bounded by fuel.
 ///
-/// This is also where the wall-clock deadline is enforced: every host
-/// function calls it first, and the generated guest is one straight-line
-/// function that does its work only through host calls (no loop, so
-/// wasmtime's epoch checks, which sit at function entry and loop headers,
-/// would run once before any of it), so a check here sees every step the
-/// program takes.
+/// This is also where the wall-clock deadline is enforced between loop
+/// headers: every host function calls it first, and the generated guest is
+/// one straight-line function that does its work only through host calls, so
+/// a check here sees every step the program takes. wasmtime's epoch
+/// interruption (see [`EPOCH_TICK`]) covers the rest: it checks at function
+/// entry and loop headers, so it stops a loop that makes no host call, which
+/// the generated guest does not contain but a bug in the compiler could let
+/// in. A straight-line stretch between two host calls is checked by neither.
 fn charge_fuel(caller: &mut Caller<'_, StoreData>, units: u64) -> Result<()> {
     let past = caller
         .data()
         .deadline
         .filter(|(at, _)| Instant::now() >= *at);
     if let Some((_, allowed)) = past {
-        let err = host(caller).violate(
-            "deadline",
-            format!("execution ran past its {allowed:?} wall-clock deadline"),
-        );
+        let err = host(caller).violate("deadline", deadline_detail(allowed));
         // Nothing further is to run, whatever the guest does with the error.
         caller.set_fuel(0)?;
         return Err(err);
@@ -1092,6 +1120,11 @@ fn escape_wat_string(s: &str) -> String {
 /// WebAssembly runtime for executing HLB programs
 pub struct WasmRuntime {
     engine: Engine,
+    /// Dropping this stops the epoch ticker thread (its receiver sees the
+    /// channel disconnect). `None` only while the runtime is being dropped.
+    ticker_stop: Option<std::sync::mpsc::Sender<()>>,
+    /// The epoch ticker thread, joined on drop.
+    ticker: Option<std::thread::JoinHandle<()>>,
     /// Fuel units allocated to each `execute()` call. See
     /// [`DEFAULT_FUEL_BUDGET`] for the rationale.
     fuel_budget: u64,
@@ -1133,18 +1166,37 @@ impl WasmRuntime {
         config.wasm_multi_value(true);
         // Sandbox controls — close the CPU-DoS vector for /api/sessions/
         // {id}/execute. consume_fuel is the wasmtime-recommended way to
-        // bound an untrusted program's CPU. Epoch interruption is not
-        // used for the wall-clock deadline: wasmtime checks the epoch only
-        // at function entry and loop headers, and the generated guest is a
-        // single loop-free function that works through host calls, so no
-        // check would run while it works. The deadline is checked in
-        // `charge_fuel` instead (see `DEFAULT_EXECUTION_DEADLINE`).
+        // bound an untrusted program's CPU. Epoch interruption adds the
+        // wall-clock deadline for code that loops without a host call:
+        // wasmtime checks the epoch at function entry and loop headers. The
+        // generated guest is a single loop-free function that works through
+        // host calls, so there the deadline is checked in `charge_fuel`
+        // (see `DEFAULT_EXECUTION_DEADLINE`); the epoch is the second line.
         config.consume_fuel(true);
+        config.epoch_interruption(true);
 
         let engine = Engine::new(&config)?;
 
+        // The ticker owns a clone of the engine (a handle to the same
+        // engine) and ends when `ticker_stop` is dropped with the runtime.
+        let (ticker_stop, stop_rx) = std::sync::mpsc::channel::<()>();
+        let ticker_engine = engine.clone();
+        let ticker = std::thread::Builder::new()
+            .name("spine-wasm-epoch".to_string())
+            .spawn(move || {
+                // A timeout is a tick; a message or a disconnect is a stop.
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    stop_rx.recv_timeout(EPOCH_TICK)
+                {
+                    ticker_engine.increment_epoch();
+                }
+            })
+            .context("failed to start the epoch ticker thread")?;
+
         Ok(Self {
             engine,
+            ticker_stop: Some(ticker_stop),
+            ticker: Some(ticker),
             fuel_budget,
             deadline: DEFAULT_EXECUTION_DEADLINE,
         })
@@ -1169,10 +1221,13 @@ impl WasmRuntime {
     ///
     /// The guest also has a wall-clock deadline ([`DEFAULT_EXECUTION_DEADLINE`],
     /// or the one given to [`WasmRuntime::with_deadline`]), counted from the
-    /// moment it starts and checked at each host call; past it the run is
-    /// stopped with a `host budget exceeded: deadline` error. Compiling (WAT
-    /// build, parse, Cranelift) comes before the guest starts and is not
-    /// covered by it; [`MAX_INSTRUCTIONS`] and [`MAX_STRING_DATA_BYTES`] bound it.
+    /// moment it starts and checked at each host call and, by epoch
+    /// interruption, at each function entry and loop header (to within
+    /// [`EPOCH_TICK`]); past it the run is stopped with a
+    /// `host budget exceeded: deadline` error. One host call is not
+    /// interrupted. Compiling (WAT build, parse, Cranelift) comes before the
+    /// guest starts and is not covered by it; [`MAX_INSTRUCTIONS`] and
+    /// [`MAX_STRING_DATA_BYTES`] bound it.
     pub fn execute(&self, binary: &SpineBinary) -> Result<WasmExecutionResult> {
         let compile_start = std::time::Instant::now();
 
@@ -1182,11 +1237,19 @@ impl WasmRuntime {
         // Parse WAT to WASM binary
         let wasm_bytes = wat::parse_str(&wat).context("Failed to parse WAT")?;
 
+        self.run_wasm(&wasm_bytes, compile_start)
+    }
+
+    /// Everything after the WAT is parsed: compile the module, set up the
+    /// store with its limits, fuel and deadlines, and run the guest. Shared
+    /// by `execute` and the test-only raw-WAT entry point so both go through
+    /// the same setup.
+    fn run_wasm(&self, wasm_bytes: &[u8], compile_start: Instant) -> Result<WasmExecutionResult> {
         let wasm_size = wasm_bytes.len();
 
         // Compile WASM module
         let module =
-            Module::new(&self.engine, &wasm_bytes).context("Failed to compile WASM module")?;
+            Module::new(&self.engine, wasm_bytes).context("Failed to compile WASM module")?;
 
         let compile_time = compile_start.elapsed();
 
@@ -1234,6 +1297,10 @@ impl WasmRuntime {
         store.data_mut().deadline = exec_start
             .checked_add(self.deadline)
             .map(|at| (at, self.deadline));
+        // The epoch deadline counts ticks from the engine's current epoch.
+        // The behaviour at it is a trap (`Trap::Interrupt`); say so.
+        store.set_epoch_deadline(epoch_ticks(self.deadline));
+        store.epoch_deadline_trap();
         let call = execute_fn.call(&mut store, ());
         let exec_time = exec_start.elapsed();
         let instruction_count = match call {
@@ -1248,6 +1315,15 @@ impl WasmRuntime {
                     .clone();
                 if let Some(msg) = violation {
                     anyhow::bail!("{msg}");
+                }
+                // The epoch deadline fired inside the guest (a loop with no
+                // host call): report the same error as the host-call check.
+                if e.downcast_ref::<Trap>() == Some(&Trap::Interrupt) {
+                    let err = host_state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .violate("deadline", deadline_detail(self.deadline));
+                    return Err(err);
                 }
                 return Err(e.context("WASM execution failed"));
             }
@@ -1275,6 +1351,15 @@ impl WasmRuntime {
                 instructions_executed: instruction_count as usize,
             },
         })
+    }
+
+    /// Run a hand-written WAT module through the same path as `execute`
+    /// after compilation. The generated guest has no loop, so tests that
+    /// need one (the epoch deadline) use this.
+    #[cfg(test)]
+    fn execute_wat(&self, wat: &str) -> Result<WasmExecutionResult> {
+        let wasm_bytes = wat::parse_str(wat).context("Failed to parse WAT")?;
+        self.run_wasm(&wasm_bytes, Instant::now())
     }
 
     /// Register the `env.*` host functions. Every one is fallible: a
@@ -1989,6 +2074,17 @@ impl WasmRuntime {
         )?;
 
         Ok(())
+    }
+}
+
+impl Drop for WasmRuntime {
+    fn drop(&mut self) {
+        // Disconnect the channel so the ticker's wait ends at once, then wait
+        // for it. A panic in the ticker is not worth propagating from drop.
+        drop(self.ticker_stop.take());
+        if let Some(ticker) = self.ticker.take() {
+            let _ = ticker.join();
+        }
     }
 }
 
@@ -2780,6 +2876,28 @@ mod tests {
         let unbounded = WasmRuntime::new().unwrap().with_deadline(Duration::MAX);
         let result = unbounded.execute(&small_program()).unwrap();
         assert_eq!(result.elements.len(), 20);
+    }
+
+    /// A loop with no host call never reaches the host-call check; the epoch
+    /// deadline stops it and the error is the same one. Fuel still bounds the
+    /// test if the epoch did not fire (the error then names fuel, not the
+    /// deadline, and the assertion fails instead of hanging).
+    #[test]
+    fn test_epoch_deadline_stops_a_loop_with_no_host_call() {
+        let runtime = WasmRuntime::new()
+            .unwrap()
+            .with_deadline(Duration::from_millis(200));
+        let started = Instant::now();
+        let msg = err_text(runtime.execute_wat(
+            r#"(module
+                 (memory (export "memory") 1)
+                 (func (export "execute") (result i32)
+                   (loop $l (br $l))
+                   (i32.const 0)))"#,
+        ));
+        assert!(started.elapsed() < Duration::from_secs(5), "took too long");
+        assert!(msg.contains("host budget exceeded: deadline"), "got: {msg}");
+        assert!(msg.contains("wall-clock deadline"), "got: {msg}");
     }
 
     /// A run with no host call has nothing to check; it ends at once.

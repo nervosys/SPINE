@@ -9,7 +9,7 @@
 3. **The log in a resolve answer is only as long as the node holds it** (`NameResolution::Resolved { record, provenance, log }`, with `retired`, `compromised` and `revoked`; `docs/spec/00-wire.md` 12.5). Clients verify the evidence from the name's inception key (`spine-agent` `names.rs`). Open: a node that is behind (`02-names.md` 10.8), and a mesh-only compromise answered as `unavailable`.
 4. **Publisher keys are free to mint**, so per-publisher quotas bound a key, not a party.
 5. **Replica records are in memory only; an evicted tombstone allows resurrection; equivocation proofs spread only when asked for.**
-6. **One host call in `execute_binary` is not interruptible, and compile time is outside the 2 s deadline.**
+6. **One host call in `execute_binary` is not interruptible, and compile time is outside the 2 s deadline.** The deadline is checked at host calls and, by epoch interruption (a ticker thread, 100 ms), at function entries and loop headers, so a loop with no host call is stopped too. A single host call is bounded by its byte and value budgets, and building and compiling the module happen before the guest starts. The blocking thread cannot be cancelled from outside; it stops itself at its next check.
 7. **QUIC receive windows are library defaults, and the daemon does not use the mesh QUIC or WebSocket transports.**
 8. `UringRing` (behind the non-default `io-uring` feature) is a queue with no kernel ring; its `submit_and_wait` returns an `Unsupported` error and no longer reports I/O that never happened (section 8). It is not reachable from the daemon.
 
@@ -85,7 +85,7 @@ Remaining, not fixed: `HELLO_ACK` is unsigned; there is no channel binding betwe
 | --- | --- | --- |
 | T1190 Exploit public-facing application | Native port; HTTP gateway; metrics listener | Native: no authorisation (section 0, item 1); loopback bind by default and a refusal to bind wide without mutual TLS or an explicit flag (`config.rs:592-598`). Gateway: refuses to start without `SPINE_GATEWAY_BEARER_TOKEN` or `SPINE_GATEWAY_ALLOW_UNAUTH=1` (`auth.rs` `AuthMode::resolve`); one shared secret, no roles. Metrics and `/ready`: unauthenticated, loopback by default |
 | T1499 Endpoint denial of service | Connections, frames, sessions, mesh listeners, programs | Bounded by component limits listed in `THREAT_MODEL.md` N6, N7, N11; no process-wide memory budget; no sustained-load measurement |
-| T1059 Command and scripting | `execute_binary` | Fuel, host budgets, memory limit, instruction cap, 2 s deadline checked at host calls, capability check on actions, 4 permits (`spine-wasm`, `main.rs:1062`); the capability list is declared by the program and checked against what it did, so it is a consistency check, not a grant; any client may run programs |
+| T1059 Command and scripting | `execute_binary` | Fuel, host budgets, memory limit, instruction cap, 2 s deadline checked at host calls and by epoch interruption at function entries and loop headers, capability check on actions, 4 permits (`spine-wasm`, `main.rs:1062`); the capability list is declared by the program and checked against what it did, so it is a consistency check, not a grant; any client may run programs |
 | T1090 / T1046 Outbound reach, scanning | `navigate` and program navigation | Single resolution, every answer checked, connection pinned, no redirects, ports 80 and 443 by default, per-chunk read timeout, per-caller cap, link-local exception guard (`outbound.rs`); see `THREAT_MODEL.md` N8 |
 | T1040 Network sniffing | Native wire; metrics; gateway | Native: TLS if enabled, plaintext otherwise (default on loopback). Mesh: encrypted always. Metrics and gateway: plain HTTP unless fronted |
 | T1557 Adversary in the middle | Mesh dial; QUIC mesh | TCP mesh: pinned keys, signed ephemeral exchange, trust on first use for an unconfigured seed once per process. Mesh QUIC and WebSocket: library only; handshake not bound to TLS |
@@ -113,7 +113,7 @@ Each was read in the source; behaviour under load was not measured.
 
 1. Body limits on the gateway: 8 MiB on the router and 40 MiB on `/v1/resources` (`spine-gateway/src/main.rs:640`, `:653`).
 2. Gateway bearer authentication with constant-time comparison and a refusal to start with an ambiguous or missing choice (`auth.rs`).
-3. Wasm fuel metering, host budgets, memory limit, wall-clock deadline at host calls, instruction cap and four executor permits (`spine-wasm`, `main.rs`).
+3. Wasm fuel metering, host budgets, memory limit, wall-clock deadline at host calls and by epoch interruption, instruction cap and four executor permits (`spine-wasm`, `main.rs`).
 4. Outbound fetch policy (`outbound.rs`), including `allowed_ports` before DNS, per-caller cap and the link-local exception guard.
 5. Native admission and timeouts (`THREAT_MODEL.md` N6); `CLOSE(shutting_down)` on drain; a failed program answers `execution_failed` instead of aborting the daemon (the earlier `ExecuteBinary` abort under `panic = "abort"` is fixed).
 6. Mesh authentication: derived agent ids, pins with a hard mismatch failure, response and hello checks against the session key, forged-sender tests on real TCP connections.
