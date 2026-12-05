@@ -38,6 +38,7 @@ use spine_agent::names::{verify_resolution, VerifiedResolution};
 use spine_agent::AgentClient;
 use spine_protocol::{NameProvenance, NameResolution};
 
+use crate::bounded_json::{BoundedJson, ResourceJson};
 use crate::{err, AppState, ErrorResponse};
 
 // ---------------------------------------------------------------------------
@@ -88,7 +89,7 @@ pub struct ResourceUpload {
     responses((status = 201, description = "Stored signed resource"), (status = 400, body = ErrorResponse), (status = 502, body = ErrorResponse)))]
 pub async fn upload_resource(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<ResourceUpload>,
+    BoundedJson(req): ResourceJson<ResourceUpload>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorResponse>)> {
     let record: spine_name::NameRecord = serde_json::from_value(req.record)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid signed resource record"))?;
@@ -534,7 +535,7 @@ pub async fn resolve_name(
 )]
 pub async fn resolve_names(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<ResolveNamesReq>,
+    BoundedJson(req): BoundedJson<ResolveNamesReq>,
 ) -> Result<Json<ResolveBatchResponse>, (StatusCode, Json<ErrorResponse>)> {
     let names = req.names.clone();
     let resolutions = with_origin(&state, move |c| {
@@ -588,7 +589,7 @@ pub async fn find_providers(
 )]
 pub async fn publish_name(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<PublishReq>,
+    BoundedJson(req): BoundedJson<PublishReq>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorResponse>)> {
     // A rejected record is the caller's problem, not the origin's: the origin
     // verified the signature and found it wanting, which is a 400 and not the

@@ -2,6 +2,7 @@
 //! preserves tool deltas and usage, applies backpressure, and drops the upstream
 //! response when the downstream consumer cancels. No token queue is accumulated.
 
+use crate::bounded_json::BoundedJson;
 use crate::gateway_route::{Route, Settings};
 use axum::{
     body::Body,
@@ -139,7 +140,7 @@ impl ChatBackend {
 
 pub async fn chat_completions(
     State(state): State<Arc<super::AppState>>,
-    Json(body): Json<Value>,
+    BoundedJson(body): BoundedJson<Value>,
 ) -> Result<Response, (StatusCode, String)> {
     state.chat_backend.complete(body).await
 }

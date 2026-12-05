@@ -9,6 +9,7 @@ pub mod connection;
 pub mod frame;
 pub mod hello;
 pub mod identify;
+pub mod json_bound;
 pub mod mcp;
 pub mod names;
 pub mod native;

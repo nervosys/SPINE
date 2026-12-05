@@ -5,6 +5,7 @@
 //! gateway built without the feature answers both routes with `503` (see
 //! [`super::embeddings`] and [`super::codecs`]).
 
+use crate::bounded_json::BoundedJson;
 use axum::extract::Json;
 use serde::Deserialize;
 use serde_json::json;
@@ -198,7 +199,7 @@ fn run_embeddings(job: EmbeddingJob) -> Result<Json<serde_json::Value>, Embeddin
 /// spans. The handler logs no input content.
 #[tracing::instrument(skip_all, fields(model = %req.model))]
 pub async fn embeddings(
-    Json(req): Json<EmbeddingsHttpReq>,
+    BoundedJson(req): BoundedJson<EmbeddingsHttpReq>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     let job = prepare_embeddings(registry(), req)?;
     tokio::task::spawn_blocking(move || run_embeddings(job))
@@ -240,7 +241,7 @@ mod tests {
     #[tokio::test]
     async fn embeddings_endpoint_round_trip_via_titans() {
         // Single string input.
-        let req = Json(EmbeddingsHttpReq {
+        let req = BoundedJson(EmbeddingsHttpReq {
             input: json!("the quick brown fox"),
             model: "spine:codec/titans/v1@dim=256,dtype=f32".into(),
         });
@@ -265,7 +266,7 @@ mod tests {
 
     #[tokio::test]
     async fn embeddings_endpoint_handles_array_input() {
-        let req = Json(EmbeddingsHttpReq {
+        let req = BoundedJson(EmbeddingsHttpReq {
             input: json!(["a", "b", "c"]),
             model: "spine:codec/titans/v1@dim=256,dtype=f32".into(),
         });
@@ -282,7 +283,7 @@ mod tests {
     async fn embeddings_endpoint_falls_back_to_registry_default() {
         // An OpenAI-style model name the gateway doesn't know — should
         // fall back to whatever the registry has (Titans by default).
-        let req = Json(EmbeddingsHttpReq {
+        let req = BoundedJson(EmbeddingsHttpReq {
             input: json!("hi"),
             model: "text-embedding-3-large".into(),
         });
@@ -292,7 +293,7 @@ mod tests {
 
     #[tokio::test]
     async fn embeddings_endpoint_rejects_bad_input_shape() {
-        let req = Json(EmbeddingsHttpReq {
+        let req = BoundedJson(EmbeddingsHttpReq {
             input: json!(42),
             model: default_embed_model(),
         });
@@ -302,14 +303,14 @@ mod tests {
 
     #[tokio::test]
     async fn embeddings_endpoint_refuses_too_many_inputs() {
-        let at_cap = Json(EmbeddingsHttpReq {
+        let at_cap = BoundedJson(EmbeddingsHttpReq {
             input: json!(vec![""; MAX_EMBEDDING_INPUTS]),
             model: default_embed_model(),
         });
         let resp = embeddings(at_cap).await.expect("ok").0;
         assert_eq!(resp["data"].as_array().unwrap().len(), MAX_EMBEDDING_INPUTS);
 
-        let over = Json(EmbeddingsHttpReq {
+        let over = BoundedJson(EmbeddingsHttpReq {
             input: json!(vec![""; MAX_EMBEDDING_INPUTS + 1]),
             model: default_embed_model(),
         });
@@ -331,7 +332,7 @@ mod tests {
 
     #[tokio::test]
     async fn embeddings_endpoint_small_batch_gets_one_embedding_each() {
-        let req = Json(EmbeddingsHttpReq {
+        let req = BoundedJson(EmbeddingsHttpReq {
             input: json!(["one", "two", "three", "four"]),
             model: default_embed_model(),
         });

@@ -11,6 +11,7 @@
 
 mod agentic_sse;
 mod auth;
+mod bounded_json;
 mod gateway_route;
 mod model;
 mod names;
@@ -909,7 +910,7 @@ fn install_fips_provider() -> anyhow::Result<()> {
 /// 2. `DefaultBodyLimit` 8 MiB for every route;
 /// 3. on the large-JSON routes only: `DefaultBodyLimit` 40 MiB (`/v1/resources`
 ///    only, overriding 2.), then `limit_large_json`, which takes a permit;
-/// 4. the handler, whose `Json` extractor is the first thing to read the body.
+/// 4. the handler, whose `Json` or `BoundedJson` extractor is the first thing to read the body.
 ///
 /// So a request takes a permit only after it passed auth, and before its body is read.
 fn build_router(state: Arc<AppState>, mode: auth::AuthMode) -> Router {
@@ -1499,5 +1500,51 @@ mod tests {
         let resp = send_post(true).await.unwrap();
         assert_ne!(resp.status().as_u16(), 503);
         assert_eq!(state.json_permits.available_permits(), JSON_BODY_PERMITS);
+    }
+
+    #[tokio::test]
+    async fn test_router_json_body_item_bound() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let base = serve_test_router(state).await;
+        let client = test_client();
+        let url = format!("{base}/v1/names/publish");
+        let post = |content_type: &'static str, body: Vec<u8>| {
+            client
+                .post(&url)
+                .bearer_auth(TEST_TOKEN)
+                .header("content-type", content_type)
+                .body(body)
+                .send()
+        };
+
+        // Far under the 8 MiB body limit, over the item bound.
+        let mut big = br#"{"record":["#.to_vec();
+        for _ in 0..bounded_json::MAX_JSON_BODY_ITEMS {
+            big.extend_from_slice(b"0,");
+        }
+        big.extend_from_slice(b"0]}");
+        assert!(big.len() < 1024 * 1024);
+        let resp = post("application/json", big).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 413);
+        let body: serde_json::Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert!(body["error"].is_string());
+
+        // Well-formed JSON of the wrong shape is a client error, not a 413.
+        let status = post("application/json", b"{}".to_vec())
+            .await
+            .unwrap()
+            .status()
+            .as_u16();
+        assert!((400..500).contains(&status) && status != 413, "{status}");
+
+        // Not JSON at all.
+        assert_eq!(
+            post("text/plain", b"{}".to_vec())
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            415
+        );
     }
 }
