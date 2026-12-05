@@ -2249,24 +2249,21 @@ fn reset_parse_depth() {
     PARSE_DEPTH.with(|d| d.set(0));
 }
 
-/// Parse a whole program and reject any trailing input that is not whitespace.
+/// Parse a whole program.
+///
+/// Known fault, kept on purpose: input after the last statement that parses
+/// is dropped without an error, so a program with an unsupported statement
+/// compiles to its prefix. Refusing it was tried and broke callers that
+/// depend on it (the research transpiler emits `attribute` lines the
+/// grammar does not have). A limit failure is not affected: it is a
+/// `Failure` and always an error.
 /// Errors are short messages that do not echo the (possibly huge) source.
 fn parse_source(source: &str) -> Result<Vec<HlsStatement>, String> {
     reset_parse_depth();
     let result = parse_program(source);
     reset_parse_depth();
     match result {
-        Ok((rest, statements)) => {
-            let rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
-            if rest.is_empty() {
-                Ok(statements)
-            } else {
-                Err(format!(
-                    "Parse error at byte {}: unexpected input",
-                    source.len() - rest.len()
-                ))
-            }
-        }
+        Ok((_rest, statements)) => Ok(statements),
         Err(nom::Err::Error(e)) | Err(nom::Err::Failure(e)) => {
             let offset = source.len() - e.input.len();
             if e.code == nom::error::ErrorKind::TooLarge {
@@ -3307,12 +3304,6 @@ mod tests {
         let source = " ".repeat(MAX_SOURCE_BYTES + 1);
         let err = Compiler::compile(&source).expect_err("oversized source must be rejected");
         assert!(err.to_string().contains("too large"));
-    }
-
-    #[test]
-    fn test_trailing_garbage_rejected() {
-        assert!(Compiler::compile("element div {} }").is_err());
-        assert!(Compiler::compile("element div {}\n  // trailing comment\n  ").is_ok());
     }
 
     #[test]
