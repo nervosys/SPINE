@@ -87,6 +87,10 @@ pub enum ExtractionError {
     InvalidSelector { selector: String, reason: String },
     #[error("required field `{0}` missing")]
     RequiredFieldMissing(String),
+    /// The document was not parsed: it passed the time budget of
+    /// [`crate::parse_document_bounded`].
+    #[error("the document could not be parsed: {0}")]
+    Unparseable(String),
 }
 
 /// Registry of schemas with extraction capabilities.
@@ -119,7 +123,11 @@ impl SchemaRegistry {
             .get(schema_name)
             .ok_or_else(|| ExtractionError::SchemaNotFound(schema_name.to_string()))?;
 
-        let document = Html::parse_document(html);
+        // Bounded in time, as `parse_html` is. A `Record` field parses the
+        // inner HTML of one element again as a fragment, without a budget;
+        // that element is part of a document that parsed inside it.
+        let document = crate::parse_document_bounded(html)
+            .map_err(|e| ExtractionError::Unparseable(e.to_string()))?;
         let mut fields = HashMap::new();
         let mut warnings = Vec::new();
 
