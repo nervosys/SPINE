@@ -670,7 +670,7 @@ mod integration_tests {
             let x = 10
             let y = 20
             state counter = 0
-            fn add(a, b) { a + b }
+            fn add(a, b) { return a + b }
         "#,
         )
         .unwrap();

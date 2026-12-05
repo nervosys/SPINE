@@ -5,7 +5,7 @@ use nom::{
     branch::alt,
     bytes::complete::{tag, take_while, take_while1},
     character::complete::{char as nom_char, digit1, multispace0, multispace1},
-    combinator::{opt, recognize, value},
+    combinator::{map, opt, recognize, value},
     multi::{many0, separated_list0},
     sequence::{preceded, terminated},
     IResult, Parser,
@@ -478,6 +478,8 @@ impl Compiler {
 
                 // Compile attributes
                 for (key, value) in attributes {
+                    // Each attribute emits instructions, so it is work.
+                    Self::charge_work(ctx)?;
                     Self::compile_expr(ctx, value)?;
                     ctx.instructions.push(Instruction::SetAttributeFromStack {
                         id,
@@ -1207,7 +1209,14 @@ impl Compiler {
                 }
                 ctx.variables.remove(item);
             }
-            HlsStatement::Element { children, .. } => {
+            HlsStatement::Element {
+                attributes,
+                children,
+                ..
+            } => {
+                for (_, value) in attributes {
+                    let _ = Self::infer_expr_type(ctx, value)?;
+                }
                 for s in children {
                     Self::check_types(ctx, s)?;
                 }
@@ -1452,7 +1461,16 @@ impl Compiler {
                 }
                 ctx.variables.remove(item);
             }
-            HlsStatement::Element { children, .. } => {
+            HlsStatement::Element {
+                attributes,
+                children,
+                ..
+            } => {
+                for (_, value) in attributes {
+                    if let Err(e) = Self::infer_expr_type(ctx, value) {
+                        errors.push(TypeError::new(e.to_string(), Span::default()));
+                    }
+                }
                 for s in children {
                     Self::check_types_collect(ctx, s, source, errors);
                 }
@@ -1984,6 +2002,33 @@ impl Compiler {
                 expr.map(|e| Self::substitute_params_expr(e, param_map)),
             )],
             HlsStatement::Capability(name) => vec![HlsStatement::Capability(name)],
+            HlsStatement::Element {
+                tag,
+                attributes,
+                children,
+                events,
+            } => vec![HlsStatement::Element {
+                tag,
+                attributes: attributes
+                    .into_iter()
+                    .map(|(k, v)| (k, Self::substitute_params_expr(v, param_map)))
+                    .collect(),
+                children: children
+                    .into_iter()
+                    .flat_map(|s| Self::substitute_params_stmt(s, param_map))
+                    .collect(),
+                events: events
+                    .into_iter()
+                    .map(|e| HlsEvent {
+                        event_type: e.event_type,
+                        handler: e
+                            .handler
+                            .into_iter()
+                            .flat_map(|s| Self::substitute_params_stmt(s, param_map))
+                            .collect(),
+                    })
+                    .collect(),
+            }],
             _ => vec![stmt],
         }
     }
@@ -2472,21 +2517,59 @@ fn parse_element_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let _guard = DepthGuard::enter(input)?;
     let (input, _) = multispace0(input)?;
 
-    // Parse children and attributes inside the element
-    let (input, children) = many0(preceded(multispace0, parse_element_child)).parse(input)?;
+    // Parse attributes and children inside the element, in any order.
+    let (input, items) = many0(preceded(multispace0, parse_element_item)).parse(input)?;
 
     let (input, _) = multispace0(input)?;
     let (input, _) = nom_char('}').parse(input)?;
+
+    // Each list keeps source order; the two lists are independent.
+    let mut attributes = Vec::new();
+    let mut children = Vec::new();
+    for item in items {
+        match item {
+            ElementItem::Attribute(key, value) => attributes.push((key, value)),
+            ElementItem::Child(stmt) => children.push(stmt),
+        }
+    }
 
     Ok((
         input,
         HlsStatement::Element {
             tag: tag_name.to_string(),
-            attributes: Vec::new(),
+            attributes,
             children,
             events: Vec::new(),
         },
     ))
+}
+
+/// One line of an element body.
+enum ElementItem {
+    Attribute(String, HlsExpr),
+    Child(HlsStatement),
+}
+
+fn parse_element_item(input: &str) -> IResult<&str, ElementItem> {
+    alt((
+        map(parse_attribute_line, |(key, value)| {
+            ElementItem::Attribute(key, value)
+        }),
+        map(parse_element_child, ElementItem::Child),
+    ))
+    .parse(input)
+}
+
+/// `attribute NAME EXPR`. Only reachable from an element body, so a top-level
+/// or function-body `attribute ...` is not a statement.
+fn parse_attribute_line(input: &str) -> IResult<&str, (String, HlsExpr)> {
+    let (input, _) = multispace0(input)?;
+    let (input, _) = tag("attribute").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, name) = parse_identifier(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, value) = parse_expr(input)?;
+    Ok((input, (name.to_string(), value)))
 }
 
 fn parse_element_child(input: &str) -> IResult<&str, HlsStatement> {
@@ -2884,7 +2967,7 @@ fn parse_string_expr(input: &str) -> IResult<&str, HlsExpr> {
 
 fn parse_string_lit(input: &str) -> IResult<&str, &str> {
     let (input, _) = nom_char('"').parse(input)?;
-    let (input, content) = take_while1(|c| c != '"').parse(input)?;
+    let (input, content) = take_while(|c| c != '"').parse(input)?;
     let (input, _) = nom_char('"').parse(input)?;
     Ok((input, content))
 }
@@ -3331,6 +3414,205 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
+    }
+
+    fn def(id: u32, tag: &str) -> Instruction {
+        Instruction::DefineElement {
+            id,
+            tag: tag.to_string(),
+        }
+    }
+
+    fn push_str(s: &str) -> Instruction {
+        Instruction::Push(serde_json::Value::String(s.to_string()))
+    }
+
+    fn set_attr(id: u32, key: &str) -> Instruction {
+        Instruction::SetAttributeFromStack {
+            id,
+            key: key.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_element_attributes_and_child_compile() {
+        let source = r#"
+            element div {
+                attribute class "box"
+                attribute title "hi"
+                element span {}
+            }
+        "#;
+        let binary = Compiler::compile(source).unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                def(1, "div"),
+                push_str("box"),
+                set_attr(1, "class"),
+                push_str("hi"),
+                set_attr(1, "title"),
+                def(2, "span"),
+                Instruction::AddChild {
+                    parent_id: 1,
+                    child_id: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_interleaved_attributes_and_children_keep_their_orders() {
+        let source = r#"
+            element p {
+                attribute a "1"
+                element q {}
+                attribute b "2"
+                element r {}
+                attribute c "3"
+            }
+        "#;
+        let statements = parse_source(source).unwrap();
+        assert_eq!(statements.len(), 1);
+        match &statements[0] {
+            HlsStatement::Element {
+                attributes,
+                children,
+                events,
+                ..
+            } => {
+                let keys: Vec<&str> = attributes.iter().map(|(k, _)| k.as_str()).collect();
+                assert_eq!(keys, vec!["a", "b", "c"]);
+                let tags: Vec<&str> = children
+                    .iter()
+                    .map(|c| match c {
+                        HlsStatement::Element { tag, .. } => tag.as_str(),
+                        _ => "?",
+                    })
+                    .collect();
+                assert_eq!(tags, vec!["q", "r"]);
+                assert!(events.is_empty());
+            }
+            other => panic!("expected an element, got {other:?}"),
+        }
+        let binary = Compiler::compile(source).unwrap();
+        let keys: Vec<&str> = binary
+            .instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::SetAttributeFromStack { key, .. } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn test_attribute_with_expression_value() {
+        // Constant folding makes `1 + 2` a single push of 3.
+        let binary = Compiler::compile("element d { attribute width 1 + 2 }").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                def(1, "d"),
+                Instruction::Push(serde_json::json!(3.0)),
+                set_attr(1, "width"),
+            ]
+        );
+        // A variable is loaded.
+        let binary = Compiler::compile("let w = 5\nelement d { attribute width w }").unwrap();
+        assert!(binary
+            .instructions
+            .contains(&Instruction::Load("w".to_string())));
+    }
+
+    #[test]
+    fn test_attribute_value_is_type_checked() {
+        let err = Compiler::compile("element d { attribute width missing }")
+            .expect_err("an undefined variable in an attribute must be refused");
+        assert!(err.to_string().contains("Undefined variable"), "{err}");
+        let errors = Compiler::type_check("element d { attribute width missing }")
+            .expect_err("type_check must see the attribute too");
+        assert!(errors.has_errors());
+    }
+
+    #[test]
+    fn test_attribute_uses_unrolled_loop_variable() {
+        let source = r#"for c in ["a", "b"] { element e { attribute id c } }"#;
+        let binary = Compiler::compile(source).unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                def(1, "e"),
+                push_str("a"),
+                set_attr(1, "id"),
+                def(2, "e"),
+                push_str("b"),
+                set_attr(2, "id"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_top_level_attribute_is_not_a_statement() {
+        // Leftover input is dropped without an error (see `parse_source`), so
+        // a lone `attribute` line compiles to nothing, and cuts off what
+        // follows it.
+        let binary = Compiler::compile("attribute x \"y\"").unwrap();
+        assert!(binary.instructions.is_empty());
+        let binary = Compiler::compile("element a {}\nattribute x \"y\"\nelement b {}").unwrap();
+        assert_eq!(binary.instructions, vec![def(1, "a")]);
+    }
+
+    #[test]
+    fn test_empty_string_literal() {
+        let binary = Compiler::compile("let s = \"\"").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![push_str(""), Instruction::Store("s".to_string())]
+        );
+        let binary = Compiler::compile("element d { attribute title \"\" }").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![def(1, "d"), push_str(""), set_attr(1, "title")]
+        );
+    }
+
+    #[test]
+    fn test_many_attribute_lines_are_refused() {
+        // Far past the source size limit.
+        let mut source = String::from("element a {\n");
+        for _ in 0..100_000 {
+            source.push_str("attribute a 1\n");
+        }
+        source.push('}');
+        let err = Compiler::compile(&source).expect_err("must be refused");
+        assert!(err.to_string().contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn test_attribute_instructions_count_against_the_program_limit() {
+        // Under the source size limit, but each attribute is 40 instructions.
+        let line = format!("attribute a x{}\n", "+x".repeat(19));
+        let mut source = String::from("let x = 1\nelement a {\n");
+        for _ in 0..4_000 {
+            source.push_str(&line);
+        }
+        source.push('}');
+        assert!(source.len() < MAX_SOURCE_BYTES);
+        let err = Compiler::compile(&source).expect_err("must be refused");
+        assert!(err.to_string().contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn test_deep_attribute_expression_rejected() {
+        let n = 1_000;
+        let source = format!(
+            "element a {{ attribute x {}1{} }}",
+            "(".repeat(n),
+            ")".repeat(n)
+        );
+        assert_limit_error(&source);
     }
 
     #[test]

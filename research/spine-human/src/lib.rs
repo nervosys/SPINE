@@ -172,12 +172,12 @@ fn sanitize_identifier(s: &str) -> Option<String> {
 
 /// Make `s` safe to put between double quotes in generated HLS.
 ///
-/// `parse_string_lit` is `"` then `take_while1(|c| c != '"')` then `"`: there
+/// `parse_string_lit` is `"` then `take_while(|c| c != '"')` then `"`: there
 /// is no escape syntax, so a backslash-quote still ends the string. Every `"`
 /// is therefore replaced with `'`, and every control character (including
 /// newlines) with a space. All other characters are accepted inside a string.
-/// An empty result is not a valid literal (`take_while1`), so callers skip
-/// empty text.
+/// An empty result is a valid literal (`""`); text nodes still skip it
+/// because an empty text node carries nothing.
 fn sanitize_string(s: &str) -> String {
     s.chars()
         .map(|c| match c {
@@ -397,8 +397,12 @@ impl HumanTranspiler {
                         // Parse inline CSS
                         Self::convert_css(value, hls, indent + 1);
                     } else if name.starts_with("on") {
-                        // Parse JS event listeners
-                        Self::convert_js_event(name, value, hls, indent + 1);
+                        // Event handler attributes (`onclick`, ...) are dropped
+                        // on purpose. They were written as `on_NAME -> emit(..)`
+                        // lines carrying the page's JavaScript text, which the
+                        // grammar has no syntax for (events are not parsed), so
+                        // they only broke the program. The page's script is
+                        // never part of the generated program.
                     } else if let Some(attr_name) = sanitize_identifier(name) {
                         hls.push_str(&format!(
                             "{}  attribute {} \"{}\"\n",
@@ -477,24 +481,6 @@ impl HumanTranspiler {
                 ));
             }
         }
-    }
-
-    fn convert_js_event(name: &str, value: &str, hls: &mut String, indent: usize) {
-        let indent_str = "  ".repeat(indent);
-        let event_name = name.strip_prefix("on").unwrap_or(name);
-        let Some(ident) = sanitize_identifier(event_name) else {
-            return;
-        };
-
-        // Map common events to HLS event emitters. The identifier form is
-        // bare (`on_{}`); the string form goes inside `emit("...")`.
-        hls.push_str(&format!(
-            "{}on_{} -> emit(\"{}\", {{ \"script\": \"{}\" }})\n",
-            indent_str,
-            ident,
-            sanitize_string(event_name),
-            sanitize_string(value)
-        ));
     }
 }
 
@@ -630,6 +616,7 @@ impl ReasoningEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spine_protocol::Instruction;
 
     #[test]
     fn test_transpile_simple() {
@@ -690,6 +677,79 @@ mod tests {
         let caps = caps(&bin);
         assert!(!caps.contains(&"evil"), "{caps:?}");
         assert!(caps.contains(&"network"), "{caps:?}");
+    }
+
+    fn tags(bin: &SpineBinary) -> Vec<&str> {
+        bin.instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::DefineElement { tag, .. } => Some(tag.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn attribute_keys(bin: &SpineBinary) -> Vec<&str> {
+        bin.instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::SetAttributeFromStack { key, .. } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_page_compiles_with_attributes_state_and_no_handlers() {
+        let html = r#"<body><a href="https://example.org/" class="x">Hi</a><form><input type="text" name="q"><button onclick="evil()">Go</button></form></body>"#;
+        let bin = HumanTranspiler::transpile(html, "", "").unwrap();
+
+        let tags = tags(&bin);
+        for expected in ["Link", "Form", "Input", "Button"] {
+            assert!(tags.contains(&expected), "{expected} missing from {tags:?}");
+        }
+
+        // `href` is set from a pushed string.
+        assert!(bin.instructions.windows(2).any(|w| matches!(
+            (&w[0], &w[1]),
+            (Instruction::Push(v), Instruction::SetAttributeFromStack { key, .. })
+                if key == "href" && v.as_str() == Some("https://example.org/")
+        )));
+
+        // The `state q = ""` line parsed, so the capabilities after it did too.
+        assert!(bin
+            .instructions
+            .contains(&Instruction::DeclareStateFromStack {
+                name: "q".to_string()
+            }));
+        assert!(caps(&bin).contains(&"network"), "{:?}", caps(&bin));
+
+        // The `onclick` handler, and its script, are not in the program.
+        assert!(!format!("{bin:?}").contains("evil"));
+        assert!(!attribute_keys(&bin).contains(&"onclick"));
+    }
+
+    #[test]
+    fn test_inline_css_becomes_attributes_even_when_empty() {
+        let html = r#"<body><p style="color: red; margin:">x</p></body>"#;
+        let bin = HumanTranspiler::transpile(html, "", "").unwrap();
+        let keys = attribute_keys(&bin);
+        assert!(keys.contains(&"color"), "{keys:?}");
+        assert!(keys.contains(&"margin"), "{keys:?}");
+    }
+
+    #[test]
+    fn test_attribute_payloads_cannot_add_capability() {
+        // Quotes and newlines in attribute values, inline CSS and attribute
+        // names must stay inside their string or identifier.
+        let html = "<body><p title='a\"\ncapability evil' style='color:red\"\ncapability evil' x\"y='1\"\n}\ncapability evil'>t</p></body>";
+        let bin = HumanTranspiler::transpile(html, "", "").unwrap();
+        let caps = caps(&bin);
+        assert!(!caps.contains(&"evil"), "{caps:?}");
+        assert!(caps.contains(&"network"), "{caps:?}");
+        assert!(caps.contains(&"storage"), "{caps:?}");
+        // Nothing but the program's own elements.
+        assert_eq!(tags(&bin), vec!["Root", "P"]);
     }
 
     #[test]
