@@ -20,7 +20,7 @@ use crate::{err, ErrorResponse};
 
 /// Most JSON values and object keys a request body may hold on a route with
 /// the 8 MiB body limit. The mesh bounds its envelopes at the same figure.
-pub const MAX_JSON_BODY_ITEMS: usize = 262_144;
+pub(crate) const MAX_JSON_BODY_ITEMS: usize = 262_144;
 
 /// Most JSON values and object keys the `/v1/resources` upload body may hold.
 ///
@@ -29,13 +29,13 @@ pub const MAX_JSON_BODY_ITEMS: usize = 262_144;
 /// route therefore still decodes a large body. A `Vec<u8>` is one byte per
 /// item, so the expansion there is small; the `record: Value` beside it is
 /// what the 65,536 items of slack cover.
-pub const MAX_RESOURCE_UPLOAD_ITEMS: usize = MAX_RESOURCE_BYTES + 65_536;
+pub(crate) const MAX_RESOURCE_UPLOAD_ITEMS: usize = MAX_RESOURCE_BYTES + 65_536;
 
 /// The rejection of [`BoundedJson`]: a status and the crate's JSON error body.
-pub type BoundedJsonRejection = (StatusCode, Json<ErrorResponse>);
+pub(crate) type BoundedJsonRejection = (StatusCode, Json<ErrorResponse>);
 
 /// [`BoundedJson`] for `/v1/resources`; see [`MAX_RESOURCE_UPLOAD_ITEMS`].
-pub type ResourceJson<T> = BoundedJson<T, MAX_RESOURCE_UPLOAD_ITEMS>;
+pub(crate) type ResourceJson<T> = BoundedJson<T, MAX_RESOURCE_UPLOAD_ITEMS>;
 
 /// Like `axum::Json<T>` for a request body, but a body holding more than
 /// `MAX` JSON items is refused with `413` before it is decoded.
@@ -44,7 +44,7 @@ pub type ResourceJson<T> = BoundedJson<T, MAX_RESOURCE_UPLOAD_ITEMS>;
 /// `+json` type; the body extractor's own status when the body cannot be read
 /// (`413` over the route's `DefaultBodyLimit`); `413` over `MAX` items; `400`
 /// for malformed JSON; `422` for well-formed JSON that is not a `T`.
-pub struct BoundedJson<T, const MAX: usize = MAX_JSON_BODY_ITEMS>(pub T);
+pub(crate) struct BoundedJson<T, const MAX: usize = MAX_JSON_BODY_ITEMS>(pub T);
 
 impl<T, S, const MAX: usize> FromRequest<S> for BoundedJson<T, MAX>
 where
