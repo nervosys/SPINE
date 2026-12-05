@@ -1329,7 +1329,7 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("exceeds"));
         // Exactly at the cap is accepted.
-        let at_cap = vec![b'a'; 100];
+        let at_cap = [b'a'; 100];
         let buf = read_bounded_message(&at_cap[..], 100, Duration::from_secs(5))
             .await
             .unwrap();
