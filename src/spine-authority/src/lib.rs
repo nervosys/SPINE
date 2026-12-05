@@ -66,6 +66,6 @@ pub use state::{
     NonceRecord, RevocationSet, RevocationView, Spent, UsageLedger, UsageRecord, RATE_WINDOW_SECS,
 };
 pub use verification::{
-    verify, verify_encoded, verify_encoded_with_invocation, Decision, Denial, RevocationBounds,
-    VerifyContext, MAX_CLOCK_SKEW_SECS,
+    recheck_ledger, verify, verify_encoded, verify_encoded_with_invocation, Decision, Denial,
+    RevocationBounds, VerifyContext, MAX_CLOCK_SKEW_SECS,
 };

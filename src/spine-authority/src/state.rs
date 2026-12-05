@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::grant::{Chain, GrantId, Limits, PublicKey};
-use crate::verification::{over, Decision};
+use crate::verification::{limit_exhausted, Decision};
 
 /// Length, in seconds, of the rolling window the `rate` limit counts calls in.
 pub const RATE_WINDOW_SECS: u64 = 60;
@@ -695,10 +695,7 @@ impl MemoryLedger {
 /// Whether one more charge of `decision` would put a grant with `limits` and
 /// `spent` over a ceiling. The same test as step 11 of verification.
 fn exceeds(spent: &Spent, limits: &Limits, decision: &Decision) -> bool {
-    over(spent.calls, 1, limits.calls)
-        || over(spent.cost, decision.cost, limits.cost)
-        || over(spent.bytes, decision.bytes, limits.bytes)
-        || over(spent.recent_calls, 1, limits.rate)
+    limit_exhausted(spent, limits, decision.cost, decision.bytes)
 }
 
 impl UsageLedger for MemoryLedger {

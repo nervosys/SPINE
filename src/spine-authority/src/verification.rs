@@ -27,7 +27,7 @@ use crate::grant::{
     MAX_CHAIN_DEPTH, MAX_GRANT_BYTES,
 };
 use crate::invocation::{Invocation, MAX_INVOCATION_BYTES, MAX_INVOCATION_RESOURCES};
-use crate::state::{RevocationView, UsageLedger};
+use crate::state::{RevocationView, Spent, UsageLedger};
 
 /// The largest clock skew a verifier may allow, in seconds. A larger value in
 /// [`VerifyContext::skew_secs`] is reduced to this.
@@ -295,6 +295,67 @@ pub(crate) fn over(spent: u64, add: u64, limit: Option<u64>) -> bool {
     }
 }
 
+/// Whether one more call, of `cost` and `bytes`, would put a grant with
+/// `limits` and `spent` over a ceiling. The one place the step 11 arithmetic
+/// lives; the ledger's own charge uses it too.
+pub(crate) fn limit_exhausted(spent: &Spent, limits: &Limits, cost: u64, bytes: u64) -> bool {
+    over(spent.calls, 1, limits.calls)
+        || over(spent.cost, cost, limits.cost)
+        || over(spent.bytes, bytes, limits.bytes)
+        || over(spent.recent_calls, 1, limits.rate)
+}
+
+/// Step 11 over the grants of a chain, given as (id, limits) in chain order.
+/// A grant without a limit is skipped; one with a limit the ledger cannot
+/// report on is `UsageUnknown`.
+fn check_usage<'a>(
+    grants: impl Iterator<Item = (&'a GrantId, &'a Limits)>,
+    cost: u64,
+    bytes: u64,
+    now: u64,
+    ledger: &dyn UsageLedger,
+) -> Result<(), Denial> {
+    for (id, limits) in grants {
+        if !limits.any() {
+            continue;
+        }
+        let spent = match ledger.spent(id, now) {
+            Some(spent) => spent,
+            None => return Err(Denial::UsageUnknown),
+        };
+        if limit_exhausted(&spent, limits, cost, bytes) {
+            return Err(Denial::LimitExhausted);
+        }
+    }
+    Ok(())
+}
+
+/// Repeats, against `ledger`, exactly the checks of [`verify`] that depend on
+/// the ledger, for a [`Decision`] that `verify` accepted against another view
+/// of it (a snapshot taken before the signatures were verified): the
+/// invocation's time below the low-water mark and a nonce already seen (both
+/// step 9), then the limits of every limited grant (step 11). The denials are
+/// those `verify` gives.
+///
+/// This is a refusal with the right reason, not the authority: the ledger's
+/// own charge ([`crate::MemoryLedger::charge`]) checks the same things again
+/// atomically with the write. Call this and the charge under one lock.
+pub fn recheck_ledger(decision: &Decision, ledger: &dyn UsageLedger) -> Result<(), Denial> {
+    if decision.invocation_time < ledger.low_water() {
+        return Err(Denial::InvocationBelowFloor);
+    }
+    if ledger.nonce_seen(&decision.invoker, &decision.nonce) {
+        return Err(Denial::NonceReplayed);
+    }
+    check_usage(
+        decision.chain_ids.iter().zip(decision.chain_limits.iter()),
+        decision.cost,
+        decision.bytes,
+        decision.now,
+        ledger,
+    )
+}
+
 fn check_limits(chain: &Chain, invocation: &Invocation) -> Result<(), Denial> {
     if chain.is_empty() || chain.len() > MAX_CHAIN_DEPTH {
         return Err(Denial::ChainLimits);
@@ -515,23 +576,14 @@ pub fn verify(
     }
 
     // Step 11: stateful limits, charged against every grant of the chain.
-    for (grant, id) in chain.grants.iter().zip(ids.iter()) {
-        let limits = &grant.body.limits;
-        if !limits.any() {
-            continue;
-        }
-        let spent = match ledger.spent(id, ctx.now) {
-            Some(spent) => spent,
-            None => return Err(Denial::UsageUnknown),
-        };
-        let exhausted = over(spent.calls, 1, limits.calls)
-            || over(spent.cost, invocation.body.cost, limits.cost)
-            || over(spent.bytes, invocation.body.bytes, limits.bytes)
-            || over(spent.recent_calls, 1, limits.rate);
-        if exhausted {
-            return Err(Denial::LimitExhausted);
-        }
-    }
+    check_usage(
+        ids.iter()
+            .zip(chain.grants.iter().map(|grant| &grant.body.limits)),
+        invocation.body.cost,
+        invocation.body.bytes,
+        ctx.now,
+        ledger,
+    )?;
 
     let chain_limits: Vec<Limits> = chain.grants.iter().map(|g| g.body.limits).collect();
     let chain_expiries: Vec<u64> = chain.grants.iter().map(|g| g.body.exp).collect();

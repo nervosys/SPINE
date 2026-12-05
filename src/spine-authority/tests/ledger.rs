@@ -6,8 +6,9 @@ mod common;
 
 use common::*;
 use spine_authority::{
-    verify, Chain, ChargeError, Decision, Denial, Effect, Grant, GrantId, LedgerConfig, Limits,
-    MemoryLedger, RevocationSet, UsageLedger, RATE_WINDOW_SECS,
+    recheck_ledger, verify, Chain, ChargeError, Decision, Denial, Effect, Grant, GrantId,
+    LedgerConfig, Limits, MemoryLedger, PublicKey, RevocationSet, Spent, UsageLedger,
+    RATE_WINDOW_SECS,
 };
 
 /// Verifies the standard invocation (nonce byte `n`) against `ledger`.
@@ -449,4 +450,78 @@ fn the_rate_window_keeps_one_counter_per_second_not_one_per_call() {
     assert_eq!(ledger.spent(&id, 1_000).unwrap().recent_calls, 200);
     assert_eq!(ledger.spent(&id, 1_059).unwrap().recent_calls, 200);
     assert_eq!(ledger.spent(&id, 1_060).unwrap().recent_calls, 0);
+}
+
+/// A ledger that remembers no nonce, has no mark and cannot say what was used.
+struct Blind;
+
+impl UsageLedger for Blind {
+    fn nonce_seen(&self, _invoker: &PublicKey, _nonce: &[u8; 16]) -> bool {
+        false
+    }
+
+    fn spent(&self, _id: &GrantId, _now: u64) -> Option<Spent> {
+        None
+    }
+
+    fn low_water(&self) -> u64 {
+        0
+    }
+}
+
+#[test]
+fn recheck_ledger_repeats_the_ledger_checks_of_verification() {
+    let now = 1_000;
+
+    // Nothing recorded: a decision with no limited grant passes.
+    let mut ledger = MemoryLedger::new();
+    assert_eq!(recheck_ledger(&nonce_only(1, now, now), &ledger), Ok(()));
+
+    // Dated below the low-water mark: step 9.
+    ledger.restore_floor(now);
+    assert_eq!(
+        recheck_ledger(&nonce_only(1, now - 1, now), &ledger),
+        Err(Denial::InvocationBelowFloor)
+    );
+    assert_eq!(recheck_ledger(&nonce_only(1, now, now), &ledger), Ok(()));
+
+    // Nonce seen: step 9.
+    ledger.charge(&nonce_only(1, now, now)).unwrap();
+    assert_eq!(
+        recheck_ledger(&nonce_only(1, now, now), &ledger),
+        Err(Denial::NonceReplayed)
+    );
+    assert_eq!(recheck_ledger(&nonce_only(2, now, now), &ledger), Ok(()));
+
+    // A limit used up: step 11. Another grant without one is not asked.
+    let limited = [0x70u8; 32];
+    let one_call = Limits {
+        calls: Some(1),
+        ..Limits::default()
+    };
+    assert_eq!(
+        recheck_ledger(&one_grant(limited, one_call, now + 100, 3, now), &ledger),
+        Ok(())
+    );
+    ledger
+        .charge(&one_grant(limited, one_call, now + 100, 3, now))
+        .unwrap();
+    assert_eq!(
+        recheck_ledger(&one_grant(limited, one_call, now + 100, 4, now), &ledger),
+        Err(Denial::LimitExhausted)
+    );
+    assert_eq!(
+        recheck_ledger(
+            &one_grant([0x71u8; 32], one_call, now + 100, 4, now),
+            &ledger
+        ),
+        Ok(())
+    );
+
+    // A ledger that cannot say what was used: step 11, for a limited grant only.
+    assert_eq!(
+        recheck_ledger(&one_grant(limited, one_call, now + 100, 5, now), &Blind),
+        Err(Denial::UsageUnknown)
+    );
+    assert_eq!(recheck_ledger(&nonce_only(5, now, now), &Blind), Ok(()));
 }

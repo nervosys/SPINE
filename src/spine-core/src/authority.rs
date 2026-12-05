@@ -9,7 +9,8 @@
 //!   class and the node resource a caller must hold a grant for.
 //! * [`AuthorityGate`] verifies an encoded chain and invocation, checks that
 //!   the invocation covers the command actually being run, and charges the
-//!   usage ledger, all under one lock.
+//!   usage ledger; verification runs outside the ledger lock (see
+//!   [`AuthorityGate::authorize`]).
 //! * [`AuthorityGate::issue_self_root`] issues the root grant of single-user
 //!   mode: the node's key grants an audience its whole resource tree.
 //!
@@ -48,8 +49,8 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use ed25519_dalek::SigningKey;
 use spine_authority::{
-    verify_encoded_with_invocation, Action, Chain, ChargeError, Decision, Denial, Effect,
-    FeedError, Grant, GrantId, GrantSpec, Invocation, IssueError, LedgerConfig, Limits,
+    recheck_ledger, verify_encoded_with_invocation, Action, Chain, ChargeError, Decision, Denial,
+    Effect, FeedError, Grant, GrantId, GrantSpec, Invocation, IssueError, LedgerConfig, Limits,
     MemoryLedger, PublicKey, Receipt, ReceiptError, ResourceName, ResourcePattern, Revocation,
     RevocationBounds, RevocationSet, RevocationView, Spent, UsageLedger, VerifyContext,
     MAX_CHAIN_DEPTH, MAX_CLOCK_SKEW_SECS,
@@ -591,6 +592,57 @@ impl UsageLedger for GateLedger {
     }
 }
 
+/// What phase 1 of [`AuthorityGate::authorize`] read from the ledger, so that
+/// verification can run without the ledger's lock. It answers the two checks
+/// of step 9 that need the ledger from what was read, and answers `spent` with
+/// "nothing" (the limits are checked for real, under the lock, by
+/// [`recheck_ledger`] and the charge). Verification therefore refuses a stale
+/// or replayed invocation at the same point as it would against the ledger
+/// itself, before any signature is verified.
+struct LedgerSnapshot {
+    low_water: u64,
+    /// The invoker and nonce of the invocation, and whether the ledger had
+    /// seen them. `None`: the invocation did not decode, so verification
+    /// refuses it before it asks.
+    nonce: Option<(PublicKey, [u8; 16], bool)>,
+}
+
+impl LedgerSnapshot {
+    fn take(ledger: &GateLedger, invocation_bytes: &[u8]) -> LedgerSnapshot {
+        let nonce = Invocation::decode(invocation_bytes).ok().map(|invocation| {
+            let body = &invocation.body;
+            let seen = ledger.nonce_seen(&body.invoker, &body.nonce);
+            (body.invoker, body.nonce, seen)
+        });
+        LedgerSnapshot {
+            low_water: ledger.low_water(),
+            nonce,
+        }
+    }
+}
+
+impl UsageLedger for LedgerSnapshot {
+    fn nonce_seen(&self, invoker: &PublicKey, nonce: &[u8; 16]) -> bool {
+        match self.nonce {
+            Some((snapshot_invoker, snapshot_nonce, seen))
+                if snapshot_invoker == *invoker && snapshot_nonce == *nonce =>
+            {
+                seen
+            }
+            // Asked about something else than was read: refuse.
+            _ => true,
+        }
+    }
+
+    fn spent(&self, _id: &GrantId, _now: u64) -> Option<Spent> {
+        Some(Spent::default())
+    }
+
+    fn low_water(&self) -> u64 {
+        self.low_water
+    }
+}
+
 /// Most signed revocation records one gate holds at once, over its whole life.
 /// Records are never dropped while the node runs (a revocation is permanent),
 /// so a reload that would take the union past this refuses instead.
@@ -917,8 +969,8 @@ impl AuthorityGate {
     /// In order:
     ///
     /// 1. The eleven verification steps ([`verify_encoded_with_invocation`]) against this
-    ///    node's key, `session`, the trusted roots, the revocation set and the
-    ///    ledger.
+    ///    node's key, `session`, the trusted roots, the revocation set and a
+    ///    snapshot of the ledger.
     /// 2. The invocation's action equals the command's ([`classify`]).
     /// 3. The invocation's declared effect class is the command's or higher.
     /// 4. The invocation names exactly one resource: the command's node
@@ -927,10 +979,23 @@ impl AuthorityGate {
     /// 6. The ledger records the nonce and charges every limited grant of the
     ///    chain.
     ///
-    /// The ledger is locked from before 1 until after 6, so of two concurrent
-    /// calls with one nonce, or two that would together pass a limit, only
-    /// the first is accepted. A refusal at any point changes nothing: no
-    /// nonce is recorded and nothing is charged.
+    /// Three phases. The ledger lock is held briefly at the start, to read the
+    /// low-water mark and whether the nonce was seen, and released; steps 1 to
+    /// 5 then run without it, so the up to nine signature verifications of
+    /// one request do not queue behind every other connection's. Verification
+    /// asks the snapshot the same questions in the same order as it would ask
+    /// the ledger, so a stale or replayed invocation is refused before any
+    /// signature is verified, with the same denial. The ledger is locked again
+    /// for the last phase: [`recheck_ledger`] repeats the ledger-dependent
+    /// checks (step 9: below the mark, nonce seen; step 11: the limits)
+    /// against the real ledger, and 6 charges it, under that one lock. The
+    /// charge checks the nonce, the mark and every limit again and records
+    /// atomically, so of two concurrent calls with one nonce, or two that would
+    /// together pass a limit, only the first is accepted, whatever each
+    /// snapshot said. The revocation read lock is held throughout and the
+    /// order is revocations, then ledger. A refusal at any point changes
+    /// nothing: no nonce is recorded and nothing is charged. A request that
+    /// fails 2 to 5 and would also exceed a limit is refused for 2 to 5.
     pub fn authorize(
         &self,
         chain_bytes: &[Vec<u8>],
@@ -948,11 +1013,17 @@ impl AuthorityGate {
             .revocations
             .read()
             .map_err(|_| Refusal::from(RefusalCause::RevocationsUnavailable))?;
-        let mut ledger = self
-            .ledger
-            .lock()
-            .map_err(|_| Refusal::from(RefusalCause::LedgerUnavailable))?;
 
+        // Phase 1: the ledger, briefly.
+        let snapshot = {
+            let ledger = self
+                .ledger
+                .lock()
+                .map_err(|_| Refusal::from(RefusalCause::LedgerUnavailable))?;
+            LedgerSnapshot::take(&ledger, invocation_bytes)
+        };
+
+        // Phase 2: verification and the gate's own checks, no ledger lock.
         let mut ctx =
             VerifyContext::new(now, self.recipient, session, self.trusted_roots.as_slice());
         ctx.skew_secs = self.settings.skew_secs;
@@ -964,7 +1035,7 @@ impl AuthorityGate {
             invocation_bytes,
             &ctx,
             &*revocations,
-            &*ledger,
+            &snapshot,
         )
         .map_err(|denial| Refusal::from(RefusalCause::Verification(denial)))?;
 
@@ -982,7 +1053,17 @@ impl AuthorityGate {
             return Err(RefusalCause::OperationMismatch.into());
         }
 
+        // Phase 3: the ledger is authoritative. Check again what depends on
+        // it, so a refusal keeps its step and denial, then charge; the charge
+        // checks all of it once more, atomically with the write.
+        let mut ledger = self
+            .ledger
+            .lock()
+            .map_err(|_| Refusal::from(RefusalCause::LedgerUnavailable))?;
+        recheck_ledger(&decision, &*ledger)
+            .map_err(|denial| Refusal::from(RefusalCause::Verification(denial)))?;
         ledger.charge(&decision).map_err(Refusal::from)?;
+        drop(ledger);
 
         Ok(Authorized {
             invocation,
@@ -1732,6 +1813,73 @@ mod tests {
         );
         assert_eq!(refusal.step(), 9);
         assert!(world.attempt(&command, world.body(&command, 2)).is_ok());
+    }
+
+    #[test]
+    fn a_replay_over_a_corrupted_chain_is_refused_as_a_replay_before_any_signature() {
+        let world = World::new();
+        let command = resolve();
+        assert!(world.attempt(&command, world.body(&command, 1)).is_ok());
+
+        // The same chain with the leaf's signature flipped. The grant id does
+        // not cover the signature, so the invocation still cites it.
+        let mut bad_leaf = world.leaf.clone();
+        bad_leaf.signature[0] ^= 1;
+        let bad_chain = vec![world.root.encode().unwrap(), bad_leaf.encode().unwrap()];
+        let authorize = |nonce: u8| {
+            let invocation = world.sign(world.body(&command, nonce));
+            world.gate.authorize(
+                bad_chain.as_slice(),
+                invocation.as_slice(),
+                &command,
+                op_of(&command),
+                SESSION,
+                NOW,
+            )
+        };
+
+        // A fresh nonce reaches the signature check, so the corruption counts.
+        let refusal = authorize(2).unwrap_err();
+        assert_eq!(
+            refusal.cause(),
+            RefusalCause::Verification(Denial::BadGrantSignature)
+        );
+        // The replayed nonce is refused on the snapshot, before it.
+        let refusal = authorize(1).unwrap_err();
+        assert_eq!(
+            refusal.cause(),
+            RefusalCause::Verification(Denial::NonceReplayed)
+        );
+        assert_eq!(refusal.step(), 9);
+    }
+
+    #[test]
+    fn a_gate_mismatch_that_would_also_exceed_a_limit_is_refused_for_the_mismatch() {
+        let world = World::with_leaf_limits(Limits {
+            calls: Some(1),
+            ..Limits::default()
+        });
+        let command = navigate();
+        assert!(world.attempt(&command, world.body(&command, 1)).is_ok());
+
+        // The limit is spent, and the action is wrong as well: the gate's
+        // check comes first now (it was step 11 when the ledger was locked
+        // across verification).
+        let mut body = world.body(&command, 2);
+        body.act = Action::Read;
+        let refusal = world.attempt(&command, body).unwrap_err();
+        assert_eq!(refusal.cause(), RefusalCause::ActionMismatch);
+        assert_eq!(refusal.step(), 10);
+
+        // Nothing was charged and the nonce was not recorded: the same nonce
+        // is now refused for the limit, not as a replay.
+        let refusal = world
+            .attempt(&command, world.body(&command, 2))
+            .unwrap_err();
+        assert_eq!(
+            refusal.cause(),
+            RefusalCause::Verification(Denial::LimitExhausted)
+        );
     }
 
     #[test]
