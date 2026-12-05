@@ -1980,9 +1980,9 @@ mod tests {
         // Structure inside a string is text, also after an escaped quote
         // and an escaped backslash.
         assert!(json_items_within(br#"",,,,[[[{{{:::""#, 1));
-        assert!(json_items_within(br#""a",,,,""#, 1));
-        assert!(!json_items_within(br#"["a\",1,2]"#, 3));
-        assert!(json_items_within(br#"["a\",1,2]"#, 4));
+        assert!(json_items_within(br#""a\",,,,""#, 1));
+        assert!(!json_items_within(br#"["a\\",1,2]"#, 3));
+        assert!(json_items_within(br#"["a\\",1,2]"#, 4));
     }
 
     #[tokio::test]

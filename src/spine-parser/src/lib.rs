@@ -152,7 +152,7 @@ pub fn parse_html(html: &str) -> anyhow::Result<UnifiedRepresentation> {
     let mut elements = Vec::new();
     if let Some(body) = document.select(body_selector()).next() {
         for child in body.children() {
-            if let Some(el) = parse_node(child) {
+            if let Some(el) = parse_node(child, 1) {
                 elements.push(el);
             }
         }
@@ -183,7 +183,32 @@ fn get_text(node: ego_tree::NodeRef<Node>) -> String {
     result
 }
 
-fn parse_node(node: ego_tree::NodeRef<Node>) -> Option<Element> {
+/// Deepest nesting of [`Element`]s a representation may have.
+///
+/// `parse_node` recurses once per level, and so do dropping, serialising
+/// and walking the result. A fetched page can nest hundreds of thousands
+/// of elements within its size limit, which would overflow the stack and
+/// abort the process. An element at this depth that would have children
+/// becomes its text instead: the words are kept, the structure below is
+/// not.
+pub const MAX_ELEMENT_DEPTH: usize = 128;
+
+/// `depth` is the depth of the element this call would return, counting
+/// the top level of the body as 1.
+fn parse_node(node: ego_tree::NodeRef<Node>, depth: usize) -> Option<Element> {
+    if depth >= MAX_ELEMENT_DEPTH {
+        // `get_text` walks the subtree with an iterator, not by recursion.
+        let text = match node.value() {
+            Node::Text(text) => text.trim().to_string(),
+            Node::Element(_) => get_text(node),
+            _ => String::new(),
+        };
+        return if text.is_empty() {
+            None
+        } else {
+            Some(Element::Text(text))
+        };
+    }
     match node.value() {
         Node::Text(text) => {
             let content = text.trim();
@@ -246,7 +271,7 @@ fn parse_node(node: ego_tree::NodeRef<Node>) -> Option<Element> {
                         if let Node::Element(child_el) = child.value() {
                             if child_el.name() == "li" {
                                 for li_child in child.children() {
-                                    if let Some(parsed) = parse_node(li_child) {
+                                    if let Some(parsed) = parse_node(li_child, depth + 1) {
                                         items.push(parsed);
                                     }
                                 }
@@ -279,7 +304,7 @@ fn parse_node(node: ego_tree::NodeRef<Node>) -> Option<Element> {
                 _ => {
                     let mut children = Vec::new();
                     for child in node.children() {
-                        if let Some(parsed) = parse_node(child) {
+                        if let Some(parsed) = parse_node(child, depth + 1) {
                             children.push(parsed);
                         }
                     }
@@ -432,6 +457,57 @@ mod agent_web_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn depth_of(element: &Element) -> usize {
+        match element {
+            Element::List { items, .. } => 1 + items.iter().map(depth_of).max().unwrap_or(0),
+            Element::Container { children, .. } => {
+                1 + children.iter().map(depth_of).max().unwrap_or(0)
+            }
+            _ => 1,
+        }
+    }
+
+    #[test]
+    fn deep_nesting_is_flattened_to_text_at_the_depth_limit() {
+        // Deep enough to matter and small enough for the HTML tree builder,
+        // whose scope checks walk the open elements at every tag.
+        let levels = 10_000;
+        let mut html = String::from("<html><body>");
+        for _ in 0..levels {
+            html.push_str("<div>");
+        }
+        html.push_str("deep words");
+        html.push_str("</body></html>");
+        let ur = parse_html(&html).unwrap();
+        assert_eq!(ur.elements.len(), 1);
+        assert!(depth_of(&ur.elements[0]) <= MAX_ELEMENT_DEPTH);
+        // The words under the limit are kept.
+        let json = serde_json::to_string(&ur).unwrap();
+        assert!(json.contains("deep words"), "text was lost");
+
+        // The same through lists, which recurse by another arm.
+        let mut html = String::from("<html><body>");
+        for _ in 0..levels {
+            html.push_str("<ul><li>");
+        }
+        html.push_str("deep words</body></html>");
+        let ur = parse_html(&html).unwrap();
+        assert!(ur.elements.iter().all(|e| depth_of(e) <= MAX_ELEMENT_DEPTH));
+    }
+
+    #[test]
+    fn nesting_under_the_limit_keeps_its_structure() {
+        let levels = 20;
+        let html = format!(
+            "<html><body>{}<p>x</p>{}</body></html>",
+            "<div>".repeat(levels),
+            "</div>".repeat(levels)
+        );
+        let ur = parse_html(&html).unwrap();
+        // Twenty divs, the paragraph, and its text.
+        assert_eq!(depth_of(&ur.elements[0]), levels + 2);
+    }
 
     #[test]
     fn test_parse_title_extraction() {
