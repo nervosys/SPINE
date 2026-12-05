@@ -29,9 +29,48 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
+use tokio::sync::{broadcast, mpsc, Mutex, RwLock, Semaphore};
 use uuid::Uuid;
+
+/// Largest cluster message a listener will buffer. The daemon only sends search
+/// queries and results, knowledge entries (bounded by its own knowledge limit),
+/// votes and plans, all far below this. `send_session_data` carries a `Vec<u8>`
+/// that serde_json writes as an array of numbers, so a session export of 8 MiB
+/// of page HTML needs more than 8 MiB on the wire; 16 MiB covers 8 MiB of HTML
+/// at normal JSON escaping plus other session state. Larger messages are
+/// refused by the sender with an error rather than sent and dropped.
+pub const MAX_CLUSTER_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Time allowed to read one whole cluster message from a connection.
+const CLUSTER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connections handled at once; further ones are dropped immediately.
+const MAX_CLUSTER_CONNECTIONS: usize = 64;
+/// Pause after a failed `accept` so descriptor exhaustion does not spin the loop.
+const CLUSTER_ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Read one cluster message (until EOF) holding at most `max_bytes`, within
+/// `read_timeout`. Reads at most `max_bytes + 1` bytes, so an oversized stream is
+/// refused without being buffered in full.
+async fn read_bounded_message<R>(
+    reader: R,
+    max_bytes: usize,
+    read_timeout: Duration,
+) -> Result<Vec<u8>>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    let read = tokio::time::timeout(read_timeout, reader.take(limit).read_to_end(&mut buf))
+        .await
+        .map_err(|_| anyhow::anyhow!("timed out reading cluster message"))?
+        .context("failed to read cluster message")?;
+    if read > max_bytes {
+        anyhow::bail!("cluster message exceeds {} bytes", max_bytes);
+    }
+    Ok(buf)
+}
 
 // =============================================================================
 // CLUSTER TYPES
@@ -452,188 +491,209 @@ impl ClusterNode {
         let id_clone = self.id;
 
         tokio::spawn(async move {
+            let permits = Arc::new(Semaphore::new(MAX_CLUSTER_CONNECTIONS));
             loop {
-                if let Ok((mut socket, _)) = listener.accept().await {
-                    let nodes = nodes_clone.clone();
-                    let event_tx = event_tx.clone();
-                    let id = id_clone;
+                let (mut socket, peer) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(e) => {
+                        // Descriptor exhaustion and similar errors persist; back off
+                        // instead of spinning.
+                        tracing::warn!("cluster accept failed: {}", e);
+                        tokio::time::sleep(CLUSTER_ACCEPT_BACKOFF).await;
+                        continue;
+                    }
+                };
+                let permit = match permits.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        tracing::warn!("cluster connection from {} dropped: at capacity", peer);
+                        drop(socket);
+                        continue;
+                    }
+                };
+                let nodes = nodes_clone.clone();
+                let event_tx = event_tx.clone();
+                let id = id_clone;
 
-                    tokio::spawn(async move {
-                        use tokio::io::AsyncReadExt;
-                        let mut buf = Vec::new();
-                        if socket.read_to_end(&mut buf).await.is_ok() {
-                            if let Ok(msg) = serde_json::from_slice::<ClusterMessage>(&buf) {
-                                match msg {
-                                    ClusterMessage::Heartbeat {
-                                        node_id,
-                                        load,
-                                        sessions_count,
-                                    } => {
-                                        if let Some(mut node) = nodes.get_mut(&node_id) {
-                                            node.last_heartbeat = current_time_millis();
-                                            node.load = load;
-                                            node.sessions_count = sessions_count;
-                                        }
-                                    }
-                                    ClusterMessage::SessionTransferRequest {
-                                        session_id,
-                                        from_node,
-                                        to_node,
-                                    } if to_node == id => {
-                                        let _ =
-                                            event_tx.send(ClusterEvent::SessionTransferRequested {
-                                                session_id,
-                                                from_node,
-                                            });
-                                    }
-                                    ClusterMessage::SessionTransferData { session_id, data } => {
-                                        let _ = event_tx.send(ClusterEvent::SessionDataReceived {
-                                            session_id,
-                                            data,
-                                        });
-                                    }
-                                    ClusterMessage::SearchRequest {
-                                        query,
-                                        request_id,
-                                        origin_node,
-                                    } if origin_node != id => {
-                                        let _ = event_tx.send(ClusterEvent::SearchRequested {
-                                            query,
-                                            request_id,
-                                            origin_node,
-                                        });
-                                    }
-                                    ClusterMessage::SearchResponse {
-                                        request_id,
-                                        results,
-                                        node_id,
-                                    } => {
-                                        let _ = event_tx.send(ClusterEvent::SearchResultReceived {
-                                            request_id,
-                                            results,
-                                            node_id,
-                                        });
-                                    }
-                                    ClusterMessage::UpdateCapabilities {
-                                        node_id,
-                                        capabilities,
-                                    } => {
-                                        if let Some(mut node) = nodes.get_mut(&node_id) {
-                                            node.capabilities = capabilities.clone();
-                                        }
-                                        let _ = event_tx.send(ClusterEvent::CapabilitiesUpdated {
-                                            node_id,
-                                            capabilities,
-                                        });
-                                    }
-                                    ClusterMessage::SyncKnowledge {
-                                        key,
-                                        value,
-                                        tags,
-                                        origin_node,
-                                    } if origin_node != id => {
-                                        let _ = event_tx.send(ClusterEvent::KnowledgeSynced {
-                                            key,
-                                            value,
-                                            tags,
-                                            origin_node,
-                                        });
-                                    }
-                                    ClusterMessage::SwarmSearchRequest {
-                                        query,
-                                        depth,
-                                        request_id,
-                                        origin_node,
-                                    } if origin_node != id => {
-                                        let _ = event_tx.send(ClusterEvent::SwarmSearchRequested {
-                                            query,
-                                            depth,
-                                            request_id,
-                                            origin_node,
-                                        });
-                                    }
-                                    ClusterMessage::TaskDelegation {
-                                        task,
-                                        target_agent_id,
-                                        origin_node,
-                                    } if origin_node != id => {
-                                        let _ = event_tx.send(ClusterEvent::TaskDelegated {
-                                            task,
-                                            target_agent_id,
-                                            origin_node,
-                                        });
-                                    }
-                                    ClusterMessage::ProposeKnowledge {
-                                        proposal_id,
-                                        key,
-                                        value,
-                                        tags,
-                                        origin_node,
-                                    } if origin_node != id => {
-                                        let _ = event_tx.send(ClusterEvent::KnowledgeProposed {
-                                            proposal_id,
-                                            key,
-                                            value,
-                                            tags,
-                                            origin_node,
-                                        });
-                                    }
-                                    ClusterMessage::KnowledgeVote {
-                                        proposal_id,
-                                        voter_id,
-                                        approved,
-                                        confidence,
-                                    } => {
-                                        let _ =
-                                            event_tx.send(ClusterEvent::KnowledgeVoteReceived {
-                                                proposal_id,
-                                                voter_id,
-                                                approved,
-                                                confidence,
-                                            });
-                                    }
-                                    ClusterMessage::CommitKnowledge {
-                                        proposal_id,
-                                        key,
-                                        value,
-                                        tags,
-                                    } => {
-                                        let _ = event_tx.send(ClusterEvent::KnowledgeCommitted {
-                                            proposal_id,
-                                            key,
-                                            value,
-                                            tags,
-                                        });
-                                    }
-                                    ClusterMessage::ProposeSwarmPlan { plan, origin_node }
-                                        if origin_node != id =>
-                                    {
-                                        let _ = event_tx.send(ClusterEvent::SwarmPlanProposed {
-                                            plan,
-                                            origin_node,
-                                        });
-                                    }
-                                    ClusterMessage::UpdatePlanTask {
-                                        plan_id,
-                                        task_id,
-                                        status,
-                                        result,
-                                        node_id,
-                                    } => {
-                                        let _ = event_tx.send(ClusterEvent::PlanTaskUpdated {
-                                            plan_id,
-                                            task_id,
-                                            status,
-                                            result,
-                                            node_id,
-                                        });
-                                    }
-                                    _ => {}
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let buf = match read_bounded_message(
+                        &mut socket,
+                        MAX_CLUSTER_MESSAGE_BYTES,
+                        CLUSTER_READ_TIMEOUT,
+                    )
+                    .await
+                    {
+                        Ok(buf) => buf,
+                        Err(e) => {
+                            tracing::warn!("cluster message from {} rejected: {}", peer, e);
+                            return;
+                        }
+                    };
+                    if let Ok(msg) = serde_json::from_slice::<ClusterMessage>(&buf) {
+                        match msg {
+                            ClusterMessage::Heartbeat {
+                                node_id,
+                                load,
+                                sessions_count,
+                            } => {
+                                if let Some(mut node) = nodes.get_mut(&node_id) {
+                                    node.last_heartbeat = current_time_millis();
+                                    node.load = load;
+                                    node.sessions_count = sessions_count;
                                 }
                             }
+                            ClusterMessage::SessionTransferRequest {
+                                session_id,
+                                from_node,
+                                to_node,
+                            } if to_node == id => {
+                                let _ = event_tx.send(ClusterEvent::SessionTransferRequested {
+                                    session_id,
+                                    from_node,
+                                });
+                            }
+                            ClusterMessage::SessionTransferData { session_id, data } => {
+                                let _ = event_tx
+                                    .send(ClusterEvent::SessionDataReceived { session_id, data });
+                            }
+                            ClusterMessage::SearchRequest {
+                                query,
+                                request_id,
+                                origin_node,
+                            } if origin_node != id => {
+                                let _ = event_tx.send(ClusterEvent::SearchRequested {
+                                    query,
+                                    request_id,
+                                    origin_node,
+                                });
+                            }
+                            ClusterMessage::SearchResponse {
+                                request_id,
+                                results,
+                                node_id,
+                            } => {
+                                let _ = event_tx.send(ClusterEvent::SearchResultReceived {
+                                    request_id,
+                                    results,
+                                    node_id,
+                                });
+                            }
+                            ClusterMessage::UpdateCapabilities {
+                                node_id,
+                                capabilities,
+                            } => {
+                                if let Some(mut node) = nodes.get_mut(&node_id) {
+                                    node.capabilities = capabilities.clone();
+                                }
+                                let _ = event_tx.send(ClusterEvent::CapabilitiesUpdated {
+                                    node_id,
+                                    capabilities,
+                                });
+                            }
+                            ClusterMessage::SyncKnowledge {
+                                key,
+                                value,
+                                tags,
+                                origin_node,
+                            } if origin_node != id => {
+                                let _ = event_tx.send(ClusterEvent::KnowledgeSynced {
+                                    key,
+                                    value,
+                                    tags,
+                                    origin_node,
+                                });
+                            }
+                            ClusterMessage::SwarmSearchRequest {
+                                query,
+                                depth,
+                                request_id,
+                                origin_node,
+                            } if origin_node != id => {
+                                let _ = event_tx.send(ClusterEvent::SwarmSearchRequested {
+                                    query,
+                                    depth,
+                                    request_id,
+                                    origin_node,
+                                });
+                            }
+                            ClusterMessage::TaskDelegation {
+                                task,
+                                target_agent_id,
+                                origin_node,
+                            } if origin_node != id => {
+                                let _ = event_tx.send(ClusterEvent::TaskDelegated {
+                                    task,
+                                    target_agent_id,
+                                    origin_node,
+                                });
+                            }
+                            ClusterMessage::ProposeKnowledge {
+                                proposal_id,
+                                key,
+                                value,
+                                tags,
+                                origin_node,
+                            } if origin_node != id => {
+                                let _ = event_tx.send(ClusterEvent::KnowledgeProposed {
+                                    proposal_id,
+                                    key,
+                                    value,
+                                    tags,
+                                    origin_node,
+                                });
+                            }
+                            ClusterMessage::KnowledgeVote {
+                                proposal_id,
+                                voter_id,
+                                approved,
+                                confidence,
+                            } => {
+                                let _ = event_tx.send(ClusterEvent::KnowledgeVoteReceived {
+                                    proposal_id,
+                                    voter_id,
+                                    approved,
+                                    confidence,
+                                });
+                            }
+                            ClusterMessage::CommitKnowledge {
+                                proposal_id,
+                                key,
+                                value,
+                                tags,
+                            } => {
+                                let _ = event_tx.send(ClusterEvent::KnowledgeCommitted {
+                                    proposal_id,
+                                    key,
+                                    value,
+                                    tags,
+                                });
+                            }
+                            ClusterMessage::ProposeSwarmPlan { plan, origin_node }
+                                if origin_node != id =>
+                            {
+                                let _ = event_tx
+                                    .send(ClusterEvent::SwarmPlanProposed { plan, origin_node });
+                            }
+                            ClusterMessage::UpdatePlanTask {
+                                plan_id,
+                                task_id,
+                                status,
+                                result,
+                                node_id,
+                            } => {
+                                let _ = event_tx.send(ClusterEvent::PlanTaskUpdated {
+                                    plan_id,
+                                    task_id,
+                                    status,
+                                    result,
+                                    node_id,
+                                });
+                            }
+                            _ => {}
                         }
-                    });
-                }
+                    }
+                });
             }
         });
 
@@ -644,6 +704,12 @@ impl ClusterNode {
     /// Broadcast a message to all healthy nodes
     pub async fn broadcast_message(&self, msg: ClusterMessage) -> Result<()> {
         let data = serde_json::to_vec(&msg)?;
+        anyhow::ensure!(
+            data.len() <= MAX_CLUSTER_MESSAGE_BYTES,
+            "cluster message of {} bytes exceeds the {} byte limit",
+            data.len(),
+            MAX_CLUSTER_MESSAGE_BYTES
+        );
         let nodes: Vec<_> = self
             .nodes
             .iter()
@@ -657,6 +723,7 @@ impl ClusterNode {
                 if let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await {
                     use tokio::io::AsyncWriteExt;
                     let _ = stream.write_all(&data).await;
+                    let _ = stream.shutdown().await;
                 }
             });
         }
@@ -818,11 +885,18 @@ impl ClusterNode {
                 node_id: self.id,
             };
             let data = serde_json::to_vec(&msg)?;
+            anyhow::ensure!(
+                data.len() <= MAX_CLUSTER_MESSAGE_BYTES,
+                "cluster message of {} bytes exceeds the {} byte limit",
+                data.len(),
+                MAX_CLUSTER_MESSAGE_BYTES
+            );
             let addr = node.address;
             tokio::spawn(async move {
                 if let Ok(mut stream) = tokio::net::TcpStream::connect(addr).await {
                     use tokio::io::AsyncWriteExt;
                     let _ = stream.write_all(&data).await;
+                    let _ = stream.shutdown().await;
                 }
             });
             Ok(())
@@ -1230,5 +1304,44 @@ mod tests {
 
         let conn = client.get_connection(Some(&session_id));
         assert_eq!(conn, Some(addr));
+    }
+
+    #[tokio::test]
+    async fn bounded_read_accepts_legitimate_message() {
+        let msg = ClusterMessage::Heartbeat {
+            node_id: Uuid::new_v4(),
+            load: 0.5,
+            sessions_count: 3,
+        };
+        let data = serde_json::to_vec(&msg).unwrap();
+        let buf = read_bounded_message(&data[..], 1024, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(serde_json::from_slice::<ClusterMessage>(&buf).is_ok());
+    }
+
+    #[tokio::test]
+    async fn bounded_read_refuses_oversized_stream_without_buffering_it() {
+        // An endless reader: only the cap plus one byte may be consumed.
+        let reader = tokio::io::repeat(b'a');
+        let err = read_bounded_message(reader, 100, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds"));
+        // Exactly at the cap is accepted.
+        let at_cap = vec![b'a'; 100];
+        let buf = read_bounded_message(&at_cap[..], 100, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(buf.len(), 100);
+    }
+
+    #[tokio::test]
+    async fn bounded_read_times_out_on_stream_that_never_finishes() {
+        let (_client, server) = tokio::io::duplex(64);
+        let err = read_bounded_message(server, 1024, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
     }
 }

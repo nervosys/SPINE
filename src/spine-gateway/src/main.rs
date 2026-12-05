@@ -935,7 +935,10 @@ fn build_router(state: Arc<AppState>, mode: auth::AuthMode) -> Router {
         )
         .route("/v1/agentic/capabilities", get(agentic_sse::capabilities))
         // Neural encoder-decoder protocols — embeddings + codec catalog.
-        .route("/v1/embeddings", post(agentic_sse::embeddings))
+        .route(
+            "/v1/embeddings",
+            post(agentic_sse::embeddings).layer(big_json()),
+        )
         .route("/v1/agentic/codecs", get(agentic_sse::codecs))
         // Namespace — spine:// resolution for clients that speak only HTTP.
         // Stateless, so deliberately not under /api/sessions/{id}.

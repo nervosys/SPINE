@@ -8,7 +8,7 @@
 use axum::extract::Json;
 use serde::Deserialize;
 use serde_json::json;
-use spine_protocol_research::{CodecRegistry, EmbeddingInput, EmbeddingRequest, TitansLatentCodec};
+use spine_protocol_research::{CodecRegistry, NeuralCodec, TitansLatentCodec};
 use std::sync::OnceLock;
 
 /// Process-wide codec registry. Lazily initialised on first access, and
@@ -38,69 +38,90 @@ fn default_embed_model() -> String {
     "spine:codec/titans/v1@dim=256,dtype=f32".into()
 }
 
-/// `POST /v1/embeddings` — OpenAI-shaped wrapper around [`EmbeddingRequest`].
-/// Internally:
-///
-/// 1. Reshape the OpenAI payload into [`EmbeddingRequest`].
-/// 2. Resolve the codec via the process registry.
-/// 3. Encode every input element to an encoded frame.
-/// 4. Project the f32 latent back into the OpenAI response shape so the
-///    existing client SDK reads `data[i].embedding` as a `[f32]`.
-///
-/// **Privacy note**: `skip_all` keeps embedding input out of tracing
-/// spans. The handler logs no input content.
-#[tracing::instrument(skip_all, fields(model = %req.model))]
-pub async fn embeddings(
-    Json(req): Json<EmbeddingsHttpReq>,
-) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    embeddings_with(registry(), req)
+/// Most inputs one `/v1/embeddings` request may carry. Each input becomes a
+/// 256-float vector in a JSON tree, so the count, not the body size, bounds the
+/// memory and response size.
+pub const MAX_EMBEDDING_INPUTS: usize = 256;
+
+/// Longest single input text, in bytes.
+pub const MAX_EMBEDDING_INPUT_BYTES: usize = 65_536;
+
+type EmbeddingError = (axum::http::StatusCode, String);
+
+/// A validated request: the codec to run and the texts to encode.
+struct EmbeddingJob {
+    codec: std::sync::Arc<dyn NeuralCodec>,
+    codec_id: String,
+    texts: Vec<String>,
 }
 
-/// [`embeddings`] against an explicit registry. Answers `503 no codecs
-/// registered` when `reg` is empty.
-fn embeddings_with(
-    reg: &CodecRegistry,
-    req: EmbeddingsHttpReq,
-) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+/// Turn the OpenAI `input` value into the texts to encode, refusing more than
+/// [`MAX_EMBEDDING_INPUTS`] of them or any longer than
+/// [`MAX_EMBEDDING_INPUT_BYTES`]. Nothing is encoded here.
+fn embedding_texts(input: serde_json::Value) -> Result<Vec<String>, EmbeddingError> {
     use axum::http::StatusCode;
 
-    // Map OpenAI's input to a SPINE EmbeddingInput.
-    let input = match &req.input {
-        serde_json::Value::String(s) => EmbeddingInput::Text(s.clone()),
-        serde_json::Value::Array(arr) => {
-            let texts: Result<Vec<String>, _> = arr
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(|s| s.to_string())
-                        .ok_or("array elements must be strings")
-                })
-                .collect();
-            match texts {
-                Ok(t) => EmbeddingInput::Texts(t),
-                Err(e) => return Err((StatusCode::BAD_REQUEST, e.to_string())),
+    let too_long = || {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("each input must be at most {MAX_EMBEDDING_INPUT_BYTES} bytes"),
+        )
+    };
+    match input {
+        serde_json::Value::String(s) => {
+            if s.len() > MAX_EMBEDDING_INPUT_BYTES {
+                return Err(too_long());
             }
+            Ok(vec![s])
         }
-        _ => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "input must be a string or array of strings".into(),
-            ))
+        serde_json::Value::Array(arr) => {
+            if arr.len() > MAX_EMBEDDING_INPUTS {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("at most {MAX_EMBEDDING_INPUTS} inputs per request"),
+                ));
+            }
+            let mut texts = Vec::with_capacity(arr.len());
+            for v in arr {
+                match v {
+                    serde_json::Value::String(s) => {
+                        if s.len() > MAX_EMBEDDING_INPUT_BYTES {
+                            return Err(too_long());
+                        }
+                        texts.push(s);
+                    }
+                    _ => {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "array elements must be strings".into(),
+                        ))
+                    }
+                }
+            }
+            Ok(texts)
         }
-    };
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "input must be a string or array of strings".into(),
+        )),
+    }
+}
 
-    let spine_req = EmbeddingRequest {
-        id: uuid::Uuid::new_v4().to_string(),
-        input,
-        codec: Some(req.model.clone()),
-        trace: None,
-    };
+/// Validate `req` and resolve its codec in `reg`. Answers `503 no codecs
+/// registered` when `reg` is empty. Nothing is encoded here.
+fn prepare_embeddings(
+    reg: &CodecRegistry,
+    req: EmbeddingsHttpReq,
+) -> Result<EmbeddingJob, EmbeddingError> {
+    use axum::http::StatusCode;
+
+    let texts = embedding_texts(req.input)?;
 
     // Resolve codec — fall back to the registry's first codec when the
     // client asked for one we don't have (keeps existing OpenAI SDK
     // smoke tests working with `text-embedding-3-large`).
     let codec_id = if reg.get(&req.model).is_some() {
-        req.model.clone()
+        req.model
     } else {
         reg.ids().first().cloned().ok_or((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -109,20 +130,23 @@ fn embeddings_with(
     };
 
     let codec = reg.get(&codec_id).expect("just resolved");
+    Ok(EmbeddingJob {
+        codec,
+        codec_id,
+        texts,
+    })
+}
 
-    // Encode each input.
-    let texts: Vec<String> = match &spine_req.input {
-        EmbeddingInput::Text(s) => vec![s.clone()],
-        EmbeddingInput::Texts(v) => v.clone(),
-        EmbeddingInput::Encoded(_) => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "Encoded input not supported by this gateway endpoint; use /v1/embeddings/raw"
-                    .into(),
-            ))
-        }
-    };
+/// Encode every text of `job` and shape the OpenAI response. CPU-bound and
+/// synchronous: the async handler runs it on the blocking pool.
+fn run_embeddings(job: EmbeddingJob) -> Result<Json<serde_json::Value>, EmbeddingError> {
+    use axum::http::StatusCode;
 
+    let EmbeddingJob {
+        codec,
+        codec_id,
+        texts,
+    } = job;
     let mut data = Vec::with_capacity(texts.len());
     let mut total_input_bytes: u64 = 0;
     for (i, text) in texts.iter().enumerate() {
@@ -160,6 +184,43 @@ fn embeddings_with(
     })))
 }
 
+/// `POST /v1/embeddings` — OpenAI-compatible embeddings. Internally:
+///
+/// 1. Validate the payload: at most [`MAX_EMBEDDING_INPUTS`] strings of at
+///    most [`MAX_EMBEDDING_INPUT_BYTES`] bytes each, else `400` before any
+///    encoding.
+/// 2. Resolve the codec via the process registry.
+/// 3. Encode every input on the blocking pool (the codec is synchronous).
+/// 4. Project the f32 latent back into the OpenAI response shape so the
+///    existing client SDK reads `data[i].embedding` as a `[f32]`.
+///
+/// **Privacy note**: `skip_all` keeps embedding input out of tracing
+/// spans. The handler logs no input content.
+#[tracing::instrument(skip_all, fields(model = %req.model))]
+pub async fn embeddings(
+    Json(req): Json<EmbeddingsHttpReq>,
+) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let job = prepare_embeddings(registry(), req)?;
+    tokio::task::spawn_blocking(move || run_embeddings(job))
+        .await
+        .map_err(|_| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "embedding task failed".to_string(),
+            )
+        })?
+}
+
+/// [`embeddings`] against an explicit registry, run inline. Answers `503 no
+/// codecs registered` when `reg` is empty.
+#[cfg(test)]
+fn embeddings_with(
+    reg: &CodecRegistry,
+    req: EmbeddingsHttpReq,
+) -> Result<Json<serde_json::Value>, EmbeddingError> {
+    run_embeddings(prepare_embeddings(reg, req)?)
+}
+
 /// `GET /v1/agentic/codecs` — emits the gateway's codec advertisement (every
 /// registered codec). Lets HTTP clients discover what encoder/decoder pairs
 /// are available without learning SPINE binary frames.
@@ -173,8 +234,7 @@ pub async fn codecs() -> Json<serde_json::Value> {
 mod tests {
     use super::*;
     use spine_protocol_research::{
-        CodecDescriptor, CodecDirection, CodecError, DType, EncodedFrame, EncodedMetadata,
-        Modality, NeuralCodec,
+        CodecDescriptor, CodecDirection, CodecError, DType, EncodedFrame, EncodedMetadata, Modality,
     };
 
     #[tokio::test]
@@ -238,6 +298,45 @@ mod tests {
         });
         let err = embeddings(req).await.unwrap_err();
         assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn embeddings_endpoint_refuses_too_many_inputs() {
+        let at_cap = Json(EmbeddingsHttpReq {
+            input: json!(vec![""; MAX_EMBEDDING_INPUTS]),
+            model: default_embed_model(),
+        });
+        let resp = embeddings(at_cap).await.expect("ok").0;
+        assert_eq!(resp["data"].as_array().unwrap().len(), MAX_EMBEDDING_INPUTS);
+
+        let over = Json(EmbeddingsHttpReq {
+            input: json!(vec![""; MAX_EMBEDDING_INPUTS + 1]),
+            model: default_embed_model(),
+        });
+        let err = embeddings(over).await.unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn embedding_texts_refuses_overlong_input() {
+        let ok = "a".repeat(MAX_EMBEDDING_INPUT_BYTES);
+        assert_eq!(embedding_texts(json!(ok.clone())).unwrap().len(), 1);
+        let long = "a".repeat(MAX_EMBEDDING_INPUT_BYTES + 1);
+        let err = embedding_texts(json!(long.clone())).unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
+        let err = embedding_texts(json!(["fine", long])).unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(embedding_texts(json!(["fine", ok])).unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn embeddings_endpoint_small_batch_gets_one_embedding_each() {
+        let req = Json(EmbeddingsHttpReq {
+            input: json!(["one", "two", "three", "four"]),
+            model: default_embed_model(),
+        });
+        let resp = embeddings(req).await.expect("ok").0;
+        assert_eq!(resp["data"].as_array().unwrap().len(), 4);
     }
 
     /// Tiny codec that maps every input to four little-endian f32s.
