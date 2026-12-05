@@ -48,7 +48,8 @@ closed. Frames in the handshake are read under the 64 KiB pre-`HELLO` limit.
   over the bytes of its `HELLO` and of the acknowledgement (so over `binding`).
   It must come before the first `REQUEST`, `STREAM_CANCEL` or `EXT`; a second one,
   a late one or a bad proof is `protocol_violation`. The daemon records the key
-  and logs it; the identity grants nothing. See `docs/spec/00-wire.md` 6.6 for
+  and logs it; the identity grants nothing, and has one use: in `audit` and
+  `required`, an `AUTH_REQUEST` on an identified connection must be signed by that key. See `docs/spec/00-wire.md` 6.6 for
   what the proof does not show.
 - **Timeout.** The daemon closes a connection that has not sent `HELLO` within
   `server.hello_timeout_secs` (default 10) with `CLOSE(timeout)`. The SDK waits

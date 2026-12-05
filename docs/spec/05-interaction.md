@@ -16,6 +16,8 @@ Out of scope: channel establishment (layer 1), names (layer 2), resources (`04-o
 
 > As of 2026-11-21 the native wire is spine-wire v1, see 00-wire.md (normative, sections 2 to 14; the earlier wire is its Appendix A); the following describes the earlier wire.
 >
+> Status note, 2026-12-04: the statements below that `ToolCall`, `MeshCall` and `ExecuteBinary` need no authority, that there are no effect classes and that there are no signed receipts describe a node in `[authority] mode = "off"`, the default. In `audit` the node checks an `AUTH_REQUEST` and enforces nothing. In `required` it runs a command only if the gate authorised it: each of the 21 commands has an action, an effect class and a node resource, an authorised command gets a signed receipt, and no inbound mesh application call is served (`docs/spec/03-authority.md`). `required` enforces but should not yet be relied on: `HELLO_ACK` is unsigned, there is no channel binding between a grant and the transport, and an invocation's `cost` and `bytes` are declared by the invoker, not measured. Mesh tasks and knowledge are not covered by grants, and mesh task results carry no receipt.
+>
 > Correction: the `ToolResult` type is gone (a tool outcome is `ToolOutcome::Ok` or `ToolOutcome::Err`, carried in the `{ok}` body), correlation is the frame header's request id, and the framing described below is replaced by the v1 frame.
 
 Messages are encoded as in `04-objects.md` section 3: an 8-byte header (`SP`, version 1, format byte, big-endian length) and a CBOR or JSON body, maximum 16 MiB (`src/spine-protocol/src/wire.rs:52-64`, `wire.rs:90-94`).

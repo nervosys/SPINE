@@ -6,7 +6,7 @@ Primary sources: `src/spine-name/src/` (uri.rs, base32.rs, key.rs, record.rs, li
 
 ## 1. Scope and terminology
 
-In scope: the `spine://` name syntax, the `NameRecord` object and its signature, the record store and caches, the Kademlia-style lookup and the messages it exchanges, and publication and renewal. Out of scope: the session layer that carries the messages (layer 1) and authority (layer 3, absent).
+In scope: the `spine://` name syntax, the `NameRecord` object and its signature, the record store and caches, the Kademlia-style lookup and the messages it exchanges, and publication and renewal. Out of scope: the session layer that carries the messages (layer 1) and authority (layer 3, `03-authority.md`).
 
 | Term | Meaning in this document |
 | --- | --- |

@@ -62,7 +62,8 @@ A client is anonymous unless you ask otherwise.
 `AgentClient::connect_with_identity(addr, &signing_key)` (and `over_with_identity`
 for a stream) also sends an `IDENTIFY` with an Ed25519 key right after the
 handshake. The daemon records the key and logs it; it grants nothing, so the
-answers do not change. `authority()`, `binding()` and `server_time()` report what
+answers do not change. Its one use: an `AUTH_REQUEST` on an identified
+connection must be signed by that key. `authority()`, `binding()` and `server_time()` report what
 `HELLO_ACK` said.
 
 ## Connection Lifecycle

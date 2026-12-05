@@ -2646,10 +2646,11 @@ struct Job {
     request_id: u64,
     body: Vec<u8>,
     /// The key the connection proved with `IDENTIFY`, if it did. It is read
-    /// for the log and for nothing else: an identity grants nothing, so an
-    /// identified connection and an anonymous one get the same answers
-    /// (`docs/spec/00-wire.md` 6.6; the acceptance test
-    /// `an_identified_client_gets_the_answers_an_anonymous_one_gets`).
+    /// for the log and for one rule: an `AUTH_REQUEST` on an identified
+    /// connection must be signed by that key (`admit_auth_job`). An identity
+    /// grants nothing, so an identified connection and an anonymous one get the
+    /// same answers to a plain `REQUEST` (`docs/spec/00-wire.md` 6.6; the
+    /// acceptance test `an_identified_client_gets_the_answers_an_anonymous_one_gets`).
     identity: Option<[u8; 32]>,
     /// The digest of this connection's handshake
     /// (`spine_protocol::identify::Transcript::digest`): what its receipts carry.
