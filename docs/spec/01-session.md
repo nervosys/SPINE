@@ -191,6 +191,7 @@ plaintext    = JSON-serialised MeshEnvelope                  // mesh_tcp.rs:531-
 | Record header | 8-byte counter, then ciphertext and tag | `handshake.rs:492-495` |
 | Minimum record | 8 + 16 = 24 bytes; shorter is `BadFrame` | `handshake.rs:500-502` |
 | Maximum plaintext | `MAX_FRAME_BYTES` = 4 MiB (4 194 304) envelope JSON | `mesh_tcp.rs:62, 533-538` |
+| Maximum JSON items in an envelope | `MAX_ENVELOPE_ITEMS` = 262 144 values and object keys, counted before decoding | `mesh_tcp.rs` `json_items_within`, `decode_envelope` |
 | Maximum mesh frame accepted for a record | `MAX_FRAME_BYTES + 1024` | `mesh_tcp.rs:579` |
 | Records per envelope | exactly one; there is no fragmentation | `mesh_tcp.rs:552-555` |
 | Receive order | strict: counter must equal `rx_counter`, otherwise `BadFrame`; `rx_counter` advances only after a successful decrypt | `handshake.rs:503-509, 523` |

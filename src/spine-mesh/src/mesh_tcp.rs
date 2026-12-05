@@ -63,6 +63,81 @@ use crate::AgentId;
 /// metadata; far below anything that could exhaust memory.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Most JSON values and object keys one envelope may hold.
+///
+/// A frame is bounded in bytes, but an envelope carries `serde_json::Value`s
+/// (`KnowledgeSync` entries, application data, message content), and a `Value`
+/// is about 32 bytes for a two-byte `0,`: 4 MiB of small items would decode to
+/// some 64 MiB, and the inbound queue holds [`INBOUND_QUEUE`] envelopes. The
+/// bound keeps the items-per-byte ratio of the wire (`MAX_BODY_ITEMS` for a
+/// 16 MiB body). The figures are estimates from type sizes, not measurements.
+pub const MAX_ENVELOPE_ITEMS: usize = 262_144;
+
+/// Whether `bytes`, read as JSON, hold at most `max` values and object keys.
+///
+/// It counts `,`, `:`, `[` and `{` outside strings, plus one for the root.
+/// Every value and key of a JSON text follows one of those or is the root, so
+/// the count is never under the true number; an empty array or object counts
+/// one more than it holds. It allocates nothing and does not validate: bytes
+/// that are not JSON are refused by the decoder afterwards.
+pub fn json_items_within(bytes: &[u8], max: usize) -> bool {
+    let mut count = 1usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b',' | b':' | b'[' | b'{' => {
+                count += 1;
+                if count > max {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Decode one envelope, refusing one over [`MAX_ENVELOPE_ITEMS`] before any
+/// of it is allocated.
+pub fn decode_envelope(bytes: &[u8]) -> Result<MeshEnvelope, String> {
+    if !json_items_within(bytes, MAX_ENVELOPE_ITEMS) {
+        return Err(format!(
+            "envelope holds more than {MAX_ENVELOPE_ITEMS} JSON items"
+        ));
+    }
+    serde_json::from_slice(bytes).map_err(|e| e.to_string())
+}
+
+/// Encode one envelope, refusing what a peer would refuse to decode.
+fn encode_envelope(envelope: &MeshEnvelope) -> Result<Vec<u8>, NameMeshError> {
+    let body = serde_json::to_vec(envelope)
+        .map_err(|e| NameMeshError::Transport(format!("encode: {e}")))?;
+    if body.len() > MAX_FRAME_BYTES {
+        return Err(NameMeshError::Transport(format!(
+            "envelope of {} bytes exceeds the {MAX_FRAME_BYTES}-byte limit",
+            body.len()
+        )));
+    }
+    if !json_items_within(&body, MAX_ENVELOPE_ITEMS) {
+        return Err(NameMeshError::Transport(format!(
+            "envelope holds more than {MAX_ENVELOPE_ITEMS} JSON items"
+        )));
+    }
+    Ok(body)
+}
+
 /// Depth of the inbound queue before backpressure applies.
 pub const INBOUND_QUEUE: usize = 64;
 /// Address and identity registries each have a fixed entry budget.
@@ -163,14 +238,7 @@ pub async fn write_envelope<W>(w: &mut W, envelope: &MeshEnvelope) -> Result<(),
 where
     W: AsyncWriteExt + Unpin,
 {
-    let body = serde_json::to_vec(envelope)
-        .map_err(|e| NameMeshError::Transport(format!("encode: {e}")))?;
-    if body.len() > MAX_FRAME_BYTES {
-        return Err(NameMeshError::Transport(format!(
-            "envelope of {} bytes exceeds the {MAX_FRAME_BYTES}-byte limit",
-            body.len()
-        )));
-    }
+    let body = encode_envelope(envelope)?;
     // One buffer, one write: a split header/body write can interleave with a
     // concurrent writer on the same socket and corrupt the stream.
     let mut frame = Vec::with_capacity(4 + body.len());
@@ -237,7 +305,7 @@ where
     let body = read_body(r, len)
         .await
         .map_err(|e| NameMeshError::Transport(format!("read body: {e}")))?;
-    serde_json::from_slice(&body)
+    decode_envelope(&body)
         .map(Some)
         .map_err(|e| NameMeshError::Transport(format!("decode: {e}")))
 }
@@ -698,14 +766,7 @@ impl std::fmt::Debug for SecureSocketTransport {
 #[async_trait]
 impl NameTransport for SecureSocketTransport {
     async fn send(&self, envelope: MeshEnvelope) -> Result<(), NameMeshError> {
-        let body = serde_json::to_vec(&envelope)
-            .map_err(|e| NameMeshError::Transport(format!("encode: {e}")))?;
-        if body.len() > MAX_FRAME_BYTES {
-            return Err(NameMeshError::Transport(format!(
-                "envelope of {} bytes exceeds the {MAX_FRAME_BYTES}-byte limit",
-                body.len()
-            )));
-        }
+        let body = encode_envelope(&envelope)?;
         let mut guard = self.inner.lock().await;
         if self.closed.is_closed() {
             return Err(NameMeshError::Transport(
@@ -774,7 +835,7 @@ async fn secure_read_loop<R: AsyncRead + Unpin>(
                 }
             }
         };
-        let envelope: MeshEnvelope = match serde_json::from_slice(&plaintext) {
+        let envelope: MeshEnvelope = match decode_envelope(&plaintext) {
             Ok(e) => e,
             Err(e) => {
                 tracing::debug!("undecodable envelope on a secure connection: {e}");
@@ -1906,6 +1967,43 @@ mod tests {
         assert!(read_envelope(&mut std::io::Cursor::new(vec![0, 0, 0, 0]))
             .await
             .is_err());
+    }
+
+    #[test]
+    fn the_item_scan_counts_outside_strings_only() {
+        // Root, `[`, two commas: four. One element fewer than the count.
+        assert!(json_items_within(b"[1,2,3]", 4));
+        assert!(!json_items_within(b"[1,2,3]", 3));
+        // An object: root, `{`, `:`, `,`, `:`.
+        assert!(json_items_within(br#"{"a":1,"b":2}"#, 5));
+        assert!(!json_items_within(br#"{"a":1,"b":2}"#, 4));
+        // Structure inside a string is text, also after an escaped quote
+        // and an escaped backslash.
+        assert!(json_items_within(br#"",,,,[[[{{{:::""#, 1));
+        assert!(json_items_within(br#""a",,,,""#, 1));
+        assert!(!json_items_within(br#"["a\",1,2]"#, 3));
+        assert!(json_items_within(br#"["a\",1,2]"#, 4));
+    }
+
+    #[tokio::test]
+    async fn an_envelope_over_the_item_bound_is_refused_before_it_is_decoded() {
+        // Well under MAX_FRAME_BYTES, and nothing but small items.
+        let mut body = Vec::with_capacity(2 * MAX_ENVELOPE_ITEMS + 2);
+        body.push(b'[');
+        for _ in 0..MAX_ENVELOPE_ITEMS {
+            body.extend_from_slice(b"0,");
+        }
+        body.extend_from_slice(b"0]");
+        assert!(body.len() < MAX_FRAME_BYTES);
+        let err = decode_envelope(&body).unwrap_err();
+        assert!(err.contains("JSON items"), "{err}");
+
+        let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&body);
+        let err = read_envelope(&mut std::io::Cursor::new(frame))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("JSON items"), "{err}");
     }
 
     #[tokio::test]
