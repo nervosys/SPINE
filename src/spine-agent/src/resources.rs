@@ -15,6 +15,11 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
+/// Total time allowed for fetching one resource: resolution, every endpoint
+/// tried and every chunk. The per-chunk timeout alone would let an origin that
+/// sends one small chunk at a time hold the call open for hours.
+pub const FETCH_DEADLINE: Duration = Duration::from_secs(120);
+
 /// Destination policy for `fetch_resource`. Endpoints come from a record the
 /// publisher signed, so by default the client refuses to dial loopback,
 /// link-local, private, unspecified, multicast and broadcast addresses.
@@ -38,27 +43,46 @@ impl FetchPolicy {
 }
 
 /// True for addresses a remote publisher must not steer a client toward.
+///
+/// This mirrors `public_address` in `spine-core/src/outbound.rs` (the daemon's
+/// own fetcher) and must be kept in step with it by hand: this crate does not
+/// depend on spine-core. The structure is an allow-list for IPv6 (only global
+/// unicast 2000::/3, minus the special-purpose blocks below) and a deny-list
+/// for IPv4. An IPv4-mapped IPv6 address is judged by the IPv4 inside it.
+///
+/// Refused IPv4: 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8,
+/// 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24,
+/// 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24 and
+/// 224.0.0.0/3 (multicast, reserved and broadcast).
+///
+/// Refused IPv6: everything outside 2000::/3, plus 2001::/23, 2001:db8::/32,
+/// 2002::/16 and 3fff::/20.
 pub fn is_restricted_destination(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || v4.octets()[0] == 0
+            let [a, b, c, _] = v4.octets();
+            a == 0
+                || a == 10
+                || a == 127
+                || a >= 224
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && (b == 168 || (b == 0 && (c == 0 || c == 2))))
+                || (a == 192 && b == 88 && c == 99)
+                || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+                || (a == 203 && b == 0 && c == 113)
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_restricted_destination(IpAddr::V4(v4));
             }
-            let first = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80
+            let s = v6.segments();
+            !((s[0] & 0xe000) == 0x2000
+                && !(s[0] == 0x2001 && s[1] < 0x0200)
+                && !(s[0] == 0x2001 && s[1] == 0x0db8)
+                && s[0] != 0x2002
+                && !(s[0] == 0x3fff && s[1] < 0x1000))
         }
     }
 }
@@ -391,7 +415,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
     /// against the result before any origin is dialled. A name the node shows to
     /// be retired, compromised or revoked is the matching
     /// [`crate::names::NameOutcomeError`].
+    ///
+    /// The whole call, resolution and every origin and chunk included, is
+    /// bounded by [`FETCH_DEADLINE`].
     pub async fn fetch_resource_with_log(
+        &mut self,
+        name: &str,
+        policy: FetchPolicy,
+        log: Option<&SuccessionLog>,
+    ) -> Result<RetrievedResource> {
+        tokio::time::timeout(
+            FETCH_DEADLINE,
+            self.fetch_resource_unbounded(name, policy, log),
+        )
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "resource fetch exceeded the {} s total deadline",
+                FETCH_DEADLINE.as_secs()
+            )
+        })?
+    }
+
+    async fn fetch_resource_unbounded(
         &mut self,
         name: &str,
         policy: FetchPolicy,
@@ -574,6 +620,24 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
             "::ffff:169.254.1.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "198.51.100.1",
+            "203.0.113.1",
+            "240.0.0.1",
+            "64:ff9b::a00:1",
+            "fec0::1",
+            "2001:db8::1",
+            "2002::1",
+            "2001::1",
+            "3fff::1",
+            "::10.0.0.1",
+            "::ffff:100.64.0.1",
         ] {
             assert!(restricted(ip), "{ip} should be refused");
         }
@@ -586,11 +650,29 @@ mod tests {
             "8.8.8.8",
             "2606:4700::1111",
             "::ffff:8.8.8.8",
+            "100.63.255.255",
+            "100.128.0.0",
+            "198.17.255.255",
+            "198.20.0.0",
+            "2606:4700::1",
+            "2001:200::1",
+            "3fff:1000::1",
         ] {
             assert!(!restricted(ip), "{ip} should be allowed");
         }
         let local: IpAddr = "127.0.0.1".parse().unwrap();
         assert!(!FetchPolicy::default().permits(local));
         assert!(FetchPolicy::allow_private().permits(local));
+        for ip in [
+            "100.64.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+            "64:ff9b::a00:1",
+            "fec0::1",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(!FetchPolicy::default().permits(ip), "{ip}");
+            assert!(FetchPolicy::allow_private().permits(ip), "{ip}");
+        }
     }
 }
