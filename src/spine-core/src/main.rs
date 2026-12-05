@@ -786,6 +786,17 @@ fn delete_resource(
     }
 }
 
+/// The `GetUR` answer for a session and the UR of its page.
+fn ur_answer(session: &Session, ur: &spine_parser::UnifiedRepresentation) -> Output {
+    let vdom_tree = session.current_vdom.as_ref().map(|v| v.to_tree());
+    let vdom_ur = session.current_vdom.as_ref().map(|v| v.to_ur());
+    Output::Json(serde_json::json!({
+        "parsed_ur": serde_json::to_value(ur).unwrap_or_default(),
+        "vdom_tree": vdom_tree,
+        "vdom_ur": vdom_ur,
+    }))
+}
+
 #[instrument(skip_all)]
 async fn handle_command(
     state: &Arc<BrowserState>,
@@ -1164,34 +1175,81 @@ async fn handle_command(
             }
         }
         BrowserCommand::GetUR => {
-            if let Some(mut session) = state.sessions.get_mut(session_id) {
-                // Populate cache on first access (avoids re-parsing on repeated GetUR calls)
-                if session.cached_ur.is_none() {
-                    if let Some(html) = session.current_html.clone() {
-                        match spine_parser::parse_html(&html) {
-                            Ok(ur) => session.cached_ur = Some(ur),
-                            Err(e) => {
-                                return Err(fail(
-                                    ERR_PARSE_ERROR,
-                                    format!("the loaded page does not parse: {e}"),
-                                ))
-                            }
-                        }
+            // Under the map guard this only reads. Parsing a page can take
+            // very long (a deeply nested one costs time quadratic in its
+            // depth), so it runs on the blocking pool behind an executor
+            // permit, like `ExecuteBinary`, and no guard is held across it.
+            let html = {
+                let Some(session) = state.sessions.get(session_id) else {
+                    return Err(fail(ERR_SESSION_NOT_FOUND, "Session not found".to_string()));
+                };
+                if let Some(ur) = &session.cached_ur {
+                    return Ok(ur_answer(&session, ur));
+                }
+                match &session.current_html {
+                    Some(html) => html.clone(),
+                    None => {
+                        return Err(fail(ERR_NO_PAGE, "No page loaded in session".to_string()));
                     }
                 }
-                if let Some(ur) = &session.cached_ur {
-                    let vdom_tree = session.current_vdom.as_ref().map(|v| v.to_tree());
-                    let vdom_ur = session.current_vdom.as_ref().map(|v| v.to_ur());
-                    Ok(Output::Json(serde_json::json!({
-                        "parsed_ur": serde_json::to_value(ur).unwrap_or_default(),
-                        "vdom_tree": vdom_tree,
-                        "vdom_ur": vdom_ur,
-                    })))
-                } else {
-                    Err(fail(ERR_NO_PAGE, "No page loaded in session".to_string()))
+            };
+
+            // Same permit pool and refusal as `ExecuteBinary`: both are CPU
+            // work that cannot be cancelled once started.
+            let permit = match tokio::time::timeout(
+                EXECUTE_PERMIT_WAIT,
+                state.execute_permits.clone().acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                _ => {
+                    return Err(fail(
+                        ERR_OVERLOADED,
+                        "the executor is busy; retry later".to_string(),
+                    ));
+                }
+            };
+            let parsed = tokio::task::spawn_blocking(move || {
+                // The permit is held until the parse ends, even if the
+                // client has gone.
+                let _permit = permit;
+                let parsed = spine_parser::parse_html(&html);
+                (html, parsed)
+            })
+            .await;
+            let (html, parsed) = match parsed {
+                Ok(done) => done,
+                Err(_) => {
+                    return Err(fail(
+                        ERR_PARSE_ERROR,
+                        "the loaded page does not parse: the parser stopped".to_string(),
+                    ));
+                }
+            };
+            let ur = match parsed {
+                Ok(ur) => ur,
+                Err(e) => {
+                    return Err(fail(
+                        ERR_PARSE_ERROR,
+                        format!("the loaded page does not parse: {e}"),
+                    ));
+                }
+            };
+
+            let Some(mut session) = state.sessions.get_mut(session_id) else {
+                return Err(fail(ERR_SESSION_NOT_FOUND, "Session not found".to_string()));
+            };
+            if session.current_html.as_deref() == Some(html.as_str()) {
+                session.cached_ur = Some(ur);
+                match &session.cached_ur {
+                    Some(ur) => Ok(ur_answer(&session, ur)),
+                    None => Err(fail(ERR_NO_PAGE, "No page loaded in session".to_string())),
                 }
             } else {
-                Err(fail(ERR_SESSION_NOT_FOUND, "Session not found".to_string()))
+                // The page changed while it was parsed: this is the answer to
+                // the request as it was made, and is not cached.
+                Ok(ur_answer(&session, &ur))
             }
         }
         BrowserCommand::GetRawHTML => {
@@ -1440,6 +1498,7 @@ async fn handle_command(
                                 {
                                     session.current_url = Some(url_clone);
                                     session.current_html = Some(html);
+                                    session.cached_ur = None;
                                 }
                             }
                         });
