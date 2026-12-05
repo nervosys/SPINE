@@ -1243,6 +1243,19 @@ async fn handle_command(
                 }
             }
 
+            // Refused here, before the permit and before the program is
+            // copied for the blocking thread; the compiler checks it again.
+            if bin.instructions.len() > spine_wasm::MAX_INSTRUCTIONS {
+                return Err(fail(
+                    ERR_EXECUTION_FAILED,
+                    format!(
+                        "execution failed: program has {} instructions, exceeds MAX_INSTRUCTIONS ({})",
+                        bin.instructions.len(),
+                        spine_wasm::MAX_INSTRUCTIONS
+                    ),
+                ));
+            }
+
             // Compiling and running is CPU work that cannot be cancelled
             // once started, so it runs on a blocking thread behind a
             // process-wide permit, and a saturated executor answers

@@ -518,6 +518,11 @@ impl HlbToWatCompiler {
     ///
     /// Refuses a program of more than [`MAX_INSTRUCTIONS`] instructions,
     /// or one whose string data does not fit [`MAX_STRING_DATA_BYTES`].
+    ///
+    /// No string of the program is written into the text outside a data
+    /// segment, where `escape_wat_string` escapes it. A comment that carried
+    /// a tag or a name ended at the first newline in it, and what followed
+    /// was parsed as instructions of the guest.
     pub fn compile(binary: &SpineBinary) -> Result<String> {
         if binary.instructions.len() > MAX_INSTRUCTIONS {
             anyhow::bail!(
@@ -778,7 +783,7 @@ impl HlbToWatCompiler {
                     let (offset, len) = string_offsets
                         .get(tag)
                         .context("missing string offset for tag")?;
-                    wat.push_str(&format!("    ;; DefineElement id={} tag=\"{}\"\n", id, tag));
+                    wat.push_str(&format!("    ;; DefineElement id={}\n", id));
                     wat.push_str(&format!(
                         "    (call $define_element (i32.const {}) (i32.const {}) (i32.const {}))\n",
                         id, offset, len
@@ -792,10 +797,7 @@ impl HlbToWatCompiler {
                     let (val_offset, val_len) = string_offsets
                         .get(value)
                         .context("missing string offset for attribute value")?;
-                    wat.push_str(&format!(
-                        "    ;; SetAttribute id={} key=\"{}\" value=\"{}\"\n",
-                        id, key, value
-                    ));
+                    wat.push_str(&format!("    ;; SetAttribute id={}\n", id));
                     wat.push_str(&format!(
                         "    (call $set_attribute (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}))\n",
                         id, key_offset, key_len, val_offset, val_len
@@ -824,7 +826,7 @@ impl HlbToWatCompiler {
                     let (payload_offset, payload_len) = string_offsets
                         .get(&payload_str)
                         .context("missing string offset for event payload")?;
-                    wat.push_str(&format!("    ;; EmitEvent name=\"{}\"\n", name));
+                    wat.push_str("    ;; EmitEvent\n");
                     wat.push_str(&format!(
                         "    (call $emit_event (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}))\n",
                         name_offset, name_len, payload_offset, payload_len
@@ -858,7 +860,7 @@ impl HlbToWatCompiler {
                     let (val_offset, val_len) = string_offsets
                         .get(&initial_str)
                         .context("missing string offset for state initial value")?;
-                    wat.push_str(&format!("    ;; DeclareState name=\"{}\"\n", name));
+                    wat.push_str("    ;; DeclareState\n");
                     wat.push_str(&format!(
                         "    (call $declare_state (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}))\n",
                         name_offset, name_len, val_offset, val_len
@@ -873,7 +875,7 @@ impl HlbToWatCompiler {
                     let (val_offset, val_len) = string_offsets
                         .get(&value_str)
                         .context("missing string offset for update state value")?;
-                    wat.push_str(&format!("    ;; UpdateState name=\"{}\"\n", name));
+                    wat.push_str("    ;; UpdateState\n");
                     wat.push_str(&format!(
                         "    (call $update_state (i32.const {}) (i32.const {}) (i32.const {}) (i32.const {}))\n",
                         name_offset, name_len, val_offset, val_len
@@ -2012,6 +2014,28 @@ mod tests {
             render_start: 0,
             exported_functions: std::collections::BTreeMap::new(),
             capabilities: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_string_of_the_program_cannot_add_instructions_to_the_guest() {
+        let inject = "x\n    (loop $l (br $l))\n".to_string();
+        let binary = empty_binary(vec![
+            Instruction::DefineElement {
+                id: 1,
+                tag: inject.clone(),
+            },
+            Instruction::SetAttribute {
+                id: 1,
+                key: inject.clone(),
+                value: inject,
+            },
+        ]);
+        let wat = HlbToWatCompiler::compile(&binary).unwrap();
+        // The string appears only escaped, on one line, in a data segment.
+        assert!(wat.contains("loop $l"), "{wat}");
+        for line in wat.lines().filter(|line| line.contains("loop $l")) {
+            assert!(line.trim_start().starts_with("(data"), "{line}");
         }
     }
 
