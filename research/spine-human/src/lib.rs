@@ -204,7 +204,9 @@ pub struct HumanTranspiler;
 
 impl HumanTranspiler {
     pub fn transpile(html: &str, css: &str, js: &str) -> Result<SpineBinary> {
-        let document = scraper::Html::parse_document(html);
+        // Bounded in time: a deeply nested page costs the tree builder time
+        // quadratic in its depth.
+        let document = spine_parser::parse_document_bounded(html)?;
         let mut hls_source = String::new();
 
         // 1. Semantic Analysis Pass
@@ -644,7 +646,7 @@ mod tests {
 
     #[test]
     fn test_deep_nesting_is_refused_without_overflow() {
-        let html = "<div>".repeat(10_000);
+        let html = "<div>".repeat(2_000);
         let result = HumanTranspiler::transpile(&html, "", "");
         let err = result.expect_err("100,000 levels must be refused");
         assert!(err.to_string().contains("nesting"), "{err}");

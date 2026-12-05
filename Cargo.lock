@@ -4500,6 +4500,7 @@ version = "2.0.2"
 dependencies = [
  "anyhow",
  "ego-tree",
+ "html5ever",
  "log",
  "proptest",
  "regex",
