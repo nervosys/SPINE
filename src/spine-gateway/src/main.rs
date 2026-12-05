@@ -17,7 +17,7 @@ mod names;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
@@ -27,7 +27,7 @@ use axum::Router;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
@@ -122,7 +122,30 @@ struct AppState {
     errors_total: AtomicU64,
     /// Idle origin connections kept for the stateless namespace endpoints.
     origin_pool: names::OriginPool,
+    /// `SPINE_GATEWAY_ALLOW_BACKEND_OVERRIDE=1`, read once at startup in `main`.
+    /// When false (the default) `POST /api/sessions` refuses any `backend_addr`
+    /// other than the configured one.
+    allow_backend_override: bool,
+    /// Bounds the CPU-heavy stateless endpoints (`/api/compile`, `/api/parse`).
+    cpu_permits: Arc<Semaphore>,
+    /// Serialises the capacity check and the insert in `create_session`.
+    session_insert_lock: std::sync::Mutex<()>,
 }
+
+/// Concurrent compile/parse jobs the gateway will run at once.
+const CPU_JOB_PERMITS: usize = 4;
+/// How long a caller waits for a compile/parse job.
+const CPU_JOB_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest HLS source accepted by `/api/compile` and `/api/sessions/{id}/execute`.
+const MAX_HLS_SOURCE_BYTES: usize = 262_144;
+/// Largest HTML document accepted by `/api/parse`.
+const MAX_PARSE_HTML_BYTES: usize = 2 * 1024 * 1024;
+/// Gateway-side deadline for every call to the origin, including connect.
+const BACKEND_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// What a caller is told when the connect in `create_session` fails.
+const BACKEND_CONNECT_FAILED: &str = "backend connection failed";
+
+type ApiError = (StatusCode, Json<ErrorResponse>);
 
 impl AppState {
     fn new(config: &SpineConfig) -> Self {
@@ -136,6 +159,9 @@ impl AppState {
             requests_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
             origin_pool: names::OriginPool::default(),
+            allow_backend_override: false,
+            cpu_permits: Arc::new(Semaphore::new(CPU_JOB_PERMITS)),
+            session_insert_lock: std::sync::Mutex::new(()),
         }
     }
 }
@@ -254,6 +280,99 @@ fn get_session(state: &AppState, id: Uuid) -> Result<Session, (StatusCode, Json<
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "session not found"))
 }
 
+/// Whether the operator's `SPINE_GATEWAY_ALLOW_BACKEND_OVERRIDE` value turns the
+/// override on. Only the exact value `1` does.
+fn backend_override_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Pick the address `create_session` connects to. No address, or the configured
+/// one, is always allowed; any other address only when the operator allowed
+/// overrides. `None` means refuse.
+fn select_backend_addr<'a>(
+    requested: Option<&'a str>,
+    configured: &'a str,
+    allow_override: bool,
+) -> Option<&'a str> {
+    match requested {
+        None => Some(configured),
+        Some(a) if a == configured => Some(a),
+        Some(a) if allow_override => Some(a),
+        Some(_) => None,
+    }
+}
+
+/// Refuse an oversized input with 413 (checked before any permit is taken).
+fn check_size(len: usize, max: usize, what: &str) -> Result<(), ApiError> {
+    if len > max {
+        Err(err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("{what} exceeds {max} bytes"),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Run CPU-bound work on the blocking pool behind the shared semaphore.
+///
+/// With no free permit this answers 503 at once. The permit moves into the
+/// blocking closure, so it is released when the work really ends. The 10 s
+/// timeout only stops the caller waiting (504): `spawn_blocking` work cannot be
+/// cancelled, so the blocking thread keeps running to completion and it is the
+/// permit that bounds how many such threads exist. A panic in the job is a 500.
+async fn run_cpu_job<T, F>(state: &AppState, job: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = Arc::clone(&state.cpu_permits)
+        .try_acquire_owned()
+        .map_err(|_| {
+            err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server busy, try again later",
+            )
+        })?;
+    let handle = tokio::task::spawn_blocking(move || {
+        let out = job();
+        drop(permit);
+        out
+    });
+    match tokio::time::timeout(CPU_JOB_TIMEOUT, handle).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => {
+            tracing::error!("blocking job failed: {e}");
+            Err(err(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
+        }
+        Err(_) => Err(err(StatusCode::GATEWAY_TIMEOUT, "processing timed out")),
+    }
+}
+
+/// Await one call to the origin with the gateway-side deadline: 502 with the
+/// backend's error, or 504 when `BACKEND_CALL_TIMEOUT` passes.
+///
+/// A call abandoned at the deadline leaves its request on the connection and
+/// its reply unread, so the client is no longer in step with the origin. The
+/// session is removed; the connection closes when the caller lets go of it.
+async fn backend_call<T, E: std::fmt::Display>(
+    state: &AppState,
+    id: Uuid,
+    fut: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, ApiError> {
+    match tokio::time::timeout(BACKEND_CALL_TIMEOUT, fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(err(StatusCode::BAD_GATEWAY, e)),
+        Err(_) => {
+            state.sessions.remove(&id);
+            Err(err(
+                StatusCode::GATEWAY_TIMEOUT,
+                "backend timed out; the session was closed",
+            ))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
@@ -265,6 +384,8 @@ fn get_session(state: &AppState, id: Uuid) -> Result<Session, (StatusCode, Json<
     request_body = CreateSessionReq,
     responses(
         (status = 201, description = "Session created", body = SessionInfo),
+        (status = 403, description = "backend_addr override not permitted", body = ErrorResponse),
+        (status = 502, description = "Backend connection failed", body = ErrorResponse),
         (status = 503, description = "Capacity exceeded", body = ErrorResponse),
     )
 )]
@@ -273,16 +394,56 @@ async fn create_session(
     Json(req): Json<CreateSessionReq>,
 ) -> Result<(StatusCode, Json<SessionInfo>), (StatusCode, Json<ErrorResponse>)> {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
+    let Some(addr) = select_backend_addr(
+        req.backend_addr.as_deref(),
+        &state.backend_addr,
+        state.allow_backend_override,
+    ) else {
+        state.errors_total.fetch_add(1, Ordering::Relaxed);
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "backend_addr override is not permitted",
+        ));
+    };
     if state.sessions.len() >= state.max_sessions {
         state.errors_total.fetch_add(1, Ordering::Relaxed);
         return Err(err(StatusCode::SERVICE_UNAVAILABLE, "max sessions reached"));
     }
-    let addr = req.backend_addr.as_deref().unwrap_or(&state.backend_addr);
-    let client = AgentClient::connect(addr)
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("connect failed: {e}")))?;
+    // The caller only ever sees one fixed message; refused, timed out and
+    // unresolved are not distinguishable from outside.
+    let client = match tokio::time::timeout(BACKEND_CALL_TIMEOUT, AgentClient::connect(addr)).await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
+            tracing::warn!(backend = %addr, "backend connect failed: {e}");
+            state.errors_total.fetch_add(1, Ordering::Relaxed);
+            return Err(err(StatusCode::BAD_GATEWAY, BACKEND_CONNECT_FAILED));
+        }
+        Err(_) => {
+            tracing::warn!(backend = %addr, "backend connect timed out");
+            state.errors_total.fetch_add(1, Ordering::Relaxed);
+            return Err(err(StatusCode::BAD_GATEWAY, BACKEND_CONNECT_FAILED));
+        }
+    };
+    // The check above ran before the await, so concurrent creates can all have
+    // passed it. Re-check and insert together under a lock.
     let id = Uuid::new_v4();
-    state.sessions.insert(id, Arc::new(Mutex::new(client)));
+    let inserted = {
+        let _guard = state
+            .session_insert_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if state.sessions.len() >= state.max_sessions {
+            false
+        } else {
+            state.sessions.insert(id, Arc::new(Mutex::new(client)));
+            true
+        }
+    };
+    if !inserted {
+        state.errors_total.fetch_add(1, Ordering::Relaxed);
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "max sessions reached"));
+    }
     Ok((
         StatusCode::CREATED,
         Json(SessionInfo {
@@ -334,10 +495,7 @@ async fn navigate(
     state.requests_total.fetch_add(1, Ordering::Relaxed);
     let session = get_session(&state, id)?;
     let mut client = session.lock().await;
-    client
-        .navigate(&req.url)
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    backend_call(&state, id, client.navigate(&req.url)).await?;
     Ok(StatusCode::OK)
 }
 
@@ -358,10 +516,7 @@ async fn get_ur(
 ) -> Result<Json<UrResponse>, (StatusCode, Json<ErrorResponse>)> {
     let session = get_session(&state, id)?;
     let mut client = session.lock().await;
-    let ur = client
-        .get_ur()
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    let ur = backend_call(&state, id, client.get_ur()).await?;
     Ok(Json(UrResponse {
         title: ur.title.clone(),
         element_count: ur.elements.len(),
@@ -387,10 +542,7 @@ async fn get_html(
 ) -> Result<Json<HtmlResponse>, (StatusCode, Json<ErrorResponse>)> {
     let session = get_session(&state, id)?;
     let mut client = session.lock().await;
-    let html = client
-        .get_raw_html()
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    let html = backend_call(&state, id, client.get_raw_html()).await?;
     Ok(Json(HtmlResponse { html }))
 }
 
@@ -413,12 +565,11 @@ async fn execute_hls(
     Json(req): Json<ExecuteHlsReq>,
 ) -> Result<Json<ExecResponse>, (StatusCode, Json<ErrorResponse>)> {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
+    // The client compiles the script while the session mutex is held.
+    check_size(req.script.len(), MAX_HLS_SOURCE_BYTES, "script")?;
     let session = get_session(&state, id)?;
     let mut client = session.lock().await;
-    let result = client
-        .execute_hls(&req.script)
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    let result = backend_call(&state, id, client.execute_hls(&req.script)).await?;
     Ok(Json(ExecResponse {
         result: serde_json::to_value(&result).unwrap_or_default(),
     }))
@@ -441,10 +592,7 @@ async fn ping_session(
 ) -> Result<Json<PingResponse>, (StatusCode, Json<ErrorResponse>)> {
     let session = get_session(&state, id)?;
     let mut client = session.lock().await;
-    let ms = client
-        .ping()
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    let ms = backend_call(&state, id, client.ping()).await?;
     Ok(Json(PingResponse { round_trip_ms: ms }))
 }
 
@@ -456,12 +604,20 @@ async fn ping_session(
     responses(
         (status = 200, body = ParseResponse),
         (status = 400, body = ErrorResponse),
+        (status = 413, body = ErrorResponse),
+        (status = 503, body = ErrorResponse),
+        (status = 504, body = ErrorResponse),
     )
 )]
 async fn parse_html_endpoint(
+    State(state): State<Arc<AppState>>,
     Json(req): Json<ParseHtmlReq>,
 ) -> Result<Json<ParseResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let ur = parse_html(&req.html).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    check_size(req.html.len(), MAX_PARSE_HTML_BYTES, "html")?;
+    let html = req.html;
+    let ur = run_cpu_job(&state, move || parse_html(&html))
+        .await?
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(ParseResponse {
         title: ur.title,
         element_count: ur.elements.len(),
@@ -477,12 +633,20 @@ async fn parse_html_endpoint(
     responses(
         (status = 200, body = CompileResponse),
         (status = 400, body = ErrorResponse),
+        (status = 413, body = ErrorResponse),
+        (status = 503, body = ErrorResponse),
+        (status = 504, body = ErrorResponse),
     )
 )]
 async fn compile_hls(
+    State(state): State<Arc<AppState>>,
     Json(req): Json<CompileReq>,
 ) -> Result<Json<CompileResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let binary = Compiler::compile(&req.source).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    check_size(req.source.len(), MAX_HLS_SOURCE_BYTES, "source")?;
+    let source = req.source;
+    let binary = run_cpu_job(&state, move || Compiler::compile(&source))
+        .await?
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(CompileResponse {
         instruction_count: binary.instructions.len(),
         data_bytes: binary.data.len(),
@@ -601,19 +765,31 @@ async fn main() -> anyhow::Result<()> {
 
     let mut state = AppState::new(&config);
     state.chat_backend = model::ChatBackend::from_env()?;
+    state.allow_backend_override = backend_override_enabled(
+        std::env::var("SPINE_GATEWAY_ALLOW_BACKEND_OVERRIDE")
+            .ok()
+            .as_deref(),
+    );
+    if state.allow_backend_override {
+        tracing::warn!(
+            "SPINE_GATEWAY_ALLOW_BACKEND_OVERRIDE=1: POST /api/sessions will connect \
+             to any backend_addr a caller supplies. Every gateway user can then make \
+             the gateway open TCP connections to arbitrary hosts."
+        );
+    }
     let state = Arc::new(state);
 
     let app = Router::new()
         // Session management
         .route("/api/sessions", post(create_session))
-        .route("/api/sessions/:id", delete(delete_session))
+        .route("/api/sessions/{id}", delete(delete_session))
         // Browse
-        .route("/api/sessions/:id/navigate", post(navigate))
-        .route("/api/sessions/:id/ur", get(get_ur))
-        .route("/api/sessions/:id/html", get(get_html))
-        .route("/api/sessions/:id/ping", get(ping_session))
+        .route("/api/sessions/{id}/navigate", post(navigate))
+        .route("/api/sessions/{id}/ur", get(get_ur))
+        .route("/api/sessions/{id}/html", get(get_html))
+        .route("/api/sessions/{id}/ping", get(ping_session))
         // Compute
-        .route("/api/sessions/:id/execute", post(execute_hls))
+        .route("/api/sessions/{id}/execute", post(execute_hls))
         .route("/api/parse", post(parse_html_endpoint))
         .route("/api/compile", post(compile_hls))
         // Agentic surface — OpenAI-compatible chat/completions + capability
@@ -884,6 +1060,120 @@ mod tests {
         assert!(json.contains("/ready"));
         assert!(json.contains("/api/parse"));
         assert!(json.contains("/api/compile"));
+    }
+
+    #[test]
+    fn test_select_backend_addr() {
+        let cfg = "127.0.0.1:9000";
+        // no address given
+        assert_eq!(select_backend_addr(None, cfg, false), Some(cfg));
+        assert_eq!(select_backend_addr(None, cfg, true), Some(cfg));
+        // same address
+        assert_eq!(select_backend_addr(Some(cfg), cfg, false), Some(cfg));
+        // different address, flag off: refused
+        assert_eq!(select_backend_addr(Some("10.0.0.1:22"), cfg, false), None);
+        // different address, flag on
+        assert_eq!(
+            select_backend_addr(Some("10.0.0.1:22"), cfg, true),
+            Some("10.0.0.1:22")
+        );
+    }
+
+    #[test]
+    fn test_backend_override_enabled() {
+        assert!(!backend_override_enabled(None));
+        assert!(!backend_override_enabled(Some("")));
+        assert!(!backend_override_enabled(Some("0")));
+        assert!(!backend_override_enabled(Some("true")));
+        assert!(backend_override_enabled(Some("1")));
+    }
+
+    #[test]
+    fn test_check_size() {
+        assert!(check_size(10, 10, "x").is_ok());
+        let Err((status, _)) = check_size(11, 10, "x") else {
+            panic!("expected refusal");
+        };
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn test_compile_oversize_is_413() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let req = CompileReq {
+            source: "a".repeat(MAX_HLS_SOURCE_BYTES + 1),
+        };
+        match compile_hls(State(state), Json(req)).await {
+            Err((status, _)) => assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE),
+            Ok(_) => panic!("expected 413"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_parse_oversize_is_413() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let req = ParseHtmlReq {
+            html: "a".repeat(MAX_PARSE_HTML_BYTES + 1),
+        };
+        match parse_html_endpoint(State(state), Json(req)).await {
+            Err((status, _)) => assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE),
+            Ok(_) => panic!("expected 413"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execute_oversize_is_413() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let req = ExecuteHlsReq {
+            script: "a".repeat(MAX_HLS_SOURCE_BYTES + 1),
+        };
+        match execute_hls(State(state), Path(Uuid::new_v4()), Json(req)).await {
+            Err((status, _)) => assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE),
+            Ok(_) => panic!("expected 413"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_compile_small_source_still_works() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let req = CompileReq {
+            source: "let x = 42".into(),
+        };
+        match compile_hls(State(state), Json(req)).await {
+            Ok(Json(_)) => {}
+            Err((status, _)) => panic!("unexpected {status}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cpu_job_503_when_no_permit_and_released_after() {
+        let state = AppState::new(&SpineConfig::default());
+        let held = Arc::clone(&state.cpu_permits)
+            .try_acquire_many_owned(CPU_JOB_PERMITS as u32)
+            .unwrap();
+        match run_cpu_job(&state, || 1u32).await {
+            Err((status, _)) => assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE),
+            Ok(_) => panic!("expected 503"),
+        }
+        drop(held);
+        match run_cpu_job(&state, || 7u32).await {
+            Ok(v) => assert_eq!(v, 7),
+            Err((status, _)) => panic!("unexpected {status}"),
+        }
+        // the permit moved into the job is returned when it ends
+        assert_eq!(state.cpu_permits.available_permits(), CPU_JOB_PERMITS);
+    }
+
+    #[tokio::test]
+    async fn test_cpu_job_panic_is_500() {
+        let state = AppState::new(&SpineConfig::default());
+        match run_cpu_job(&state, || -> u32 { panic!("boom") }).await {
+            Err((status, Json(body))) => {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(body.error, "internal error");
+            }
+            Ok(_) => panic!("expected 500"),
+        }
     }
 
     #[test]
