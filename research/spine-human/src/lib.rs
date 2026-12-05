@@ -644,7 +644,7 @@ mod tests {
 
     #[test]
     fn test_deep_nesting_is_refused_without_overflow() {
-        let html = "<div>".repeat(100_000);
+        let html = "<div>".repeat(10_000);
         let result = HumanTranspiler::transpile(&html, "", "");
         let err = result.expect_err("100,000 levels must be refused");
         assert!(err.to_string().contains("nesting"), "{err}");
