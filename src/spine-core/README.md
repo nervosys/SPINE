@@ -34,9 +34,11 @@ The library half exports `config`, `connections`, `operations`, `outbound`,
 (`docs/spec/03-authority.md`, "Node enforcement"): a classification of every
 command, a gate that verifies a grant chain and an invocation against the
 command being run and charges a usage ledger, and the single-user root
-grant. It is unit-tested and not connected: spine-wire v1 cannot carry a
-grant chain, the daemon does not call the gate, and
-`authority.mode = "required"` is refused at startup.
+grant. The daemon runs the gate for an `AUTH_REQUEST` (spine-wire v1, `docs/spec/00-wire.md` 8.5)
+in `authority.mode = "audit"` (logs and counts, enforces nothing) and `"required"`
+(enforces); the default mode is `off`. `required` is refused at startup when
+the node cannot honour it (a `research` build, `namespace.tasks_enabled`, no
+node key, no `namespace.records_path`, no readable `authority.revocations_path`).
 
 ## Workspace dependencies
 

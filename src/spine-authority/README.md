@@ -14,10 +14,13 @@ The crate is pure: no I/O, no tokio, no clock (time is a parameter), no
 randomness. Cryptography is Ed25519 (`verify_strict`) and SHA-256 only.
 Revocation and usage state come through the traits `RevocationView` and
 `UsageLedger`; the defaults (`NoRevocationData`, `NoLedger`) refuse.
-`spine-core` has a node-side gate built on it (`spine_core::authority`), not yet
-enforced because the wire has no carrier for a grant chain (see "Node
-enforcement" in `docs/spec/03-authority.md`). The mesh, SDK and CLI do not use
-it, and it has had no external review.
+`spine-core` has a node-side gate built on it (`spine_core::authority`) that the
+daemon runs for an `AUTH_REQUEST` in `[authority] mode = "audit"` (log and count
+only) and `"required"` (enforce); the default mode is `off` (see "Node
+enforcement" in `docs/spec/03-authority.md`). The SDK (`spine-agent`) signs
+invocations and checks receipts, and the CLI (`spine authority`) issues,
+delegates, inspects and revokes grants. The mesh does not use it, and it has had
+no external review.
 
 ## Encoding
 
@@ -46,7 +49,7 @@ in NUL.
 | --- | --- | --- |
 | `Revocation` | `spine-authority-revocation-v1` | `v`, `revoker` (bytes 32), `grant` (bytes 32), `revoked_at` (uint), `nonce` (bytes 16) |
 | `FeedHead` | `spine-authority-feed-head-v1` | `v`, `publisher` (bytes 32), `seq`, `as_of`, `count` (uint), `digest` (bytes 32) |
-| `Receipt` | `spine-authority-receipt-v1` | `v`, `recipient`, `invocation`, `leaf`, `allowed` (bool), `effect` (text or null), `step` (uint or null), `calls`, `cost`, `bytes`, `result` (bytes 32), `time` |
+| `Receipt` | `spine-authority-receipt-v1` | `v`, `recipient`, `invocation`, `leaf`, `allowed` (bool), `effect` (text or null), `step` (uint or null), `calls`, `cost`, `bytes`, `result` (bytes 32), `transcript` (bytes 32), `time` |
 
 Ids cover the body, never the signature: a revocation's id is SHA-256 over
 `spine-authority-revocation-id-v2` and the CBOR of its body; an invocation's id

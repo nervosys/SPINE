@@ -430,7 +430,7 @@ Differences from the proposal above, and what the proposal left silent.
 
 ### C7. Objects: delete
 
-Accepted provisionally and implemented in stage 3 (2026-11-24), as `00-wire.md` 12.2, 12.4 and 13 now say. Where the implementation differs from the text below: a valid proof by a key that does not own the blob answers `{deleted: false}`, not `delete_refused` (the text below says both for the other-publisher case and also that a probe must learn nothing, which cannot hold together with `{deleted: false}` for an absent hash); `delete_refused` is only a proof that does not verify (strict verification, so a small-order owner never verifies); the rate limit applies to both commands, and `delete_knowledge` neither creates a session nor counts against `server.max_sessions`. The authority row of the classification is in `authority.rs` and `03-authority.md` (P44) and the gate is not called.
+Accepted provisionally and implemented in stage 3 (2026-11-24), as `00-wire.md` 12.2, 12.4 and 13 now say. Where the implementation differs from the text below: a valid proof by a key that does not own the blob answers `{deleted: false}`, not `delete_refused` (the text below says both for the other-publisher case and also that a probe must learn nothing, which cannot hold together with `{deleted: false}` for an absent hash); `delete_refused` is only a proof that does not verify (strict verification, so a small-order owner never verifies); the rate limit applies to both commands, and `delete_knowledge` neither creates a session nor counts against `server.max_sessions`. The authority row of the classification is in `authority.rs` and `03-authority.md` (P44). (At stage 3 the gate was not called; since stages 4 and 5 it is, in `audit` and `required`.)
 
 Two new commands. The set grows from 19 to 21 (`lib.rs` `COMMAND_NAMES`, `BrowserCommand`).
 
@@ -444,7 +444,7 @@ Fields (12.2 format):
 | `owner` | 32 bytes | no | yes |
 | `proof` | 64 bytes | no | yes |
 
-`proof` is an Ed25519 signature by `owner` over the message `"spine-wire-delete-resource-v1" || 0x00 || hash || binding`, where `binding` is `HELLO_ACK.binding` of this connection. Binding it to the connection prevents a captured proof from deleting a blob that the owner re-publishes later through another connection; within one connection a replay deletes the same blob again, which the idempotency rule below makes harmless.
+(Superseded by stage 6, G item 5 below: the field table also has a 16-byte `nonce` and the message is `"spine-wire-delete-resource-v2" || 0x00 || hash || binding || owner || nonce`; `00-wire.md` 12.2 is normative. The text of this paragraph is the original proposal.) `proof` is an Ed25519 signature by `owner` over the message `"spine-wire-delete-resource-v1" || 0x00 || hash || binding`, where `binding` is `HELLO_ACK.binding` of this connection. Binding it to the connection prevents a captured proof from deleting a blob that the owner re-publishes later through another connection; within one connection a replay deletes the same blob again, which the idempotency rule below makes harmless.
 
 Behaviour (`resources.rs` `ResourceStore::delete(owner, hash)`; `DeleteError` has `NotFound`, `NotOwner`, `Internal`):
 

@@ -2,7 +2,7 @@
 
 Status: **draft design, 2026-11-20. Parts one and two are implemented as a pure library (`src/spine-authority`: grants, chains, attenuation, the eleven verification steps, signed revocation records and feed heads, signed receipts, an atomic in-memory usage ledger, vectors). A node-side enforcement component (`spine_core::authority`: a classification of the 21 commands, a gate that verifies, binds the invocation to the command and charges, and the single-user root grant) is implemented and unit-tested as a library module and is connected through the authority carrier of spine-wire v1: the daemon runs the gate for an `AUTH_REQUEST` in `authority.mode = "audit"` (logs, enforces nothing) and `"required"` (enforces; stage 5). The default mode is `off`. Nothing is wired into the mesh, and no revocation or receipt is distributed over any network.** The choices the code had to make are under "Provisional decisions" and need review; the open questions at the end are real and none is resolved.
 
-Layers 1, 2, 4 and 5 are described as built in the neighbouring files. This layer does not exist yet, so this file is a proposal.
+Layers 1, 2, 4 and 5 are described as built in the neighbouring files. This layer exists as a library and a node-side gate, as the status line above says; the sections headed "draft" or superseded below are still the original proposal.
 
 ## Purpose
 
@@ -29,7 +29,7 @@ Roles such as principal, operator and agent are labels on links in a chain, reco
 
 ## Grant
 
-A grant is a map with deterministic encoding, signed by the issuer. The identifier of a grant is the hash of its signed bytes.
+A grant is a map with deterministic encoding, signed by the issuer: `{body, sig}`, with `sig` over the domain `spine-authority-grant-v1` (with its NUL) and the CBOR of `body`. The identifier of a grant is SHA-256 over `spine-authority-grant-id-v2` (with its NUL) and the CBOR of `body`; the signature is not covered (P55). Maximum encoded size 4096 bytes, at most 8 grants in a chain.
 
 | Field | Type | Rule |
 | --- | --- | --- |
@@ -98,13 +98,13 @@ The recipient refuses unless all of these hold, checked in this order so that ch
 
 1. The chain is within length and size limits.
 2. Every grant parses, has a known version, has only recognised caveats, and names its issuer and audience by canonical keys (P62).
-3. The root grant's issuer is the owner of every resource the operation touches.
+3. The root grant's issuer is a root the verifier trusts and the owner of every resource the operation touches.
 4. Each grant's issuer equals the previous grant's audience, and its `parent` equals the previous grant's id.
-5. Every signature verifies against the issuer's current key under layer 2, including any key succession.
+5. Every signature verifies (strict Ed25519) against the issuer's key. Layer 2 has no key succession yet, so the issuer's current key is `iss`.
 6. Every grant satisfies attenuation against its parent.
 7. The current time is inside every validity window, allowing a stated clock skew.
 8. No grant in the chain is revoked, to the recipient's stated staleness bound.
-9. The invocation is signed by the last audience, names this recipient, is bound to this session, is neither older than the maximum age nor dated before the ledger's low-water mark, and its nonce is unseen.
+9. The invocation is signed by the last audience, names this recipient, is bound to this session, is not older than the maximum age, not dated in the future beyond the skew, not past its own `exp` (nor asking for a lifetime beyond the maximum age), not dated before the ledger's low-water mark, and its nonce is unseen.
 10. The operation's resource, action and declared effect class fall within the last grant.
 11. Stateful limits are not exhausted.
 
@@ -285,6 +285,7 @@ Run on the node's machine by the operator, with access to the node key file (`[n
 
 - `spine authority keygen --out FILE [--public-out FILE]` makes a key (the node's, before the first start in `required`, or an agent's).
 - `spine authority issue-root --node-key-file FILE --to PUBKEY --areas LIST --actions LIST --effect CLASS [--calls N --cost N --bytes N --rate N] [--ttl-secs N] --out CHAIN` writes a one-grant chain signed by the node key. The lifetime is mandatory and bounded: 24 hours by default, at most one year; there is no grant without an expiry.
+- `spine authority pubkey --signing-key FILE` prints the public key of a key file (or of 64 hex characters of seed) again.
 - `spine authority delegate --chain-file CHAIN --signing-key FILE --to PUBKEY ... --out CHAIN` extends a chain; the library refuses a grant broader than its parent.
 - `spine authority inspect CHAIN` describes each grant, its window and limits and which of the 21 commands the last grant covers. It does not verify against a node's clock, revocations or ledger.
 - `spine authority revoke --signing-key FILE --chain-file CHAIN [--grant-index N] --out FILE.rev` signs a revocation; it refuses to write one a node would ignore (the signer must be the issuer of that grant or of one above it).
@@ -297,7 +298,7 @@ A client holds a chain file, its own key file and the node's public key, and pas
 
 `[authority] revocations_path` names a file of revocations or a directory whose `*.rev` files each hold some (`spine authority revoke` writes one). Mode `required` needs it (an empty directory is fine) and refuses to start if it cannot be read once. The daemon re-reads it every `revocations_reload_secs` (default 30, 1 to 3600).
 
-- A load is all or nothing: an unreadable file, a file over 8192 bytes, a line that is not a valid signed revocation, or more than 65536 records refuses the whole load. The previous good data stays, the failure is logged (rate-limited) and counted (`spine_authority_revocation_reload_failures_total`).
+- A load is all or nothing: an unreadable file, a file over 8192 bytes, a line that is not a valid signed revocation, an entry of a directory with the extension `.rev` that is not a regular file, more than 16384 `.rev` files or more than 16384 distinct records in one load refuses the whole load (the same record in two files counts once). The gate also holds at most 65536 records over the life of the process; a reload that would take the union past that is refused the same way. The previous good data stays, the failure is logged (rate-limited) and counted (`spine_authority_revocation_reload_failures_total`).
 - The set only grows while the process runs: a revocation whose file is deleted stays in force until restart.
 - Whether the signer may revoke a given grant is decided per chain at step 8 (the signer must be the issuer of the grant or of one above it); a record by anyone else is held and has no effect.
 - Staleness: the data is as old as the last load that succeeded. `revocations_max_age_secs` (default 120, at least the reload interval, at most 86400) is the bound for all three effect classes; past it every command is refused at step 8 until a load succeeds. A revocation file written at time T is therefore effective on the node at most `revocations_reload_secs` after it appears. The gauge `spine_authority_revocations_as_of_seconds` shows the time of the last good load.
