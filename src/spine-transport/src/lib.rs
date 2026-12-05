@@ -414,6 +414,23 @@ impl Default for FrameFlags {
 /// matching the protocol layer's outer decoded-frame limit.
 pub const MAX_DECOMPRESSED_FRAME_SIZE: usize = 64 * 1024 * 1024;
 
+/// Largest zstd window (log2 bytes) accepted when decompressing and used when
+/// compressing: 2^23 = 8 MiB. Without it zstd's decoder default of 2^27 lets a
+/// tiny frame demand a 128 MiB window.
+pub(crate) const ZSTD_WINDOW_LOG_MAX: u32 = 23;
+
+/// Compress with zstd at `level`, keeping the window within
+/// [`ZSTD_WINDOW_LOG_MAX`] so our own decoder always accepts the result.
+/// (Levels 20-22 would otherwise use windows of 2^25-2^27.)
+pub(crate) fn zstd_compress(data: &[u8], level: i32) -> std::io::Result<Vec<u8>> {
+    use std::io::Write;
+
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), level)?;
+    encoder.window_log(ZSTD_WINDOW_LOG_MAX)?;
+    encoder.write_all(data)?;
+    encoder.finish()
+}
+
 impl Frame {
     /// Create a new frame
     pub fn new(payload: Bytes) -> Self {
@@ -434,7 +451,7 @@ impl Frame {
         let compressed = if use_lz4 {
             lz4_flex::compress_prepend_size(&payload)
         } else {
-            zstd::encode_all(&payload[..], level)
+            zstd_compress(&payload[..], level)
                 .map_err(|e| TransportError::Compression(e.to_string()))?
         };
 
@@ -471,7 +488,10 @@ impl Frame {
                 .map_err(|e| TransportError::Compression(e.to_string()))?
         } else {
             use std::io::Read;
-            let decoder = zstd::stream::read::Decoder::new(&self.payload[..])
+            let mut decoder = zstd::stream::read::Decoder::new(&self.payload[..])
+                .map_err(|e| TransportError::Compression(e.to_string()))?;
+            decoder
+                .window_log_max(ZSTD_WINDOW_LOG_MAX)
                 .map_err(|e| TransportError::Compression(e.to_string()))?;
             let mut out = Vec::new();
             // Read one byte past the limit so overflow is detectable.
@@ -642,7 +662,7 @@ impl<B: TransportBackend> HyperTransport<B> {
             let compressed = if self.config.use_lz4 {
                 lz4_flex::compress_prepend_size(data)
             } else {
-                zstd::encode_all(data, self.config.compression_level)
+                zstd_compress(data, self.config.compression_level)
                     .map_err(|e| TransportError::Compression(e.to_string()))?
             };
 
@@ -830,6 +850,34 @@ mod tests {
             frame.decompress(false),
             Err(TransportError::Compression(_))
         ));
+    }
+
+    #[test]
+    fn test_decompress_rejects_large_zstd_window() {
+        use std::io::Write;
+
+        let data = vec![0u8; 4096];
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        encoder.window_log(24).unwrap();
+        encoder.write_all(&data).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut frame = Frame::new(Bytes::from(compressed));
+        frame.header.flags |= FrameFlags::COMPRESSED;
+        assert!(matches!(
+            frame.decompress(false),
+            Err(TransportError::Compression(_))
+        ));
+    }
+
+    #[test]
+    fn test_zstd_high_level_roundtrip_within_window() {
+        // Level 22 would normally pick a 2^27 window; the shared encoder
+        // helper caps it so our own decoder accepts the frame.
+        let data = b"Hello World! ".repeat(1000);
+        let frame = Frame::compressed(Bytes::from(data.clone()), 22, false).unwrap();
+        let decompressed = frame.decompress(false).unwrap();
+        assert_eq!(&decompressed[..], &data[..]);
     }
 
     #[test]
