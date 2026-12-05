@@ -15,7 +15,6 @@ use spine_protocol::{
 };
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 // =============================================================================
 // SOURCE LOCATION TRACKING
@@ -194,12 +193,6 @@ const MAX_INLINE_TREE_DEPTH: usize = 64;
 // COMPILER STATE
 // =============================================================================
 
-static NEXT_ID: AtomicU32 = AtomicU32::new(1);
-
-fn next_id() -> u32 {
-    NEXT_ID.fetch_add(1, Ordering::SeqCst)
-}
-
 /// Compiler context for tracking state during compilation
 #[derive(Default)]
 pub struct CompilerContext {
@@ -224,6 +217,10 @@ pub struct CompilerContext {
     /// Work counter: compiled statements plus loop-unroll iterations. Bounded
     /// by `MAX_PROGRAM_INSTRUCTIONS`.
     pub work: usize,
+    /// The last element id handed out; the first is 1. It belongs to one
+    /// compile. It was a process-wide counter that each compile reset, so
+    /// two compiles at once gave each other repeated and skipped ids.
+    pub last_element_id: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -406,7 +403,6 @@ impl Compiler {
                 MAX_SOURCE_BYTES
             ));
         }
-        NEXT_ID.store(1, Ordering::SeqCst);
         let mut ctx = CompilerContext::default();
 
         let statements = parse_source(source).map_err(|e| anyhow::anyhow!("{}", e))?;
@@ -473,7 +469,8 @@ impl Compiler {
                 children,
                 events,
             } => {
-                let id = next_id();
+                ctx.last_element_id += 1;
+                let id = ctx.last_element_id;
                 ctx.instructions.push(Instruction::DefineElement {
                     id,
                     tag: tag.clone(),
@@ -3304,6 +3301,36 @@ mod tests {
         let source = " ".repeat(MAX_SOURCE_BYTES + 1);
         let err = Compiler::compile(&source).expect_err("oversized source must be rejected");
         assert!(err.to_string().contains("too large"));
+    }
+
+    #[test]
+    fn concurrent_compiles_do_not_share_element_ids() {
+        let source = "element a { element b { element c {} } element d {} }\nelement e {}";
+        let expected = Compiler::compile(source).unwrap();
+        let ids = |binary: &SpineBinary| -> Vec<u32> {
+            binary
+                .instructions
+                .iter()
+                .filter_map(|i| match i {
+                    Instruction::DefineElement { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(ids(&expected), vec![1, 2, 3, 4, 5]);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let expected = expected.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        assert_eq!(Compiler::compile(source).unwrap(), expected);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
     }
 
     #[test]
