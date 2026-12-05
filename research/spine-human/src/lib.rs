@@ -120,6 +120,86 @@ impl HumanInteractionEngine {
     }
 }
 
+/// Deepest DOM nesting `HumanTranspiler::transpile` will convert, counted
+/// like the generated source is indented: the two wrapper levels (`fn render`
+/// and `element Root`) count, so a body child is at level 2.
+///
+/// This only bounds the recursion in `convert_node` (a page can nest hundreds
+/// of thousands of elements; each level is a stack frame, and an overflow
+/// aborts the process) and the quadratic indentation it writes. It is
+/// deliberately far above `spine_compiler::MAX_PARSE_NESTING` (16): a page
+/// nested deeper than the compiler's own limit fails in
+/// `Compiler::compile` anyway, so nothing between 17 and this limit would
+/// ever compile.
+pub const MAX_TRANSPILE_DEPTH: usize = 64;
+
+/// Make `s` safe to put after `//` in generated HLS.
+///
+/// `parse_comment` takes everything up to the next `\n`, so a newline in page
+/// data would end the comment and the rest would be parsed as statements.
+/// Every control character (`char::is_control`, which includes `\n`, `\r`
+/// and `\t`) is replaced with a space. Nothing else can end a comment.
+fn sanitize_comment(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Make `s` safe to write bare where HLS expects an identifier (state names,
+/// tag names after `map_tag`, attribute names, event names).
+///
+/// `parse_identifier` is `take_while1(|c| c.is_alphanumeric() || c == '_')`,
+/// so exactly those characters are kept (Unicode alphanumerics included) and
+/// every other character becomes `_`. Every identifier character may also
+/// start an identifier (a digit is fine), so no prefix is needed. Returns
+/// `None` if `s` is empty, in which case the caller skips the item.
+fn sanitize_identifier(s: &str) -> Option<String> {
+    if s.is_empty() {
+        return None;
+    }
+    Some(
+        s.chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Make `s` safe to put between double quotes in generated HLS.
+///
+/// `parse_string_lit` is `"` then `take_while1(|c| c != '"')` then `"`: there
+/// is no escape syntax, so a backslash-quote still ends the string. Every `"`
+/// is therefore replaced with `'`, and every control character (including
+/// newlines) with a space. All other characters are accepted inside a string.
+/// An empty result is not a valid literal (`take_while1`), so callers skip
+/// empty text.
+fn sanitize_string(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '"' => '\'',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// Fail once the generated source is past what the compiler accepts, so a
+/// large page is refused while it is being built and not after.
+fn check_source_size(hls: &str) -> Result<()> {
+    if hls.len() > spine_compiler::MAX_SOURCE_BYTES {
+        anyhow::bail!(
+            "page too large to transpile: generated source exceeds {} bytes",
+            spine_compiler::MAX_SOURCE_BYTES
+        );
+    }
+    Ok(())
+}
+
 pub struct HumanTranspiler;
 
 impl HumanTranspiler {
@@ -129,16 +209,27 @@ impl HumanTranspiler {
 
         // 1. Semantic Analysis Pass
         let semantic_info = Self::analyze_semantics(&document);
-        hls_source.push_str(&format!("// Semantic Analysis: {}\n", semantic_info.title));
+        hls_source.push_str(&format!(
+            "// Semantic Analysis: {}\n",
+            sanitize_comment(&semantic_info.title)
+        ));
+        check_source_size(&hls_source)?;
         hls_source.push_str(&format!("// Page Type: {:?}\n", semantic_info.page_type));
-        hls_source.push_str(&format!("// Inferred Intent: {}\n", semantic_info.intent));
+        hls_source.push_str(&format!(
+            "// Inferred Intent: {}\n",
+            sanitize_comment(&semantic_info.intent)
+        ));
         for reason in &semantic_info.reasoning {
-            hls_source.push_str(&format!("// Reasoning: {}\n", reason));
+            hls_source.push_str(&format!("// Reasoning: {}\n", sanitize_comment(reason)));
         }
 
-        // 2. State Generation
-        for (name, initial) in semantic_info.inferred_state {
+        // 2. State Generation. Names were made identifiers when they were
+        // collected; sorted so the output does not depend on hash order.
+        let mut states: Vec<(String, String)> = semantic_info.inferred_state.into_iter().collect();
+        states.sort();
+        for (name, initial) in states {
             hls_source.push_str(&format!("state {} = {}\n", name, initial));
+            check_source_size(&hls_source)?;
         }
 
         // 3. Capability Requirements
@@ -176,17 +267,18 @@ impl HumanTranspiler {
             .map_err(|_| anyhow::anyhow!("Invalid CSS selector: body"))?;
         if let Some(body) = document.select(&body_selector).next() {
             for child in body.children() {
-                Self::convert_node(child, &mut hls_source, 2);
+                Self::convert_node(child, &mut hls_source, 2)?;
             }
         } else {
             // Fallback to root children if no body
             for child in document.tree.root().children() {
-                Self::convert_node(child, &mut hls_source, 2);
+                Self::convert_node(child, &mut hls_source, 2)?;
             }
         }
 
         hls_source.push_str("  }\n");
         hls_source.push_str("}\n");
+        check_source_size(&hls_source)?;
 
         // Compile the generated HLS to HLB
         Compiler::compile(&hls_source)
@@ -250,16 +342,36 @@ impl HumanTranspiler {
         };
         for input in doc.select(&input_selector) {
             if let Some(name) = input.value().attr("name") {
-                let safe_name = name.replace("-", "_").replace(" ", "_");
-                info.inferred_state.insert(safe_name, "\"\"".to_string());
+                // Keyed by the sanitised name, so two names that sanitise to
+                // the same identifier give one `state` line.
+                if let Some(safe_name) = sanitize_identifier(name) {
+                    info.inferred_state.insert(safe_name, "\"\"".to_string());
+                }
             }
         }
 
         info
     }
 
-    fn convert_node(node: ego_tree::NodeRef<scraper::node::Node>, hls: &mut String, indent: usize) {
+    /// Convert one DOM node (and its subtree) to HLS source.
+    ///
+    /// `indent` is the nesting level (see [`MAX_TRANSPILE_DEPTH`]). Returns
+    /// `Err` instead of recursing past that depth, and as soon as `hls` is
+    /// past `spine_compiler::MAX_SOURCE_BYTES`.
+    fn convert_node(
+        node: ego_tree::NodeRef<scraper::node::Node>,
+        hls: &mut String,
+        indent: usize,
+    ) -> Result<()> {
         use scraper::node::Node;
+
+        if indent > MAX_TRANSPILE_DEPTH {
+            anyhow::bail!(
+                "page nesting too deep to transpile (limit {} levels)",
+                MAX_TRANSPILE_DEPTH
+            );
+        }
+        check_source_size(hls)?;
 
         let indent_str = "  ".repeat(indent);
 
@@ -269,10 +381,12 @@ impl HumanTranspiler {
 
                 // Skip script and style tags as they are handled separately or ignored
                 if tag == "script" || tag == "style" {
-                    return;
+                    return Ok(());
                 }
 
-                let hls_tag = Self::map_tag(tag);
+                let Some(hls_tag) = sanitize_identifier(&Self::map_tag(tag)) else {
+                    return Ok(());
+                };
                 hls.push_str(&format!("{}element {} {{\n", indent_str, hls_tag));
 
                 // Attributes
@@ -283,35 +397,33 @@ impl HumanTranspiler {
                     } else if name.starts_with("on") {
                         // Parse JS event listeners
                         Self::convert_js_event(name, value, hls, indent + 1);
-                    } else {
+                    } else if let Some(attr_name) = sanitize_identifier(name) {
                         hls.push_str(&format!(
                             "{}  attribute {} \"{}\"\n",
                             indent_str,
-                            name,
-                            value.replace("\"", "\\\"")
+                            attr_name,
+                            sanitize_string(value)
                         ));
                     }
+                    check_source_size(hls)?;
                 }
 
                 // Children
                 for child in node.children() {
-                    Self::convert_node(child, hls, indent + 1);
+                    Self::convert_node(child, hls, indent + 1)?;
                 }
 
                 hls.push_str(&format!("{}}}\n", indent_str));
             }
             Node::Text(text) => {
-                let content = text.trim();
+                let content = sanitize_string(text.trim());
                 if !content.is_empty() {
-                    hls.push_str(&format!(
-                        "{}text \"{}\"\n",
-                        indent_str,
-                        content.replace("\"", "\\\"")
-                    ));
+                    hls.push_str(&format!("{}text \"{}\"\n", indent_str, content));
                 }
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn map_tag(tag: &str) -> String {
@@ -351,13 +463,15 @@ impl HumanTranspiler {
         for declaration in style.split(';') {
             let parts: Vec<&str> = declaration.split(':').collect();
             if parts.len() == 2 {
-                let key = parts[0].trim().replace("-", "_");
+                let Some(key) = sanitize_identifier(parts[0].trim()) else {
+                    continue;
+                };
                 let value = parts[1].trim();
                 hls.push_str(&format!(
                     "{}attribute {} \"{}\"\n",
                     indent_str,
                     key,
-                    value.replace("\"", "\\\"")
+                    sanitize_string(value)
                 ));
             }
         }
@@ -366,14 +480,18 @@ impl HumanTranspiler {
     fn convert_js_event(name: &str, value: &str, hls: &mut String, indent: usize) {
         let indent_str = "  ".repeat(indent);
         let event_name = name.strip_prefix("on").unwrap_or(name);
+        let Some(ident) = sanitize_identifier(event_name) else {
+            return;
+        };
 
-        // Map common events to HLS event emitters
+        // Map common events to HLS event emitters. The identifier form is
+        // bare (`on_{}`); the string form goes inside `emit("...")`.
         hls.push_str(&format!(
             "{}on_{} -> emit(\"{}\", {{ \"script\": \"{}\" }})\n",
             indent_str,
-            event_name,
-            event_name,
-            value.replace("\"", "\\\"")
+            ident,
+            sanitize_string(event_name),
+            sanitize_string(value)
         ));
     }
 }
@@ -518,6 +636,99 @@ mod tests {
         assert!(result.is_ok());
         let bin = result.unwrap();
         assert!(!bin.instructions.is_empty());
+    }
+
+    fn caps(bin: &SpineBinary) -> Vec<&str> {
+        bin.capabilities.iter().map(|s| s.as_str()).collect()
+    }
+
+    #[test]
+    fn test_deep_nesting_is_refused_without_overflow() {
+        let html = "<div>".repeat(100_000);
+        let result = HumanTranspiler::transpile(&html, "", "");
+        let err = result.expect_err("100,000 levels must be refused");
+        assert!(err.to_string().contains("nesting"), "{err}");
+    }
+
+    #[test]
+    fn test_nesting_over_compiler_limit_still_errs() {
+        // Over MAX_PARSE_NESTING but under MAX_TRANSPILE_DEPTH: the compiler
+        // refuses it.
+        let html = format!("{}x{}", "<div>".repeat(30), "</div>".repeat(30));
+        assert!(HumanTranspiler::transpile(&html, "", "").is_err());
+    }
+
+    #[test]
+    fn test_huge_flat_page_is_refused() {
+        let html = format!("<body>{}</body>", "<p>x</p>".repeat(40_000));
+        assert!(HumanTranspiler::transpile(&html, "", "").is_err());
+    }
+
+    #[test]
+    fn test_title_newline_cannot_add_capability() {
+        let html =
+            "<html><head><title>x\ncapability evil</title></head><body><p>hi</p></body></html>";
+        let bin = HumanTranspiler::transpile(html, "", "").unwrap();
+        let caps = caps(&bin);
+        assert!(!caps.contains(&"evil"), "{caps:?}");
+        assert!(caps.contains(&"network"), "{caps:?}");
+    }
+
+    #[test]
+    fn test_input_name_cannot_add_capability() {
+        let html = "<body><input name='a=\"1\"\ncapability\nevil\nb'></body>";
+        let bin = HumanTranspiler::transpile(html, "", "").unwrap();
+        assert!(!caps(&bin).contains(&"evil"), "{:?}", caps(&bin));
+    }
+
+    #[test]
+    fn test_text_node_cannot_add_capability() {
+        let html = "<body><p>\" }\n}\ncapability evil</p></body>";
+        let bin = HumanTranspiler::transpile(html, "", "").unwrap();
+        let caps = caps(&bin);
+        assert!(!caps.contains(&"evil"), "{caps:?}");
+        assert!(caps.contains(&"network"), "{caps:?}");
+    }
+
+    #[test]
+    fn test_sanitize_comment() {
+        assert_eq!(sanitize_comment("a\nb\rc\td"), "a b c d");
+        assert_eq!(sanitize_comment("plain // text"), "plain // text");
+    }
+
+    #[test]
+    fn test_sanitize_identifier() {
+        assert_eq!(
+            sanitize_identifier("user-name"),
+            Some("user_name".to_string())
+        );
+        assert_eq!(
+            sanitize_identifier("a b\n\"{}=c"),
+            Some("a_b_____c".to_string())
+        );
+        assert_eq!(sanitize_identifier("9lives"), Some("9lives".to_string()));
+        assert_eq!(
+            sanitize_identifier("caf\u{e9}_1"),
+            Some("caf\u{e9}_1".to_string())
+        );
+        assert_eq!(sanitize_identifier(""), None);
+    }
+
+    #[test]
+    fn test_sanitize_string() {
+        let out = sanitize_string("a\"b\\\"c\nd\re\u{0}");
+        assert!(!out.contains('"'));
+        assert!(!out.chars().any(|c| c.is_control()));
+        assert_eq!(out, "a'b\\'c d e ");
+    }
+
+    #[test]
+    fn test_same_sanitised_name_gives_one_state() {
+        let doc =
+            scraper::Html::parse_document("<body><input name='a-b'><input name='a b'></body>");
+        let info = HumanTranspiler::analyze_semantics(&doc);
+        assert_eq!(info.inferred_state.len(), 1);
+        assert!(info.inferred_state.contains_key("a_b"));
     }
 
     #[test]
