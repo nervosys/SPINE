@@ -3,14 +3,17 @@
 
 use nom::{
     branch::alt,
-    bytes::complete::{tag, take_while1},
+    bytes::complete::{tag, take_while, take_while1},
     character::complete::{char as nom_char, digit1, multispace0, multispace1},
-    combinator::{map, opt, recognize, value},
+    combinator::{opt, recognize, value},
     multi::{many0, separated_list0},
     sequence::{preceded, terminated},
     IResult, Parser,
 };
-use spine_protocol::{Instruction, ProtocolBinOp, ProtocolUnaryOp, SpineBinary};
+use spine_protocol::{
+    Instruction, ProtocolBinOp, ProtocolUnaryOp, SpineBinary, MAX_PROGRAM_INSTRUCTIONS,
+};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -145,6 +148,49 @@ impl TypeErrors {
 }
 
 // =============================================================================
+// LIMITS FOR UNTRUSTED INPUT
+// =============================================================================
+
+/// Largest source text, in bytes, that [`Compiler::compile`] accepts.
+pub const MAX_SOURCE_BYTES: usize = 262_144;
+
+/// Maximum nesting depth the parser accepts. One level is consumed by each of:
+/// a `!` or `-` prefix, a parenthesised expression, a list literal, the
+/// argument list of a call (including `reason(...)`), a `list<...>` type, and
+/// an `element`/`if`/`fn`/`for`/`while` block. Exceeding it is a parse failure.
+///
+/// Worst-case tree depth (see also [`MAX_CHAIN_OPERANDS`]). One expression
+/// "level" is a full pass through the precedence ladder
+/// `or -> and -> comparison -> additive -> multiplicative -> unary -> primary`.
+/// Operator chains are parsed left-deep, so a chain of `C` operands adds
+/// `C - 1` `BinOp` nodes on the path to its first operand, and the deepest
+/// path runs through the first operand of every level. With `C = 20` that is
+/// `19` (or) + `19` (and) + `1` (comparison, which does not chain) + `19`
+/// (additive) + `19` (multiplicative) = `77` `BinOp` nodes per level, plus one
+/// wrapper node (`UnaryOp`, `List`, `Call` or `Reason`) for the construct that
+/// opened the next nesting level. The top-level expression plus at most
+/// `N = 16` nested levels gives at most `(N + 1) * 77 + N + 1 = 1326` nodes on
+/// any root-to-leaf path. Statement blocks share the same counter, so they
+/// only lower the number of expression levels available. Every pass (type
+/// inference, optimisation, code generation, `Drop`) therefore recurses at
+/// most about 1.3 thousand frames deep on parsed input.
+pub const MAX_PARSE_NESTING: usize = 16;
+
+/// Maximum number of operands in a single operator chain at one precedence
+/// level (`a || b || ...`, `a && b && ...`, `a + b - ...`, `a * b / ...`).
+/// A longer chain is a parse failure, never silently truncated. See
+/// [`MAX_PARSE_NESTING`] for the depth this implies.
+pub const MAX_CHAIN_OPERANDS: usize = 20;
+
+/// Maximum depth of function-inlining recursion in the optimiser. Beyond it a
+/// call is left as a call.
+pub const MAX_INLINE_DEPTH: usize = 8;
+
+/// Inlining is skipped when the callee body depth plus the deepest argument
+/// would exceed this many tree levels, which keeps inlined trees shallow.
+const MAX_INLINE_TREE_DEPTH: usize = 64;
+
+// =============================================================================
 // COMPILER STATE
 // =============================================================================
 
@@ -175,6 +221,9 @@ pub struct CompilerContext {
     pub render_start: usize,
     /// Required capabilities
     pub capabilities: Vec<String>,
+    /// Work counter: compiled statements plus loop-unroll iterations. Bounded
+    /// by `MAX_PROGRAM_INSTRUCTIONS`.
+    pub work: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -350,12 +399,17 @@ pub struct Compiler;
 impl Compiler {
     /// Compile HLS source to HLB binary
     pub fn compile(source: &str) -> anyhow::Result<SpineBinary> {
+        if source.len() > MAX_SOURCE_BYTES {
+            return Err(anyhow::anyhow!(
+                "Source too large: {} bytes (limit {} bytes)",
+                source.len(),
+                MAX_SOURCE_BYTES
+            ));
+        }
         NEXT_ID.store(1, Ordering::SeqCst);
         let mut ctx = CompilerContext::default();
 
-        let (_, statements) =
-            parse_program(source).map_err(|e| anyhow::anyhow!("Parse error: {:?}", e))?;
-
+        let statements = parse_source(source).map_err(|e| anyhow::anyhow!("{}", e))?;
         // Type checking pass
         let mut type_ctx = CompilerContext::default();
         for stmt in &statements {
@@ -386,7 +440,32 @@ impl Compiler {
         })
     }
 
+    /// Count one unit of compile work and fail once it passes the program limit.
+    fn charge_work(ctx: &mut CompilerContext) -> anyhow::Result<()> {
+        ctx.work = ctx.work.saturating_add(1);
+        if ctx.work > MAX_PROGRAM_INSTRUCTIONS {
+            return Err(anyhow::anyhow!(
+                "Program too large: compilation work exceeds {} units",
+                MAX_PROGRAM_INSTRUCTIONS
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fail once the emitted instruction vector passes the program limit.
+    fn check_instruction_limit(ctx: &CompilerContext) -> anyhow::Result<()> {
+        if ctx.instructions.len() > MAX_PROGRAM_INSTRUCTIONS {
+            return Err(anyhow::anyhow!(
+                "Program too large: more than {} instructions",
+                MAX_PROGRAM_INSTRUCTIONS
+            ));
+        }
+        Ok(())
+    }
+
     fn compile_statement(ctx: &mut CompilerContext, stmt: &HlsStatement) -> anyhow::Result<()> {
+        Self::charge_work(ctx)?;
+        Self::check_instruction_limit(ctx)?;
         match stmt {
             HlsStatement::Element {
                 tag,
@@ -524,6 +603,8 @@ impl Compiler {
                 // If list is a literal list, we can unroll it
                 if let HlsExpr::List(items) = list {
                     for val in items {
+                        // Every iteration counts, even when the body is empty.
+                        Self::charge_work(ctx)?;
                         // Substitute 'item' with 'val' in body
                         let mut param_map = HashMap::new();
                         param_map.insert(item.clone(), val.clone());
@@ -622,10 +703,12 @@ impl Compiler {
                 ctx.capabilities.push(name.clone());
             }
         }
+        Self::check_instruction_limit(ctx)?;
         Ok(())
     }
 
     fn compile_expr(ctx: &mut CompilerContext, expr: &HlsExpr) -> anyhow::Result<()> {
+        Self::check_instruction_limit(ctx)?;
         match expr {
             HlsExpr::StringLit(s) => {
                 ctx.instructions
@@ -1403,7 +1486,16 @@ impl Compiler {
 
     /// Public API: Type-check a source string, returning all errors at once.
     pub fn type_check(source: &str) -> Result<(), TypeErrors> {
-        let (_, statements) = parse_program(source).map_err(|e| {
+        let parsed: Result<Vec<HlsStatement>, String> = if source.len() > MAX_SOURCE_BYTES {
+            Err(format!(
+                "source too large: {} bytes (limit {} bytes)",
+                source.len(),
+                MAX_SOURCE_BYTES
+            ))
+        } else {
+            parse_source(source)
+        };
+        let statements = parsed.map_err(|e| {
             let mut errs = TypeErrors::default();
             errs.push(TypeError::new(
                 format!("parse error: {}", e),
@@ -1424,6 +1516,10 @@ impl Compiler {
     }
 
     fn optimize(statements: Vec<HlsStatement>) -> Vec<HlsStatement> {
+        let mut st = OptState {
+            depth: 0,
+            budget: MAX_PROGRAM_INSTRUCTIONS,
+        };
         let mut functions = HashMap::new();
         // First pass: collect and optimize functions for inlining
         for stmt in &statements {
@@ -1435,7 +1531,8 @@ impl Compiler {
             } = stmt
             {
                 // We need a temporary functions map for recursive functions, but for now let's just use empty
-                let optimized_body = Self::optimize_internal(body.clone(), &HashMap::new());
+                let optimized_body =
+                    Self::optimize_internal(body.clone(), &HashMap::new(), &mut st);
                 functions.insert(
                     name.clone(),
                     HlsFunction {
@@ -1450,14 +1547,48 @@ impl Compiler {
 
         let mut optimized = Vec::new();
         for stmt in statements {
-            optimized.extend(Self::optimize_statement(stmt, &functions));
+            optimized.extend(Self::optimize_statement(stmt, &functions, &mut st));
         }
         optimized
+    }
+
+    /// Try to inline a call. Returns `None` (leave the call alone) when the
+    /// inline depth, the global inline budget, or the tree-depth cap is hit.
+    /// On success the budget is charged with an upper bound on the nodes the
+    /// inlined copy can contain.
+    fn try_charge_inline(
+        st: &mut OptState,
+        body_size: usize,
+        body_depth: usize,
+        args: &[HlsExpr],
+    ) -> bool {
+        if st.depth >= MAX_INLINE_DEPTH {
+            return false;
+        }
+        let mut args_size = 0usize;
+        let mut args_depth = 0usize;
+        for a in args {
+            let (s, d) = expr_metrics(a);
+            args_size = args_size.saturating_add(s);
+            args_depth = args_depth.max(d);
+        }
+        if body_depth.saturating_add(args_depth) > MAX_INLINE_TREE_DEPTH {
+            return false;
+        }
+        // Each node of the body can be a parameter that is replaced by any
+        // argument, so the copy has at most body_size * (1 + args_size) nodes.
+        let cost = body_size.saturating_mul(args_size.saturating_add(1));
+        if cost > st.budget {
+            return false;
+        }
+        st.budget -= cost;
+        true
     }
 
     fn optimize_statement(
         stmt: HlsStatement,
         functions: &HashMap<String, HlsFunction>,
+        st: &mut OptState,
     ) -> Vec<HlsStatement> {
         match stmt {
             HlsStatement::FnDef {
@@ -1468,7 +1599,7 @@ impl Compiler {
             } => vec![HlsStatement::FnDef {
                 name,
                 params,
-                body: Self::optimize_internal(body, functions),
+                body: Self::optimize_internal(body, functions, st),
                 return_type,
             }],
             HlsStatement::Let {
@@ -1477,7 +1608,7 @@ impl Compiler {
                 type_annotation,
             } => vec![HlsStatement::Let {
                 name,
-                value: Self::optimize_expr(value, functions),
+                value: Self::optimize_expr(value, functions, st),
                 type_annotation,
             }],
             HlsStatement::State {
@@ -1486,43 +1617,43 @@ impl Compiler {
                 type_annotation,
             } => vec![HlsStatement::State {
                 name,
-                initial: Self::optimize_expr(initial, functions),
+                initial: Self::optimize_expr(initial, functions, st),
                 type_annotation,
             }],
             HlsStatement::Assign { name, value } => vec![HlsStatement::Assign {
                 name,
-                value: Self::optimize_expr(value, functions),
+                value: Self::optimize_expr(value, functions, st),
             }],
             HlsStatement::If {
                 condition,
                 then_branch,
                 else_branch,
             } => {
-                let opt_cond = Self::optimize_expr(condition, functions);
+                let opt_cond = Self::optimize_expr(condition, functions, st);
                 match opt_cond {
-                    HlsExpr::BoolLit(true) => Self::optimize_internal(then_branch, functions),
+                    HlsExpr::BoolLit(true) => Self::optimize_internal(then_branch, functions, st),
                     HlsExpr::BoolLit(false) => else_branch
-                        .map(|b| Self::optimize_internal(b, functions))
+                        .map(|b| Self::optimize_internal(b, functions, st))
                         .unwrap_or_default(),
                     _ => vec![HlsStatement::If {
                         condition: opt_cond,
-                        then_branch: Self::optimize_internal(then_branch, functions),
-                        else_branch: else_branch.map(|b| Self::optimize_internal(b, functions)),
+                        then_branch: Self::optimize_internal(then_branch, functions, st),
+                        else_branch: else_branch.map(|b| Self::optimize_internal(b, functions, st)),
                     }],
                 }
             }
             HlsStatement::For { item, list, body } => vec![HlsStatement::For {
                 item,
-                list: Self::optimize_expr(list, functions),
-                body: Self::optimize_internal(body, functions),
+                list: Self::optimize_expr(list, functions, st),
+                body: Self::optimize_internal(body, functions, st),
             }],
             HlsStatement::While { condition, body } => {
-                let opt_cond = Self::optimize_expr(condition, functions);
+                let opt_cond = Self::optimize_expr(condition, functions, st);
                 match opt_cond {
                     HlsExpr::BoolLit(false) => vec![], // While false is dead code
                     _ => vec![HlsStatement::While {
                         condition: opt_cond,
-                        body: Self::optimize_internal(body, functions),
+                        body: Self::optimize_internal(body, functions, st),
                     }],
                 }
             }
@@ -1535,19 +1666,19 @@ impl Compiler {
                 tag,
                 attributes: attributes
                     .into_iter()
-                    .map(|(k, v)| (k, Self::optimize_expr(v, functions)))
+                    .map(|(k, v)| (k, Self::optimize_expr(v, functions, st)))
                     .collect(),
-                children: Self::optimize_internal(children, functions),
+                children: Self::optimize_internal(children, functions, st),
                 events: events
                     .into_iter()
                     .map(|e| HlsEvent {
                         event_type: e.event_type,
-                        handler: Self::optimize_internal(e.handler, functions),
+                        handler: Self::optimize_internal(e.handler, functions, st),
                     })
                     .collect(),
             }],
             HlsStatement::Text(expr) => {
-                vec![HlsStatement::Text(Self::optimize_expr(expr, functions))]
+                vec![HlsStatement::Text(Self::optimize_expr(expr, functions, st))]
             }
             HlsStatement::Call { name, args } => {
                 // Inlining check
@@ -1558,52 +1689,64 @@ impl Compiler {
                             .iter()
                             .any(|s| matches!(s, HlsStatement::FnDef { .. }))
                     {
-                        // Inline small function
-                        let mut inlined = Vec::new();
-                        // Map params to args
-                        let mut param_map = HashMap::new();
-                        for (i, (p_name, _)) in func.params.iter().enumerate() {
-                            if i < args.len() {
-                                param_map.insert(p_name.clone(), args[i].clone());
-                            }
-                        }
-
+                        let mut body_size = 0usize;
+                        let mut body_depth = 0usize;
                         for s in &func.body {
-                            inlined.extend(Self::substitute_params_stmt(s.clone(), &param_map));
+                            let (sz, d) = stmt_metrics(s);
+                            body_size = body_size.saturating_add(sz);
+                            body_depth = body_depth.max(d);
                         }
-                        return Self::optimize_internal(inlined, functions);
+                        if Self::try_charge_inline(st, body_size, body_depth, &args) {
+                            // Inline small function
+                            let mut inlined = Vec::new();
+                            // Map params to args
+                            let mut param_map = HashMap::new();
+                            for (i, (p_name, _)) in func.params.iter().enumerate() {
+                                if i < args.len() {
+                                    param_map.insert(p_name.clone(), args[i].clone());
+                                }
+                            }
+
+                            for s in &func.body {
+                                inlined.extend(Self::substitute_params_stmt(s.clone(), &param_map));
+                            }
+                            st.depth += 1;
+                            let result = Self::optimize_internal(inlined, functions, st);
+                            st.depth -= 1;
+                            return result;
+                        }
                     }
                 }
                 vec![HlsStatement::Call {
                     name,
                     args: args
                         .into_iter()
-                        .map(|a| Self::optimize_expr(a, functions))
+                        .map(|a| Self::optimize_expr(a, functions, st))
                         .collect(),
                 }]
             }
             HlsStatement::Emit { event, payload } => vec![HlsStatement::Emit {
                 event,
-                payload: Self::optimize_expr(payload, functions),
+                payload: Self::optimize_expr(payload, functions, st),
             }],
             HlsStatement::Navigate(url_expr) => vec![HlsStatement::Navigate(Self::optimize_expr(
-                url_expr, functions,
+                url_expr, functions, st,
             ))],
             HlsStatement::Search(query_expr) => vec![HlsStatement::Search(Self::optimize_expr(
-                query_expr, functions,
+                query_expr, functions, st,
             ))],
             HlsStatement::Remember { key, value, tags } => vec![HlsStatement::Remember {
-                key: Self::optimize_expr(key, functions),
-                value: Self::optimize_expr(value, functions),
+                key: Self::optimize_expr(key, functions, st),
+                value: Self::optimize_expr(value, functions, st),
                 tags,
             }],
             HlsStatement::QueryMemory { query, tags, limit } => vec![HlsStatement::QueryMemory {
-                query: Self::optimize_expr(query, functions),
+                query: Self::optimize_expr(query, functions, st),
                 tags,
                 limit,
             }],
             HlsStatement::Return(expr) => vec![HlsStatement::Return(
-                expr.map(|e| Self::optimize_expr(e, functions)),
+                expr.map(|e| Self::optimize_expr(e, functions, st)),
             )],
             HlsStatement::Comment(_) => vec![], // Strip comments in optimization
             HlsStatement::Capability(name) => vec![HlsStatement::Capability(name)],
@@ -1613,31 +1756,42 @@ impl Compiler {
     fn optimize_internal(
         statements: Vec<HlsStatement>,
         functions: &HashMap<String, HlsFunction>,
+        st: &mut OptState,
     ) -> Vec<HlsStatement> {
         let mut optimized = Vec::new();
         for stmt in statements {
-            optimized.extend(Self::optimize_statement(stmt, functions));
+            optimized.extend(Self::optimize_statement(stmt, functions, st));
         }
         optimized
     }
 
-    fn optimize_expr(expr: HlsExpr, functions: &HashMap<String, HlsFunction>) -> HlsExpr {
+    fn optimize_expr(
+        expr: HlsExpr,
+        functions: &HashMap<String, HlsFunction>,
+        st: &mut OptState,
+    ) -> HlsExpr {
         match expr {
             HlsExpr::Call { name, args } => {
                 // Inlining check for expressions
                 if let Some(func) = functions.get(&name) {
                     if func.body.len() == 1 {
                         if let HlsStatement::Return(Some(ret_expr)) = &func.body[0] {
-                            // Map params to args
-                            let mut param_map = HashMap::new();
-                            for (i, (p_name, _)) in func.params.iter().enumerate() {
-                                if i < args.len() {
-                                    param_map.insert(p_name.clone(), args[i].clone());
+                            let (body_size, body_depth) = expr_metrics(ret_expr);
+                            if Self::try_charge_inline(st, body_size, body_depth, &args) {
+                                // Map params to args
+                                let mut param_map = HashMap::new();
+                                for (i, (p_name, _)) in func.params.iter().enumerate() {
+                                    if i < args.len() {
+                                        param_map.insert(p_name.clone(), args[i].clone());
+                                    }
                                 }
+                                let inlined =
+                                    Self::substitute_params_expr(ret_expr.clone(), &param_map);
+                                st.depth += 1;
+                                let result = Self::optimize_expr(inlined, functions, st);
+                                st.depth -= 1;
+                                return result;
                             }
-                            let inlined =
-                                Self::substitute_params_expr(ret_expr.clone(), &param_map);
-                            return Self::optimize_expr(inlined, functions);
                         }
                     }
                 }
@@ -1645,13 +1799,13 @@ impl Compiler {
                     name,
                     args: args
                         .into_iter()
-                        .map(|a| Self::optimize_expr(a, functions))
+                        .map(|a| Self::optimize_expr(a, functions, st))
                         .collect(),
                 }
             }
             HlsExpr::BinOp { left, op, right } => {
-                let l = Self::optimize_expr(*left, functions);
-                let r = Self::optimize_expr(*right, functions);
+                let l = Self::optimize_expr(*left, functions, st);
+                let r = Self::optimize_expr(*right, functions, st);
 
                 // Constant folding
                 match (l, op, r) {
@@ -1709,7 +1863,7 @@ impl Compiler {
                 }
             }
             HlsExpr::UnaryOp { op, expr } => {
-                let e = Self::optimize_expr(*expr, functions);
+                let e = Self::optimize_expr(*expr, functions, st);
                 match (op, e) {
                     (ProtocolUnaryOp::Not, HlsExpr::BoolLit(b)) => HlsExpr::BoolLit(!b),
                     (ProtocolUnaryOp::Neg, HlsExpr::NumberLit(n)) => HlsExpr::NumberLit(-n),
@@ -1724,31 +1878,31 @@ impl Compiler {
                 then_expr,
                 else_expr,
             } => {
-                let cond = Self::optimize_expr(*condition, functions);
+                let cond = Self::optimize_expr(*condition, functions, st);
                 match cond {
-                    HlsExpr::BoolLit(true) => Self::optimize_expr(*then_expr, functions),
-                    HlsExpr::BoolLit(false) => Self::optimize_expr(*else_expr, functions),
+                    HlsExpr::BoolLit(true) => Self::optimize_expr(*then_expr, functions, st),
+                    HlsExpr::BoolLit(false) => Self::optimize_expr(*else_expr, functions, st),
                     _ => HlsExpr::Ternary {
                         condition: Box::new(cond),
-                        then_expr: Box::new(Self::optimize_expr(*then_expr, functions)),
-                        else_expr: Box::new(Self::optimize_expr(*else_expr, functions)),
+                        then_expr: Box::new(Self::optimize_expr(*then_expr, functions, st)),
+                        else_expr: Box::new(Self::optimize_expr(*else_expr, functions, st)),
                     },
                 }
             }
             HlsExpr::List(items) => HlsExpr::List(
                 items
                     .into_iter()
-                    .map(|i| Self::optimize_expr(i, functions))
+                    .map(|i| Self::optimize_expr(i, functions, st))
                     .collect(),
             ),
             HlsExpr::Object(pairs) => HlsExpr::Object(
                 pairs
                     .into_iter()
-                    .map(|(k, v)| (k, Self::optimize_expr(v, functions)))
+                    .map(|(k, v)| (k, Self::optimize_expr(v, functions, st)))
                     .collect(),
             ),
             HlsExpr::Reason(query) => {
-                HlsExpr::Reason(Box::new(Self::optimize_expr(*query, functions)))
+                HlsExpr::Reason(Box::new(Self::optimize_expr(*query, functions, st)))
             }
             _ => expr,
         }
@@ -1917,8 +2071,216 @@ impl Compiler {
 }
 
 // =============================================================================
+// OPTIMIZER SUPPORT
+// =============================================================================
+
+/// Mutable state threaded through the optimiser to bound inlining.
+struct OptState {
+    /// Current inline nesting depth (calls being inlined inside calls).
+    depth: usize,
+    /// Remaining AST nodes the optimiser may add by inlining.
+    budget: usize,
+}
+
+fn metrics_add(acc: &mut (usize, usize), m: (usize, usize)) {
+    acc.0 = acc.0.saturating_add(m.0);
+    acc.1 = acc.1.max(m.1);
+}
+
+fn metrics_node(children: (usize, usize)) -> (usize, usize) {
+    (children.0.saturating_add(1), children.1.saturating_add(1))
+}
+
+/// (node count, tree depth) of an expression. Recursion depth is bounded by
+/// the tree depth, which the parser and the inliner both cap.
+fn expr_metrics(expr: &HlsExpr) -> (usize, usize) {
+    let mut acc = (0usize, 0usize);
+    match expr {
+        HlsExpr::StringLit(_) | HlsExpr::NumberLit(_) | HlsExpr::BoolLit(_) | HlsExpr::Var(_) => {}
+        HlsExpr::BinOp { left, right, .. } => {
+            metrics_add(&mut acc, expr_metrics(left));
+            metrics_add(&mut acc, expr_metrics(right));
+        }
+        HlsExpr::UnaryOp { expr, .. } | HlsExpr::Reason(expr) => {
+            metrics_add(&mut acc, expr_metrics(expr));
+        }
+        HlsExpr::Property { object, .. } => metrics_add(&mut acc, expr_metrics(object)),
+        HlsExpr::Index { object, index } => {
+            metrics_add(&mut acc, expr_metrics(object));
+            metrics_add(&mut acc, expr_metrics(index));
+        }
+        HlsExpr::Call { args, .. } | HlsExpr::List(args) => {
+            for a in args {
+                metrics_add(&mut acc, expr_metrics(a));
+            }
+        }
+        HlsExpr::Object(pairs) => {
+            for (_, v) in pairs {
+                metrics_add(&mut acc, expr_metrics(v));
+            }
+        }
+        HlsExpr::Ternary {
+            condition,
+            then_expr,
+            else_expr,
+        } => {
+            metrics_add(&mut acc, expr_metrics(condition));
+            metrics_add(&mut acc, expr_metrics(then_expr));
+            metrics_add(&mut acc, expr_metrics(else_expr));
+        }
+    }
+    metrics_node(acc)
+}
+
+fn block_metrics(stmts: &[HlsStatement]) -> (usize, usize) {
+    let mut acc = (0usize, 0usize);
+    for s in stmts {
+        metrics_add(&mut acc, stmt_metrics(s));
+    }
+    acc
+}
+
+/// (node count, tree depth) of a statement, including nested expressions.
+fn stmt_metrics(stmt: &HlsStatement) -> (usize, usize) {
+    let mut acc = (0usize, 0usize);
+    match stmt {
+        HlsStatement::Let { value, .. } => metrics_add(&mut acc, expr_metrics(value)),
+        HlsStatement::State { initial, .. } => metrics_add(&mut acc, expr_metrics(initial)),
+        HlsStatement::Assign { value, .. } => metrics_add(&mut acc, expr_metrics(value)),
+        HlsStatement::Text(e) | HlsStatement::Navigate(e) | HlsStatement::Search(e) => {
+            metrics_add(&mut acc, expr_metrics(e));
+        }
+        HlsStatement::Emit { payload, .. } => metrics_add(&mut acc, expr_metrics(payload)),
+        HlsStatement::Return(e) => {
+            if let Some(e) = e {
+                metrics_add(&mut acc, expr_metrics(e));
+            }
+        }
+        HlsStatement::Remember { key, value, .. } => {
+            metrics_add(&mut acc, expr_metrics(key));
+            metrics_add(&mut acc, expr_metrics(value));
+        }
+        HlsStatement::QueryMemory { query, .. } => metrics_add(&mut acc, expr_metrics(query)),
+        HlsStatement::Call { args, .. } => {
+            for a in args {
+                metrics_add(&mut acc, expr_metrics(a));
+            }
+        }
+        HlsStatement::FnDef { body, .. } => metrics_add(&mut acc, block_metrics(body)),
+        HlsStatement::Element {
+            attributes,
+            children,
+            events,
+            ..
+        } => {
+            for (_, v) in attributes {
+                metrics_add(&mut acc, expr_metrics(v));
+            }
+            metrics_add(&mut acc, block_metrics(children));
+            for ev in events {
+                metrics_add(&mut acc, block_metrics(&ev.handler));
+            }
+        }
+        HlsStatement::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            metrics_add(&mut acc, expr_metrics(condition));
+            metrics_add(&mut acc, block_metrics(then_branch));
+            if let Some(eb) = else_branch {
+                metrics_add(&mut acc, block_metrics(eb));
+            }
+        }
+        HlsStatement::For { list, body, .. } => {
+            metrics_add(&mut acc, expr_metrics(list));
+            metrics_add(&mut acc, block_metrics(body));
+        }
+        HlsStatement::While { condition, body } => {
+            metrics_add(&mut acc, expr_metrics(condition));
+            metrics_add(&mut acc, block_metrics(body));
+        }
+        HlsStatement::Comment(_) | HlsStatement::Capability(_) => {}
+    }
+    metrics_node(acc)
+}
+
+// =============================================================================
 // PARSER
 // =============================================================================
+
+thread_local! {
+    /// Current parser nesting depth for this thread. See [`MAX_PARSE_NESTING`].
+    static PARSE_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// RAII guard for one level of parser nesting. The counter is decremented in
+/// `Drop`, so every exit path (success, `Error`, `Failure`, `?`, unwinding)
+/// gives the level back.
+struct DepthGuard;
+
+impl DepthGuard {
+    /// Take one level, or fail the parse with `ErrorKind::TooLarge` if the
+    /// nesting limit is already reached.
+    fn enter(input: &str) -> Result<DepthGuard, nom::Err<nom::error::Error<&str>>> {
+        PARSE_DEPTH.with(|d| {
+            let n = d.get();
+            if n >= MAX_PARSE_NESTING {
+                Err(nom::Err::Failure(nom::error::Error::new(
+                    input,
+                    nom::error::ErrorKind::TooLarge,
+                )))
+            } else {
+                d.set(n + 1);
+                Ok(DepthGuard)
+            }
+        })
+    }
+}
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        PARSE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// Reset the nesting counter, in case an earlier panic left it non-zero.
+fn reset_parse_depth() {
+    PARSE_DEPTH.with(|d| d.set(0));
+}
+
+/// Parse a whole program and reject any trailing input that is not whitespace.
+/// Errors are short messages that do not echo the (possibly huge) source.
+fn parse_source(source: &str) -> Result<Vec<HlsStatement>, String> {
+    reset_parse_depth();
+    let result = parse_program(source);
+    reset_parse_depth();
+    match result {
+        Ok((rest, statements)) => {
+            let rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
+            if rest.is_empty() {
+                Ok(statements)
+            } else {
+                Err(format!(
+                    "Parse error at byte {}: unexpected input",
+                    source.len() - rest.len()
+                ))
+            }
+        }
+        Err(nom::Err::Error(e)) | Err(nom::Err::Failure(e)) => {
+            let offset = source.len() - e.input.len();
+            if e.code == nom::error::ErrorKind::TooLarge {
+                Err(format!(
+                    "Parse error at byte {}: nesting or operator chain exceeds limit",
+                    offset
+                ))
+            } else {
+                Err(format!("Parse error at byte {}: {:?}", offset, e.code))
+            }
+        }
+        Err(nom::Err::Incomplete(_)) => Err("Parse error: incomplete input".to_string()),
+    }
+}
 
 fn parse_program(input: &str) -> IResult<&str, Vec<HlsStatement>> {
     many0(preceded(multispace0, parse_statement)).parse(input)
@@ -2029,6 +2391,7 @@ fn parse_fn_def_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let (input, return_type) = opt(preceded((tag("->"), multispace0), parse_type)).parse(input)?;
     let (input, _) = multispace0(input)?;
     let (input, _) = nom_char('{').parse(input)?;
+    let _guard = DepthGuard::enter(input)?;
     let (input, body) = many0(preceded(multispace0, parse_statement)).parse(input)?;
     let (input, _) = multispace0(input)?;
     let (input, _) = nom_char('}').parse(input)?;
@@ -2057,13 +2420,20 @@ fn parse_type(input: &str) -> IResult<&str, HlsType> {
         value(HlsType::Number, tag("number")),
         value(HlsType::Boolean, tag("boolean")),
         value(HlsType::Element, tag("element")),
-        map(
-            preceded(tag("list<"), terminated(parse_type, tag(">"))),
-            |t| HlsType::List(Box::new(t)),
-        ),
+        parse_list_type,
         value(HlsType::Any, tag("any")),
     ))
     .parse(input)
+}
+
+/// `list<T>`. Takes a nesting level once `list<` has matched, so a failure
+/// inside `T` is not retried by another alternative.
+fn parse_list_type(input: &str) -> IResult<&str, HlsType> {
+    let (input, _) = tag("list<").parse(input)?;
+    let _guard = DepthGuard::enter(input)?;
+    let (input, inner) = parse_type(input)?;
+    let (input, _) = tag(">").parse(input)?;
+    Ok((input, HlsType::List(Box::new(inner))))
 }
 
 fn parse_assign_stmt(input: &str) -> IResult<&str, HlsStatement> {
@@ -2085,6 +2455,7 @@ fn parse_call_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let (input, name) = parse_identifier(input)?;
     let (input, _) = multispace0(input)?;
     let (input, _) = nom_char('(').parse(input)?;
+    let _guard = DepthGuard::enter(input)?;
     let (input, args) =
         separated_list0((multispace0, nom_char(','), multispace0), parse_expr).parse(input)?;
     let (input, _) = nom_char(')').parse(input)?;
@@ -2104,6 +2475,7 @@ fn parse_element_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let (input, tag_name) = parse_identifier(input)?;
     let (input, _) = multispace0(input)?;
     let (input, _) = nom_char('{').parse(input)?;
+    let _guard = DepthGuard::enter(input)?;
     let (input, _) = multispace0(input)?;
 
     // Parse children and attributes inside the element
@@ -2186,6 +2558,7 @@ fn parse_if_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let (input, condition) = parse_expr(input)?;
     let (input, _) = multispace0(input)?;
     let (input, _) = nom_char('{').parse(input)?;
+    let _guard = DepthGuard::enter(input)?;
     let (input, then_branch) = many0(preceded(multispace0, parse_statement)).parse(input)?;
     let (input, _) = multispace0(input)?;
     let (input, _) = nom_char('}').parse(input)?;
@@ -2221,6 +2594,7 @@ fn parse_for_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let (input, list) = parse_expr(input)?;
     let (input, _) = multispace0(input)?;
     let (input, _) = nom_char('{').parse(input)?;
+    let _guard = DepthGuard::enter(input)?;
     let (input, body) = many0(preceded(multispace0, parse_statement)).parse(input)?;
     let (input, _) = multispace0(input)?;
     let (input, _) = nom_char('}').parse(input)?;
@@ -2242,6 +2616,7 @@ fn parse_while_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let (input, condition) = parse_expr(input)?;
     let (input, _) = multispace0(input)?;
     let (input, _) = nom_char('{').parse(input)?;
+    let _guard = DepthGuard::enter(input)?;
     let (input, body) = many0(preceded(multispace0, parse_statement)).parse(input)?;
     let (input, _) = multispace0(input)?;
     let (input, _) = nom_char('}').parse(input)?;
@@ -2282,7 +2657,7 @@ fn parse_emit_stmt(input: &str) -> IResult<&str, HlsStatement> {
 fn parse_comment(input: &str) -> IResult<&str, HlsStatement> {
     let (input, _) = multispace0(input)?;
     let (input, _) = tag("//").parse(input)?;
-    let (input, comment) = take_while1(|c| c != '\n').parse(input)?;
+    let (input, comment) = take_while(|c| c != '\n').parse(input)?;
 
     Ok((input, HlsStatement::Comment(comment.to_string())))
 }
@@ -2292,40 +2667,190 @@ fn parse_expr(input: &str) -> IResult<&str, HlsExpr> {
     parse_or_expr(input)
 }
 
-fn parse_or_expr(input: &str) -> IResult<&str, HlsExpr> {
-    let (input, left) = parse_and_expr(input)?;
-    let (input, rights) = many0(preceded(
-        (multispace0, tag("||"), multispace0),
-        parse_and_expr,
-    ))
-    .parse(input)?;
+/// Parse a left-associative chain `operand (op operand)*` iteratively. At
+/// most [`MAX_CHAIN_OPERANDS`] operands are accepted; a longer chain is a hard
+/// `Failure`, never silently truncated, so the left-deep tree it builds stays
+/// shallow.
+fn parse_chain<'a>(
+    input: &'a str,
+    operand: fn(&'a str) -> IResult<&'a str, HlsExpr>,
+    operator: fn(&'a str) -> IResult<&'a str, ProtocolBinOp>,
+) -> IResult<&'a str, HlsExpr> {
+    let (mut input, mut acc) = operand(input)?;
+    let mut count = 1usize;
+    loop {
+        match (multispace0, operator, multispace0, operand).parse(input) {
+            Ok((rest, (_, op, _, right))) => {
+                count += 1;
+                if count > MAX_CHAIN_OPERANDS {
+                    return Err(nom::Err::Failure(nom::error::Error::new(
+                        input,
+                        nom::error::ErrorKind::TooLarge,
+                    )));
+                }
+                acc = HlsExpr::BinOp {
+                    left: Box::new(acc),
+                    op,
+                    right: Box::new(right),
+                };
+                input = rest;
+            }
+            Err(nom::Err::Error(_)) => return Ok((input, acc)),
+            Err(e) => return Err(e),
+        }
+    }
+}
 
-    Ok((
-        input,
-        rights.into_iter().fold(left, |acc, right| HlsExpr::BinOp {
-            left: Box::new(acc),
-            op: ProtocolBinOp::Or,
-            right: Box::new(right),
-        }),
+fn or_op(input: &str) -> IResult<&str, ProtocolBinOp> {
+    value(ProtocolBinOp::Or, tag("||")).parse(input)
+}
+
+fn and_op(input: &str) -> IResult<&str, ProtocolBinOp> {
+    value(ProtocolBinOp::And, tag("&&")).parse(input)
+}
+
+fn additive_op(input: &str) -> IResult<&str, ProtocolBinOp> {
+    alt((
+        value(ProtocolBinOp::Add, tag("+")),
+        value(ProtocolBinOp::Sub, tag("-")),
+        value(ProtocolBinOp::Concat, tag("++")),
     ))
+    .parse(input)
+}
+
+fn multiplicative_op(input: &str) -> IResult<&str, ProtocolBinOp> {
+    alt((
+        value(ProtocolBinOp::Mul, tag("*")),
+        value(ProtocolBinOp::Div, tag("/")),
+        value(ProtocolBinOp::Mod, tag("%")),
+    ))
+    .parse(input)
+}
+
+fn parse_or_expr(input: &str) -> IResult<&str, HlsExpr> {
+    parse_chain(input, parse_and_expr, or_op)
 }
 
 fn parse_and_expr(input: &str) -> IResult<&str, HlsExpr> {
-    let (input, left) = parse_comparison_expr(input)?;
-    let (input, rights) = many0(preceded(
-        (multispace0, tag("&&"), multispace0),
-        parse_comparison_expr,
+    parse_chain(input, parse_comparison_expr, and_op)
+}
+
+fn parse_additive_expr(input: &str) -> IResult<&str, HlsExpr> {
+    parse_chain(input, parse_multiplicative_expr, additive_op)
+}
+
+fn parse_multiplicative_expr(input: &str) -> IResult<&str, HlsExpr> {
+    parse_chain(input, parse_unary_expr, multiplicative_op)
+}
+
+/// Prefix `!` / `-`. Each prefix takes one nesting level once matched.
+fn parse_unary_expr(input: &str) -> IResult<&str, HlsExpr> {
+    alt((parse_not_expr, parse_neg_expr, parse_primary_expr)).parse(input)
+}
+
+fn parse_not_expr(input: &str) -> IResult<&str, HlsExpr> {
+    let (input, _) = tag("!").parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let _guard = DepthGuard::enter(input)?;
+    let (input, e) = parse_unary_expr(input)?;
+    Ok((
+        input,
+        HlsExpr::UnaryOp {
+            op: ProtocolUnaryOp::Not,
+            expr: Box::new(e),
+        },
     ))
-    .parse(input)?;
+}
+
+fn parse_neg_expr(input: &str) -> IResult<&str, HlsExpr> {
+    let (input, _) = tag("-").parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let _guard = DepthGuard::enter(input)?;
+    let (input, e) = parse_unary_expr(input)?;
+    Ok((
+        input,
+        HlsExpr::UnaryOp {
+            op: ProtocolUnaryOp::Neg,
+            expr: Box::new(e),
+        },
+    ))
+}
+
+/// The alternatives start with distinct tokens (`"`, digit, `[`, identifier,
+/// `(`), so none of them re-parses another's input. `reason(...)` is handled
+/// inside [`parse_var_or_call_expr`] so its argument is parsed exactly once.
+fn parse_primary_expr(input: &str) -> IResult<&str, HlsExpr> {
+    alt((
+        parse_string_expr,
+        parse_number_expr,
+        parse_bool_expr,
+        parse_list_expr,
+        parse_var_or_call_expr,
+        parse_paren_expr,
+    ))
+    .parse(input)
+}
+
+fn parse_list_expr(input: &str) -> IResult<&str, HlsExpr> {
+    let (input, _) = nom_char('[').parse(input)?;
+    let _guard = DepthGuard::enter(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, items) =
+        separated_list0((multispace0, nom_char(','), multispace0), parse_expr).parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, _) = nom_char(']').parse(input)?;
+
+    Ok((input, HlsExpr::List(items)))
+}
+
+/// Optional call suffix `( args )`. Takes a nesting level once `(` has matched.
+fn parse_call_suffix(input: &str) -> IResult<&str, Vec<HlsExpr>> {
+    let (input, _) = multispace0(input)?;
+    let (input, _) = nom_char('(').parse(input)?;
+    let _guard = DepthGuard::enter(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, args) =
+        separated_list0((multispace0, nom_char(','), multispace0), parse_expr).parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, _) = nom_char(')').parse(input)?;
+    Ok((input, args))
+}
+
+fn parse_var_or_call_expr(input: &str) -> IResult<&str, HlsExpr> {
+    let (input, name) = parse_identifier(input)?;
+    let (input, call) = opt(parse_call_suffix).parse(input)?;
 
     Ok((
         input,
-        rights.into_iter().fold(left, |acc, right| HlsExpr::BinOp {
-            left: Box::new(acc),
-            op: ProtocolBinOp::And,
-            right: Box::new(right),
-        }),
+        match call {
+            Some(mut args) => {
+                // `reason(query)` with exactly one argument is the reason
+                // expression; any other arity stays an ordinary call.
+                if name == "reason" && args.len() == 1 {
+                    match args.pop() {
+                        Some(query) => HlsExpr::Reason(Box::new(query)),
+                        None => HlsExpr::Var(name.to_string()),
+                    }
+                } else {
+                    HlsExpr::Call {
+                        name: name.to_string(),
+                        args,
+                    }
+                }
+            }
+            None => HlsExpr::Var(name.to_string()),
+        },
     ))
+}
+
+fn parse_paren_expr(input: &str) -> IResult<&str, HlsExpr> {
+    let (input, _) = nom_char('(').parse(input)?;
+    let _guard = DepthGuard::enter(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, expr) = parse_expr(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, _) = nom_char(')').parse(input)?;
+    Ok((input, expr))
 }
 
 fn parse_comparison_expr(input: &str) -> IResult<&str, HlsExpr> {
@@ -2358,99 +2883,6 @@ fn parse_comparison_expr(input: &str) -> IResult<&str, HlsExpr> {
     ))
 }
 
-fn parse_additive_expr(input: &str) -> IResult<&str, HlsExpr> {
-    let (input, left) = parse_multiplicative_expr(input)?;
-    let (input, rights) = many0((
-        multispace0,
-        alt((
-            value(ProtocolBinOp::Add, tag("+")),
-            value(ProtocolBinOp::Sub, tag("-")),
-            value(ProtocolBinOp::Concat, tag("++")),
-        )),
-        multispace0,
-        parse_multiplicative_expr,
-    ))
-    .parse(input)?;
-
-    Ok((
-        input,
-        rights
-            .into_iter()
-            .fold(left, |acc, (_, op, _, right)| HlsExpr::BinOp {
-                left: Box::new(acc),
-                op,
-                right: Box::new(right),
-            }),
-    ))
-}
-
-fn parse_multiplicative_expr(input: &str) -> IResult<&str, HlsExpr> {
-    let (input, left) = parse_unary_expr(input)?;
-    let (input, rights) = many0((
-        multispace0,
-        alt((
-            value(ProtocolBinOp::Mul, tag("*")),
-            value(ProtocolBinOp::Div, tag("/")),
-            value(ProtocolBinOp::Mod, tag("%")),
-        )),
-        multispace0,
-        parse_unary_expr,
-    ))
-    .parse(input)?;
-
-    Ok((
-        input,
-        rights
-            .into_iter()
-            .fold(left, |acc, (_, op, _, right)| HlsExpr::BinOp {
-                left: Box::new(acc),
-                op,
-                right: Box::new(right),
-            }),
-    ))
-}
-
-fn parse_unary_expr(input: &str) -> IResult<&str, HlsExpr> {
-    alt((
-        map(preceded((tag("!"), multispace0), parse_unary_expr), |e| {
-            HlsExpr::UnaryOp {
-                op: ProtocolUnaryOp::Not,
-                expr: Box::new(e),
-            }
-        }),
-        map(preceded((tag("-"), multispace0), parse_unary_expr), |e| {
-            HlsExpr::UnaryOp {
-                op: ProtocolUnaryOp::Neg,
-                expr: Box::new(e),
-            }
-        }),
-        parse_primary_expr,
-    ))
-    .parse(input)
-}
-
-fn parse_primary_expr(input: &str) -> IResult<&str, HlsExpr> {
-    alt((
-        parse_string_expr,
-        parse_number_expr,
-        parse_bool_expr,
-        parse_list_expr,
-        parse_reason_expr,
-        parse_var_or_call_expr,
-        parse_paren_expr,
-    ))
-    .parse(input)
-}
-
-fn parse_reason_expr(input: &str) -> IResult<&str, HlsExpr> {
-    let (input, _) = tag("reason").parse(input)?;
-    let (input, _) = multispace0(input)?;
-    let (input, _) = nom_char('(').parse(input)?;
-    let (input, query) = parse_expr(input)?;
-    let (input, _) = nom_char(')').parse(input)?;
-    Ok((input, HlsExpr::Reason(Box::new(query))))
-}
-
 fn parse_string_expr(input: &str) -> IResult<&str, HlsExpr> {
     let (input, s) = parse_string_lit(input)?;
     Ok((input, HlsExpr::StringLit(s.to_string())))
@@ -2477,50 +2909,6 @@ fn parse_bool_expr(input: &str) -> IResult<&str, HlsExpr> {
         value(HlsExpr::BoolLit(false), tag("false")),
     ))
     .parse(input)
-}
-
-fn parse_list_expr(input: &str) -> IResult<&str, HlsExpr> {
-    let (input, _) = nom_char('[').parse(input)?;
-    let (input, _) = multispace0(input)?;
-    let (input, items) =
-        separated_list0((multispace0, nom_char(','), multispace0), parse_expr).parse(input)?;
-    let (input, _) = multispace0(input)?;
-    let (input, _) = nom_char(']').parse(input)?;
-
-    Ok((input, HlsExpr::List(items)))
-}
-
-fn parse_var_or_call_expr(input: &str) -> IResult<&str, HlsExpr> {
-    let (input, name) = parse_identifier(input)?;
-    let (input, call) = opt((
-        multispace0,
-        nom_char('('),
-        multispace0,
-        separated_list0((multispace0, nom_char(','), multispace0), parse_expr),
-        multispace0,
-        nom_char(')'),
-    ))
-    .parse(input)?;
-
-    Ok((
-        input,
-        match call {
-            Some((_, _, _, args, _, _)) => HlsExpr::Call {
-                name: name.to_string(),
-                args,
-            },
-            None => HlsExpr::Var(name.to_string()),
-        },
-    ))
-}
-
-fn parse_paren_expr(input: &str) -> IResult<&str, HlsExpr> {
-    let (input, _) = nom_char('(').parse(input)?;
-    let (input, _) = multispace0(input)?;
-    let (input, expr) = parse_expr(input)?;
-    let (input, _) = multispace0(input)?;
-    let (input, _) = nom_char(')').parse(input)?;
-    Ok((input, expr))
 }
 
 fn parse_identifier(input: &str) -> IResult<&str, &str> {
@@ -2796,5 +3184,156 @@ mod tests {
         let merged = s1.merge(s2);
         assert_eq!(merged.start, 5);
         assert_eq!(merged.end, 20);
+    }
+
+    // ---- hostile-input bounds ----------------------------------------------
+
+    /// Compile and, if it succeeded, check the program size cap.
+    fn compile_bounded(source: &str) -> anyhow::Result<SpineBinary> {
+        let result = Compiler::compile(source);
+        if let Ok(binary) = &result {
+            assert!(binary.instructions.len() <= MAX_PROGRAM_INSTRUCTIONS);
+        }
+        result
+    }
+
+    fn assert_limit_error(source: &str) {
+        let err = Compiler::compile(source).expect_err("hostile input must be rejected");
+        assert!(
+            err.to_string().contains("exceeds limit"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_self_recursive_function_terminates() {
+        let _ = compile_bounded("fn f() { f() }");
+        let _ = compile_bounded("fn f() { f() }\nf()");
+    }
+
+    #[test]
+    fn test_mutually_recursive_functions_terminate() {
+        let _ = compile_bounded("fn a() { b() }\nfn b() { a() }\na()");
+    }
+
+    #[test]
+    fn test_expression_recursion_terminates() {
+        let _ = compile_bounded("fn f(x) { return f(x) }\nlet y = f(1)");
+    }
+
+    #[test]
+    fn test_exponential_inlining_is_bounded() {
+        let mut source = String::from("fn f0() { element e {} }\n");
+        for k in 1..=40 {
+            let prev = k - 1;
+            source.push_str(&format!("fn f{k}() {{ f{prev}() f{prev}() f{prev}() }}\n"));
+        }
+        source.push_str("f40()\n");
+        let _ = compile_bounded(&source);
+    }
+
+    #[test]
+    fn test_nested_literal_for_unrolling_is_bounded() {
+        let items: Vec<String> = (0..100).map(|i| i.to_string()).collect();
+        let list = format!("[{}]", items.join(", "));
+        let mut source = String::new();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            source.push_str(&format!("for {name} in {list} {{\n"));
+        }
+        source.push_str("element x {}\n");
+        for _ in 0..6 {
+            source.push_str("}\n");
+        }
+        assert!(Compiler::compile(&source).is_err());
+    }
+
+    #[test]
+    fn test_deep_parens_rejected() {
+        let n = 100_000;
+        let source = format!("let x = {}1{}", "(".repeat(n), ")".repeat(n));
+        assert_limit_error(&source);
+    }
+
+    #[test]
+    fn test_deep_lists_rejected() {
+        let n = 100_000;
+        let source = format!("let x = {}1{}", "[".repeat(n), "]".repeat(n));
+        assert_limit_error(&source);
+    }
+
+    #[test]
+    fn test_deep_not_rejected() {
+        let source = format!("let x = {}true", "!".repeat(100_000));
+        assert_limit_error(&source);
+    }
+
+    #[test]
+    fn test_deep_reason_rejected() {
+        let n = 30_000;
+        let source = format!("let x = {}1{}", "reason(".repeat(n), ")".repeat(n));
+        assert_limit_error(&source);
+    }
+
+    #[test]
+    fn test_deep_reason_unclosed_is_fast() {
+        let source = format!("let x = {}y", "reason(".repeat(30_000));
+        assert!(Compiler::compile(&source).is_err());
+    }
+
+    #[test]
+    fn test_long_operator_chain_rejected() {
+        let source = format!("let x = 1{}", "+1".repeat(100_000));
+        assert_limit_error(&source);
+    }
+
+    #[test]
+    fn test_operator_chain_cap_is_exact() {
+        let ok = format!("let x = 1{}", "+1".repeat(MAX_CHAIN_OPERANDS - 1));
+        assert!(Compiler::compile(&ok).is_ok());
+        let too_long = format!("let x = 1{}", "+1".repeat(MAX_CHAIN_OPERANDS));
+        assert_limit_error(&too_long);
+    }
+
+    #[test]
+    fn test_deep_blocks_rejected() {
+        let n = 1_000;
+        let source = format!("{}{}", "element a {".repeat(n), "}".repeat(n));
+        assert_limit_error(&source);
+    }
+
+    #[test]
+    fn test_source_too_large_rejected() {
+        let source = " ".repeat(MAX_SOURCE_BYTES + 1);
+        let err = Compiler::compile(&source).expect_err("oversized source must be rejected");
+        assert!(err.to_string().contains("too large"));
+    }
+
+    #[test]
+    fn test_trailing_garbage_rejected() {
+        assert!(Compiler::compile("element div {} }").is_err());
+        assert!(Compiler::compile("element div {}\n  // trailing comment\n  ").is_ok());
+    }
+
+    #[test]
+    fn test_moderate_program_still_compiles() {
+        let sum = format!("1{}", "+1".repeat(19));
+        let source = format!(
+            "let a = ((((((((((1 + 2))))))))))\nlet b = {sum}\nfn add(x, y) {{\n  return x + y\n}}\nelement div {{\n  text add(10, 20)\n}}\n"
+        );
+        let binary = Compiler::compile(&source).unwrap();
+        let has_push = |n: f64| {
+            binary
+                .instructions
+                .iter()
+                .any(|i| matches!(i, Instruction::Push(v) if v.as_f64() == Some(n)))
+        };
+        assert!(has_push(3.0));
+        assert!(has_push(20.0));
+        assert!(has_push(30.0));
+        assert!(!binary
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::Call { .. })));
     }
 }
