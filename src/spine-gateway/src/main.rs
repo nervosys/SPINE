@@ -19,9 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::StatusCode;
-use axum::response::{Json, Response};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
 use axum::Router;
 use dashmap::DashMap;
@@ -108,7 +109,27 @@ impl Modify for SecurityAddon {
 // App state
 // ---------------------------------------------------------------------------
 
-type Session = Arc<Mutex<AgentClient<TcpStream>>>;
+/// One gateway session: the connection to the origin and when it was last used.
+struct SessionEntry {
+    client: Mutex<AgentClient<TcpStream>>,
+    /// Seconds since `AppState::start_time` at the last use (see `get_session`).
+    last_used: AtomicU64,
+}
+
+impl SessionEntry {
+    fn new(client: AgentClient<TcpStream>, now_secs: u64) -> Self {
+        Self {
+            client: Mutex::new(client),
+            last_used: AtomicU64::new(now_secs),
+        }
+    }
+
+    fn touch(&self, now_secs: u64) {
+        self.last_used.store(now_secs, Ordering::Relaxed);
+    }
+}
+
+type Session = Arc<SessionEntry>;
 
 struct AppState {
     chat_backend: model::ChatBackend,
@@ -130,8 +151,25 @@ struct AppState {
     cpu_permits: Arc<Semaphore>,
     /// Serialises the capacity check and the insert in `create_session`.
     session_insert_lock: std::sync::Mutex<()>,
+    /// Bounds the requests in flight on the routes that take large JSON bodies
+    /// (see `limit_large_json`).
+    json_permits: Arc<Semaphore>,
+    /// Idle time after which a session is reaped. `SPINE_GATEWAY_SESSION_IDLE_SECS`,
+    /// read once at startup in `main`.
+    session_idle_secs: u64,
 }
 
+/// Concurrent requests the gateway will take on the large-JSON routes.
+const JSON_BODY_PERMITS: usize = 8;
+/// A session unused for this long is closed (default).
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How often the reaper looks for idle sessions.
+const SESSION_REAP_INTERVAL: Duration = Duration::from_secs(60);
+/// Env variable that overrides `SESSION_IDLE_TIMEOUT`, in seconds.
+const SESSION_IDLE_ENV: &str = "SPINE_GATEWAY_SESSION_IDLE_SECS";
+/// Accepted range of `SPINE_GATEWAY_SESSION_IDLE_SECS`.
+const SESSION_IDLE_MIN_SECS: u64 = 60;
+const SESSION_IDLE_MAX_SECS: u64 = 86_400;
 /// Concurrent compile/parse jobs the gateway will run at once.
 const CPU_JOB_PERMITS: usize = 4;
 /// How long a caller waits for a compile/parse job.
@@ -162,6 +200,8 @@ impl AppState {
             allow_backend_override: false,
             cpu_permits: Arc::new(Semaphore::new(CPU_JOB_PERMITS)),
             session_insert_lock: std::sync::Mutex::new(()),
+            json_permits: Arc::new(Semaphore::new(JSON_BODY_PERMITS)),
+            session_idle_secs: SESSION_IDLE_TIMEOUT.as_secs(),
         }
     }
 }
@@ -272,12 +312,114 @@ fn err(status: StatusCode, msg: impl ToString) -> (StatusCode, Json<ErrorRespons
     )
 }
 
+/// Look a session up and mark it used now, so every handler that touches a
+/// session keeps it from being reaped as idle.
 fn get_session(state: &AppState, id: Uuid) -> Result<Session, (StatusCode, Json<ErrorResponse>)> {
-    state
+    let session = state
         .sessions
         .get(&id)
         .map(|s| Arc::clone(s.value()))
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "session not found"))
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "session not found"))?;
+    session.touch(state.start_time.elapsed().as_secs());
+    Ok(session)
+}
+
+/// Which sessions are idle: the ids whose last use is more than `idle_secs`
+/// before `now` (all values in seconds on the same clock).
+fn expired_session_ids(now: u64, idle_secs: u64, last_used: &[(Uuid, u64)]) -> Vec<Uuid> {
+    last_used
+        .iter()
+        .filter(|(_, last)| now.saturating_sub(*last) > idle_secs)
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Parse `SPINE_GATEWAY_SESSION_IDLE_SECS`. Unset gives the default; a value
+/// that is not a whole number, or is outside 60..=86400, is an error.
+fn parse_session_idle_secs(value: Option<&str>) -> anyhow::Result<u64> {
+    let Some(raw) = value else {
+        return Ok(SESSION_IDLE_TIMEOUT.as_secs());
+    };
+    let secs: u64 = raw.trim().parse().map_err(|_| {
+        anyhow::anyhow!("{SESSION_IDLE_ENV} must be a whole number of seconds, got {raw:?}")
+    })?;
+    if !(SESSION_IDLE_MIN_SECS..=SESSION_IDLE_MAX_SECS).contains(&secs) {
+        anyhow::bail!(
+            "{SESSION_IDLE_ENV} must be between {SESSION_IDLE_MIN_SECS} and \
+             {SESSION_IDLE_MAX_SECS} seconds, got {secs}"
+        );
+    }
+    Ok(secs)
+}
+
+/// Remove the sessions that have been idle longer than `state.session_idle_secs`.
+/// Returns how many were removed.
+fn reap_idle_sessions(state: &AppState) -> usize {
+    let now = state.start_time.elapsed().as_secs();
+    let snapshot: Vec<(Uuid, u64)> = state
+        .sessions
+        .iter()
+        .map(|e| (*e.key(), e.value().last_used.load(Ordering::Relaxed)))
+        .collect();
+    let mut reaped = 0;
+    for id in expired_session_ids(now, state.session_idle_secs, &snapshot) {
+        // Decided under the entry's shard lock, so a concurrent `get_session`
+        // either refreshed the timestamp before this check (kept) or is handed
+        // an entry that is already being removed.
+        //
+        // `try_lock` rather than only the timestamp: a handler holds the mutex
+        // for the whole origin call (up to `BACKEND_CALL_TIMEOUT`), and the
+        // timestamp was taken before the call began. A locked mutex means a call
+        // is in flight, so the session is in use: keep it and count it as used
+        // now, which also makes the idle time run from the end of the call.
+        // `try_lock` never waits, so nothing blocks inside the shard lock.
+        let removed = state.sessions.remove_if(&id, |_, entry| {
+            if entry.client.try_lock().is_err() {
+                entry.touch(now);
+                return false;
+            }
+            now.saturating_sub(entry.last_used.load(Ordering::Relaxed)) > state.session_idle_secs
+        });
+        if removed.is_some() {
+            reaped += 1;
+        }
+    }
+    reaped
+}
+
+/// Background task: every `SESSION_REAP_INTERVAL`, close idle sessions.
+async fn session_reaper(state: Arc<AppState>) {
+    let mut tick = tokio::time::interval(SESSION_REAP_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let reaped = reap_idle_sessions(&state);
+        if reaped > 0 {
+            tracing::info!(reaped, "closed idle sessions");
+        }
+    }
+}
+
+/// Middleware for the routes that take large JSON bodies. It takes one of
+/// `JSON_BODY_PERMITS` permits before the body is read (the `Json` extractor
+/// runs inside `next`) and answers 503 when none is free. The permit is held
+/// until `next` has produced the response; a streamed response body is not
+/// covered, only the work up to the response head.
+async fn limit_large_json(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Ok(permit) = Arc::clone(&state.json_permits).try_acquire_owned() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server busy, try again later",
+        )
+        .into_response();
+    };
+    let response = next.run(req).await;
+    drop(permit);
+    response
 }
 
 /// Whether the operator's `SPINE_GATEWAY_ALLOW_BACKEND_OVERRIDE` value turns the
@@ -436,7 +578,13 @@ async fn create_session(
         if state.sessions.len() >= state.max_sessions {
             false
         } else {
-            state.sessions.insert(id, Arc::new(Mutex::new(client)));
+            state.sessions.insert(
+                id,
+                Arc::new(SessionEntry::new(
+                    client,
+                    state.start_time.elapsed().as_secs(),
+                )),
+            );
             true
         }
     };
@@ -494,7 +642,7 @@ async fn navigate(
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
     let session = get_session(&state, id)?;
-    let mut client = session.lock().await;
+    let mut client = session.client.lock().await;
     backend_call(&state, id, client.navigate(&req.url)).await?;
     Ok(StatusCode::OK)
 }
@@ -515,7 +663,7 @@ async fn get_ur(
     Path(id): Path<Uuid>,
 ) -> Result<Json<UrResponse>, (StatusCode, Json<ErrorResponse>)> {
     let session = get_session(&state, id)?;
-    let mut client = session.lock().await;
+    let mut client = session.client.lock().await;
     let ur = backend_call(&state, id, client.get_ur()).await?;
     Ok(Json(UrResponse {
         title: ur.title.clone(),
@@ -541,7 +689,7 @@ async fn get_html(
     Path(id): Path<Uuid>,
 ) -> Result<Json<HtmlResponse>, (StatusCode, Json<ErrorResponse>)> {
     let session = get_session(&state, id)?;
-    let mut client = session.lock().await;
+    let mut client = session.client.lock().await;
     let html = backend_call(&state, id, client.get_raw_html()).await?;
     Ok(Json(HtmlResponse { html }))
 }
@@ -568,7 +716,7 @@ async fn execute_hls(
     // The client compiles the script while the session mutex is held.
     check_size(req.script.len(), MAX_HLS_SOURCE_BYTES, "script")?;
     let session = get_session(&state, id)?;
-    let mut client = session.lock().await;
+    let mut client = session.client.lock().await;
     let result = backend_call(&state, id, client.execute_hls(&req.script)).await?;
     Ok(Json(ExecResponse {
         result: serde_json::to_value(&result).unwrap_or_default(),
@@ -591,7 +739,7 @@ async fn ping_session(
     Path(id): Path<Uuid>,
 ) -> Result<Json<PingResponse>, (StatusCode, Json<ErrorResponse>)> {
     let session = get_session(&state, id)?;
-    let mut client = session.lock().await;
+    let mut client = session.client.lock().await;
     let ms = backend_call(&state, id, client.ping()).await?;
     Ok(Json(PingResponse { round_trip_ms: ms }))
 }
@@ -751,6 +899,97 @@ fn install_fips_provider() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Assemble the gateway's router: routes, Swagger UI, body limits, the
+/// large-JSON concurrency limit and (outermost) bearer auth.
+///
+/// Layer order, outermost first (a later `.layer` wraps everything added before it):
+///
+/// 1. bearer auth (`auth::require_bearer`; absent in `Unauthenticated` mode),
+///    so an unauthenticated request is refused before anything below runs;
+/// 2. `DefaultBodyLimit` 8 MiB for every route;
+/// 3. on the large-JSON routes only: `DefaultBodyLimit` 40 MiB (`/v1/resources`
+///    only, overriding 2.), then `limit_large_json`, which takes a permit;
+/// 4. the handler, whose `Json` extractor is the first thing to read the body.
+///
+/// So a request takes a permit only after it passed auth, and before its body is read.
+fn build_router(state: Arc<AppState>, mode: auth::AuthMode) -> Router {
+    let big_json = || axum::middleware::from_fn_with_state(Arc::clone(&state), limit_large_json);
+    let app = Router::new()
+        // Session management
+        .route("/api/sessions", post(create_session))
+        .route("/api/sessions/{id}", delete(delete_session))
+        // Browse
+        .route("/api/sessions/{id}/navigate", post(navigate))
+        .route("/api/sessions/{id}/ur", get(get_ur))
+        .route("/api/sessions/{id}/html", get(get_html))
+        .route("/api/sessions/{id}/ping", get(ping_session))
+        // Compute
+        .route("/api/sessions/{id}/execute", post(execute_hls))
+        .route("/api/parse", post(parse_html_endpoint))
+        .route("/api/compile", post(compile_hls))
+        // Agentic surface — OpenAI-compatible chat/completions + capability
+        // discovery. Bridges SPINE StreamToken frames to SSE.
+        .route(
+            "/v1/chat/completions",
+            post(model::chat_completions).layer(big_json()),
+        )
+        .route("/v1/agentic/capabilities", get(agentic_sse::capabilities))
+        // Neural encoder-decoder protocols — embeddings + codec catalog.
+        .route("/v1/embeddings", post(agentic_sse::embeddings))
+        .route("/v1/agentic/codecs", get(agentic_sse::codecs))
+        // Namespace — spine:// resolution for clients that speak only HTTP.
+        // Stateless, so deliberately not under /api/sessions/{id}.
+        .route(
+            "/v1/names/resolve",
+            get(names::resolve_name).merge(post(names::resolve_names).layer(big_json())),
+        )
+        .route("/v1/names/providers", get(names::find_providers))
+        .route(
+            "/v1/names/publish",
+            post(names::publish_name).layer(big_json()),
+        )
+        .route("/v1/names/endpoints", get(names::fetch_name))
+        .route("/v1/names/crawl", get(names::crawl_names))
+        .route(
+            "/v1/resources",
+            get(names::download_resource)
+                .post(names::upload_resource)
+                .layer(big_json())
+                .layer(DefaultBodyLimit::max(40 * 1024 * 1024)),
+        )
+        // Ops
+        .route("/health", get(health))
+        .route("/ready", get(ready))
+        .route("/metrics", get(metrics))
+        // Swagger UI
+        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
+        // Bound every POST body so an unbounded request cannot exhaust
+        // gateway RAM before any handler validates it. 8 MiB is enough
+        // for embedding batches of a few hundred sentences or for
+        // moderately-sized HLS programs; deployments that need larger
+        // bodies should override per-route.
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .with_state(Arc::clone(&state));
+
+    match mode {
+        auth::AuthMode::Bearer(cfg) => {
+            tracing::info!("Bearer-token auth ENABLED (SPINE_GATEWAY_BEARER_TOKEN set)");
+            app.layer(axum::middleware::from_fn(move |req, next| {
+                let cfg = cfg.clone();
+                async move { auth::require_bearer(cfg, req, next).await }
+            }))
+        }
+        auth::AuthMode::Unauthenticated => {
+            tracing::warn!(
+                "Bearer-token auth DISABLED via SPINE_GATEWAY_ALLOW_UNAUTH=1. \
+                 Public exposure without auth is appropriate ONLY for local \
+                 dev or when an upstream proxy authenticates."
+            );
+            app
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     env_logger::init();
@@ -777,57 +1016,10 @@ async fn main() -> anyhow::Result<()> {
              the gateway open TCP connections to arbitrary hosts."
         );
     }
+    state.session_idle_secs =
+        parse_session_idle_secs(std::env::var(SESSION_IDLE_ENV).ok().as_deref())?;
     let state = Arc::new(state);
-
-    let app = Router::new()
-        // Session management
-        .route("/api/sessions", post(create_session))
-        .route("/api/sessions/{id}", delete(delete_session))
-        // Browse
-        .route("/api/sessions/{id}/navigate", post(navigate))
-        .route("/api/sessions/{id}/ur", get(get_ur))
-        .route("/api/sessions/{id}/html", get(get_html))
-        .route("/api/sessions/{id}/ping", get(ping_session))
-        // Compute
-        .route("/api/sessions/{id}/execute", post(execute_hls))
-        .route("/api/parse", post(parse_html_endpoint))
-        .route("/api/compile", post(compile_hls))
-        // Agentic surface — OpenAI-compatible chat/completions + capability
-        // discovery. Bridges SPINE StreamToken frames to SSE.
-        .route("/v1/chat/completions", post(model::chat_completions))
-        .route("/v1/agentic/capabilities", get(agentic_sse::capabilities))
-        // Neural encoder-decoder protocols — embeddings + codec catalog.
-        .route("/v1/embeddings", post(agentic_sse::embeddings))
-        .route("/v1/agentic/codecs", get(agentic_sse::codecs))
-        // Namespace — spine:// resolution for clients that speak only HTTP.
-        // Stateless, so deliberately not under /api/sessions/{id}.
-        .route(
-            "/v1/names/resolve",
-            get(names::resolve_name).post(names::resolve_names),
-        )
-        .route("/v1/names/providers", get(names::find_providers))
-        .route("/v1/names/publish", post(names::publish_name))
-        .route("/v1/names/endpoints", get(names::fetch_name))
-        .route("/v1/names/crawl", get(names::crawl_names))
-        .route(
-            "/v1/resources",
-            get(names::download_resource)
-                .post(names::upload_resource)
-                .layer(DefaultBodyLimit::max(40 * 1024 * 1024)),
-        )
-        // Ops
-        .route("/health", get(health))
-        .route("/ready", get(ready))
-        .route("/metrics", get(metrics))
-        // Swagger UI
-        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()))
-        // Bound every POST body so an unbounded request cannot exhaust
-        // gateway RAM before any handler validates it. 8 MiB is enough
-        // for embedding batches of a few hundred sentences or for
-        // moderately-sized HLS programs; deployments that need larger
-        // bodies should override per-route.
-        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
-        .with_state(state);
+    tokio::spawn(session_reaper(Arc::clone(&state)));
 
     // v1.3.0 secure-by-default auth contract: the gateway refuses to
     // start unless the deployer has made an explicit choice via
@@ -843,24 +1035,7 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(2);
         }
     };
-    let app = match mode {
-        auth::AuthMode::Bearer(cfg) => {
-            tracing::info!("Bearer-token auth ENABLED (SPINE_GATEWAY_BEARER_TOKEN set)");
-            let cfg = cfg.clone();
-            app.layer(axum::middleware::from_fn(move |req, next| {
-                let cfg = cfg.clone();
-                async move { auth::require_bearer(cfg, req, next).await }
-            }))
-        }
-        auth::AuthMode::Unauthenticated => {
-            tracing::warn!(
-                "Bearer-token auth DISABLED via SPINE_GATEWAY_ALLOW_UNAUTH=1. \
-                 Public exposure without auth is appropriate ONLY for local \
-                 dev or when an upstream proxy authenticates."
-            );
-            app
-        }
-    };
+    let app = build_router(state, mode);
 
     let gateway_addr = format!("{}:{gateway_port}", config.server.host);
     let listener = tokio::net::TcpListener::bind(&gateway_addr).await?;
@@ -1182,5 +1357,144 @@ mod tests {
         config.server.max_sessions = 100;
         let state = AppState::new(&config);
         assert_eq!(state.max_sessions, 100);
+    }
+
+    #[test]
+    fn test_expired_session_ids() {
+        let (a, b, c, d) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        // now = 1000, idle limit 100: a is 500 old, b exactly 100 old (kept),
+        // c 101 old, d is "from the future" (clock skew cannot underflow).
+        let last = [(a, 500), (b, 900), (c, 899), (d, 1200)];
+        let expired = expired_session_ids(1000, 100, &last);
+        assert_eq!(expired, vec![a, c]);
+        assert!(expired_session_ids(1000, 100, &[]).is_empty());
+    }
+
+    #[test]
+    fn test_parse_session_idle_secs() {
+        assert_eq!(parse_session_idle_secs(None).unwrap(), 1800);
+        assert_eq!(parse_session_idle_secs(Some("60")).unwrap(), 60);
+        assert_eq!(parse_session_idle_secs(Some(" 86400 ")).unwrap(), 86_400);
+        for bad in ["59", "86401", "0", "-5", "abc", "", "1.5"] {
+            let e = parse_session_idle_secs(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("SPINE_GATEWAY_SESSION_IDLE_SECS"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn test_reap_idle_sessions_empty_is_noop() {
+        let state = AppState::new(&SpineConfig::default());
+        assert_eq!(reap_idle_sessions(&state), 0);
+    }
+
+    // -- router tests: the real router, served on a loopback port and driven
+    // -- with reqwest. No backend daemon is needed by any of them.
+
+    const TEST_TOKEN: &str = "test-token";
+
+    /// Serve `build_router(state, Bearer(TEST_TOKEN))` on 127.0.0.1:0 and return
+    /// the base URL. Building the router panics on an invalid route pattern.
+    async fn serve_test_router(state: Arc<AppState>) -> String {
+        let mode = auth::AuthMode::Bearer(auth::BearerConfig::from_token(TEST_TOKEN));
+        let app = build_router(state, mode);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    fn test_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_router_builds_and_health_needs_no_token() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let base = serve_test_router(state).await;
+        let resp = test_client()
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[tokio::test]
+    async fn test_router_session_path_capture_and_auth() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let base = serve_test_router(state).await;
+        let url = format!("{base}/api/sessions/{}/ur", Uuid::new_v4());
+        let client = test_client();
+        let authed = client
+            .get(&url)
+            .bearer_auth(TEST_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed.status().as_u16(), 404);
+        let anon = client.get(&url).send().await.unwrap();
+        assert_eq!(anon.status().as_u16(), 401);
+    }
+
+    #[tokio::test]
+    async fn test_router_compile_authorised() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let base = serve_test_router(state).await;
+        let resp = test_client()
+            .post(format!("{base}/api/compile"))
+            .bearer_auth(TEST_TOKEN)
+            .header("content-type", "application/json")
+            .body(r#"{"source":"let x = 42"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[tokio::test]
+    async fn test_router_large_json_limit() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let base = serve_test_router(Arc::clone(&state)).await;
+        let client = test_client();
+        let url = format!("{base}/v1/names/publish");
+        let send_post = |auth: bool| {
+            let mut req = client
+                .post(&url)
+                .header("content-type", "application/json")
+                .body("{}");
+            if auth {
+                req = req.bearer_auth(TEST_TOKEN);
+            }
+            req.send()
+        };
+
+        let held = Arc::clone(&state.json_permits)
+            .try_acquire_many_owned(JSON_BODY_PERMITS as u32)
+            .unwrap();
+        // authorised: no permit free -> 503 with the ErrorResponse JSON
+        let resp = send_post(true).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 503);
+        let body: serde_json::Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert!(body["error"].is_string());
+        // unauthenticated: refused by auth before it could take a permit
+        assert_eq!(send_post(false).await.unwrap().status().as_u16(), 401);
+        // outside the group
+        let health = client.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(health.status().as_u16(), 200);
+
+        drop(held);
+        // with permits free the request reaches the handler (an empty object is
+        // not a valid publish request, so anything but 503 will do) and its
+        // permit is back by the time the response is seen
+        let resp = send_post(true).await.unwrap();
+        assert_ne!(resp.status().as_u16(), 503);
+        assert_eq!(state.json_permits.available_permits(), JSON_BODY_PERMITS);
     }
 }
