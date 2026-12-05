@@ -124,6 +124,19 @@ struct KnowledgeEntry {
     timestamp_ns: u64,
 }
 
+/// Most cluster proposals and plans held at once, and most votes kept on
+/// one proposal. A peer chooses the ids and the cluster listener takes
+/// messages from anyone who can reach it, so without these the maps grow
+/// with what a peer sends. At the cap a new entry is dropped and logged;
+/// nothing is evicted, so a peer that fills the map blocks new proposals
+/// until proposals are committed.
+#[cfg(feature = "research")]
+const MAX_CLUSTER_PROPOSALS: usize = 256;
+#[cfg(feature = "research")]
+const MAX_CLUSTER_PLANS: usize = 256;
+#[cfg(feature = "research")]
+const MAX_VOTES_PER_PROPOSAL: usize = 1024;
+
 #[cfg(feature = "research")]
 #[derive(Clone)]
 struct KnowledgeProposal {
@@ -2258,6 +2271,16 @@ async fn main() -> Result<()> {
                         proposal_id, origin_node
                     );
 
+                    if cluster_state.proposals.len() >= MAX_CLUSTER_PROPOSALS
+                        && !cluster_state.proposals.contains_key(&proposal_id)
+                    {
+                        warn!(
+                            "dropping cluster proposal {}: {} are already held",
+                            proposal_id, MAX_CLUSTER_PROPOSALS
+                        );
+                        continue;
+                    }
+
                     // Store proposal
                     cluster_state.proposals.insert(
                         proposal_id,
@@ -2284,11 +2307,28 @@ async fn main() -> Result<()> {
                     );
 
                     if let Some(mut proposal) = cluster_state.proposals.get_mut(&proposal_id) {
-                        proposal.votes.push(KnowledgeVote {
+                        // One vote per voter id: a later vote replaces the earlier
+                        // one. The id is whatever the sender wrote, so this stops
+                        // a repeated message counting twice, not a peer that
+                        // invents voters.
+                        let vote = KnowledgeVote {
                             voter_id,
                             approved,
                             confidence,
-                        });
+                        };
+                        if let Some(earlier) =
+                            proposal.votes.iter_mut().find(|v| v.voter_id == voter_id)
+                        {
+                            *earlier = vote;
+                        } else if proposal.votes.len() < MAX_VOTES_PER_PROPOSAL {
+                            proposal.votes.push(vote);
+                        } else {
+                            warn!(
+                                "dropping a vote on proposal {}: {} are already held",
+                                proposal_id, MAX_VOTES_PER_PROPOSAL
+                            );
+                            continue;
+                        }
 
                         // Check if consensus reached using weighted voting
                         let cluster = cluster_state.cluster.lock().await;
@@ -2372,6 +2412,15 @@ async fn main() -> Result<()> {
                         origin_node,
                         plan.tasks.len()
                     );
+                    if cluster_state.plans.len() >= MAX_CLUSTER_PLANS
+                        && !cluster_state.plans.contains_key(&plan.id)
+                    {
+                        warn!(
+                            "dropping cluster plan {}: {} are already held",
+                            plan.id, MAX_CLUSTER_PLANS
+                        );
+                        continue;
+                    }
                     cluster_state.plans.insert(plan.id, plan);
                 }
                 spine_cluster::ClusterEvent::PlanTaskUpdated {
