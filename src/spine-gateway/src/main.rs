@@ -954,7 +954,7 @@ fn build_router(state: Arc<AppState>, mode: auth::AuthMode) -> Router {
             "/v1/resources",
             get(names::download_resource)
                 .post(names::upload_resource)
-                .layer(big_json())
+                .layer::<_, std::convert::Infallible>(big_json())
                 .layer(DefaultBodyLimit::max(40 * 1024 * 1024)),
         )
         // Ops
