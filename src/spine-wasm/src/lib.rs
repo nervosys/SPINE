@@ -90,9 +90,12 @@ pub struct WasmStats {
 // =============================================================================
 
 /// Maximum number of instructions in one program. Checked before any
-/// WAT is built, so an oversized frame is refused before the compiler
-/// spends time or memory on it.
-pub const MAX_INSTRUCTIONS: usize = 65_536;
+/// WAT is built, so an oversized program is refused before the compiler
+/// spends time or memory on it. It is the same limit `spine-protocol` applies
+/// while it decodes a command, so a program that arrives over the wire is
+/// refused before it is built in memory; this check covers a program built in
+/// process.
+pub const MAX_INSTRUCTIONS: usize = spine_protocol::MAX_PROGRAM_INSTRUCTIONS;
 
 /// Maximum depth of the host value stack.
 pub const MAX_STACK_DEPTH: usize = 1024;

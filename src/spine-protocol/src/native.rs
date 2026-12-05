@@ -552,6 +552,30 @@ mod tests {
         }
     }
 
+    fn program_of(count: usize) -> BrowserCommand {
+        BrowserCommand::ExecuteBinary(SpineBinary {
+            instructions: vec![crate::Instruction::Pop; count],
+            data: Vec::new(),
+            render_start: 0,
+            exported_functions: std::collections::BTreeMap::new(),
+            capabilities: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn a_program_of_exactly_the_cap_decodes() {
+        let command = program_of(crate::MAX_PROGRAM_INSTRUCTIONS);
+        let body = encode_command(&command).unwrap();
+        assert_eq!(decode_command(&body).unwrap(), command);
+    }
+
+    #[test]
+    fn a_program_over_the_cap_is_an_invalid_request() {
+        let body = encode_command(&program_of(crate::MAX_PROGRAM_INSTRUCTIONS + 1)).unwrap();
+        let error = decode_command(&body).unwrap_err();
+        assert_eq!(error.code, crate::body::ERR_INVALID_REQUEST);
+    }
+
     fn body_of(value: &serde_json::Value) -> Vec<u8> {
         cbor::to_vec(value).unwrap()
     }

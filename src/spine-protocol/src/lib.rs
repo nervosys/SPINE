@@ -163,15 +163,64 @@ pub enum VDomPatch {
     ReorderChildren { parent_id: u32, order: Vec<u32> },
 }
 
+/// Most instructions a program may carry. A longer list is a malformed
+/// command: it is refused while it is decoded, as soon as the count passes
+/// this, so a frame of millions of tiny instructions is never built in memory.
+/// `spine-wasm` re-exports it as `MAX_INSTRUCTIONS` and checks it again for a
+/// program built in process.
+pub const MAX_PROGRAM_INSTRUCTIONS: usize = 65_536;
+
+/// Reads the instruction list of a [`SpineBinary`], failing as soon as it has
+/// more than [`MAX_PROGRAM_INSTRUCTIONS`] elements and reserving room for at
+/// most that many up front whatever length the sender claims.
+fn bounded_instructions<'de, D>(deserializer: D) -> Result<Vec<Instruction>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct InstructionsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for InstructionsVisitor {
+        type Value = Vec<Instruction>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(
+                f,
+                "a list of at most {MAX_PROGRAM_INSTRUCTIONS} instructions"
+            )
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Vec<Instruction>, A::Error> {
+            let mut out =
+                Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_PROGRAM_INSTRUCTIONS));
+            while let Some(instruction) = seq.next_element::<Instruction>()? {
+                if out.len() >= MAX_PROGRAM_INSTRUCTIONS {
+                    return Err(serde::de::Error::custom(format!(
+                        "program has more than {MAX_PROGRAM_INSTRUCTIONS} instructions"
+                    )));
+                }
+                out.push(instruction);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_seq(InstructionsVisitor)
+}
+
 /// A compiled HLB program: the argument of `execute_binary`.
 ///
 /// A closed struct. `data` is a CBOR byte string. `exported_functions` is a
 /// [`BTreeMap`](std::collections::BTreeMap) so two encodings of one program are
 /// identical whatever the insertion order (the encoder sorts map keys anyway,
-/// but the type now says so).
+/// but the type now says so). `instructions` holds at most
+/// [`MAX_PROGRAM_INSTRUCTIONS`]; a longer list does not decode.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SpineBinary {
+    #[serde(deserialize_with = "bounded_instructions")]
     pub instructions: Vec<Instruction>,
     #[serde(with = "wirefmt::bytes")]
     pub data: Vec<u8>,

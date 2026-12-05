@@ -21,7 +21,7 @@ error that names the budget. All are `pub const` in the crate root.
 
 | Limit | Value | What it bounds |
 | --- | --- | --- |
-| `MAX_INSTRUCTIONS` | 65,536 | instructions per program, checked before any compiling |
+| `MAX_INSTRUCTIONS` | 65,536 | instructions per program (`spine_protocol::MAX_PROGRAM_INSTRUCTIONS`): refused while the command is decoded, and again before any compiling |
 | `MAX_STRING_DATA_BYTES` | 64 KiB | string data a program carries (the guest memory is one page) |
 | `DEFAULT_FUEL_BUDGET` | 1,000,000,000 | guest instructions plus host work, per run |
 | `DEFAULT_EXECUTION_DEADLINE` | 2 s | wall-clock time of the guest, from its start, checked at every host call and, by epoch interruption, at function entries and loop headers; `WasmRuntime::with_deadline` changes it |
