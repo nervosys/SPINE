@@ -213,3 +213,52 @@ fn half_a_set_of_credentials_stops_the_command() {
     let stderr = fails(&["--auth-chain", chain.to_str().unwrap(), "query", "ping"]);
     assert!(stderr.contains("go together"), "{stderr}");
 }
+
+#[test]
+fn reset_floor_wants_the_flag_a_ledger_store_and_a_mark_that_is_ahead() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("ledger.sqlite");
+    let config = dir.path().join("spine.toml");
+    // An empty file is an empty SQLite database: a ledger with no mark.
+    std::fs::write(&store, b"").unwrap();
+    std::fs::write(
+        &config,
+        format!("[namespace]\nrecords_path = '{}'\n", store.display()),
+    )
+    .unwrap();
+    let config = config.to_str().unwrap();
+
+    // Without the flag nothing is opened.
+    let stderr = fails(&["authority", "reset-floor", "--config", config]);
+    assert!(stderr.contains("--yes-the-node-is-stopped"), "{stderr}");
+
+    // With it, a mark that is not ahead of now is left alone.
+    let stderr = fails(&[
+        "authority",
+        "reset-floor",
+        "--config",
+        config,
+        "--yes-the-node-is-stopped",
+    ]);
+    assert!(stderr.contains("nothing to reset"), "{stderr}");
+
+    // A store that does not exist is not made.
+    let missing = dir.path().join("missing.toml");
+    std::fs::write(
+        &missing,
+        format!(
+            "[namespace]\nrecords_path = '{}'\n",
+            dir.path().join("absent.sqlite").display()
+        ),
+    )
+    .unwrap();
+    let stderr = fails(&[
+        "authority",
+        "reset-floor",
+        "--config",
+        missing.to_str().unwrap(),
+        "--yes-the-node-is-stopped",
+    ]);
+    assert!(stderr.contains("no ledger store"), "{stderr}");
+    assert!(!dir.path().join("absent.sqlite").exists());
+}

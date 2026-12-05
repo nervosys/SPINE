@@ -754,6 +754,19 @@ impl AuthorityGate {
         self.recipient
     }
 
+    /// The ledger's low-water mark: no invocation dated before it is accepted.
+    /// It only rises, so it can be ahead of the clock after the clock has been
+    /// stepped forward and corrected (`spine authority reset-floor`).
+    pub fn low_water(&self) -> u64 {
+        let ledger = self.ledger.lock().unwrap_or_else(PoisonError::into_inner);
+        UsageLedger::low_water(&*ledger)
+    }
+
+    /// Oldest an invocation may be, in seconds (`max_invocation_age_secs`).
+    pub fn max_invocation_age_secs(&self) -> u64 {
+        self.settings.max_invocation_age_secs
+    }
+
     /// The keys accepted as the root of a chain.
     pub fn trusted_roots(&self) -> &[PublicKey] {
         self.trusted_roots.as_slice()
@@ -1920,6 +1933,7 @@ mod tests {
             (RefusalCause::Charge(ChargeError::NonceReplayed), 9),
             (RefusalCause::Charge(ChargeError::LimitExhausted), 11),
             (RefusalCause::Charge(ChargeError::LedgerFull), 11),
+            (RefusalCause::Charge(ChargeError::ChainNonceQuota), 11),
             (RefusalCause::RevocationsUnavailable, 8),
             (RefusalCause::LedgerUnavailable, 11),
         ];
@@ -1944,6 +1958,7 @@ mod tests {
                 ledger: LedgerConfig {
                     max_nonces: 1,
                     max_grants: 16,
+                    ..LedgerConfig::default()
                 },
                 ..GateSettings::default()
             },
@@ -2184,6 +2199,7 @@ mod tests {
                 ledger: LedgerConfig {
                     max_nonces: 1,
                     max_grants: 16,
+                    ..LedgerConfig::default()
                 },
                 ..GateSettings::default()
             },

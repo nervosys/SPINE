@@ -1143,10 +1143,12 @@ def match_receipt(data, inv_bytes, verdict):
 class RefLedger:
     """One charge is atomic: every check is made before anything changes."""
 
-    def __init__(self, max_nonces, max_grants):
+    def __init__(self, max_nonces, max_grants, max_nonces_per_root_grant):
         self.max_nonces = max_nonces
         self.max_grants = max_grants
-        self.nonces = {}  # (invoker, nonce) -> the invocation's time
+        self.max_nonces_per_root_grant = max_nonces_per_root_grant
+        # (invoker, nonce) -> (the invocation's time, the first grant of its chain)
+        self.nonces = {}
         self.floor = 0    # the low-water mark: only ever raised
         self.usage = {}   # grant id -> {calls, cost, bytes, expires, window {second: count}}
 
@@ -1168,7 +1170,7 @@ class RefLedger:
             return "MalformedDecision"
         now = d["now"]
         self.floor = max(self.floor, d["floor"])
-        for key in [k for k, t in self.nonces.items() if t < self.floor]:
+        for key in [k for k, (t, _) in self.nonces.items() if t < self.floor]:
             del self.nonces[key]
         if d["invocation_time"] < self.floor:
             return "NonceReplayed"
@@ -1188,13 +1190,18 @@ class RefLedger:
                     or over(spent["bytes"], d["bytes"], lim["bytes"])
                     or over(spent["recent_calls"], 1, lim["rate"])):
                 return "LimitExhausted"
+        # The quota counts live nonces per first grant of the chain (chain_ids lists the
+        # root-issued grant first); a decision with no grants counts under 32 zero bytes.
+        root = ids[0] if ids else bytes(32)
+        if sum(1 for (_, r) in self.nonces.values() if r == root) >= self.max_nonces_per_root_grant:
+            return "ChainNonceQuota"
         if len(self.nonces) >= self.max_nonces:
             return "LedgerFull"
         if len(self.usage) + new_records > self.max_grants:
             self.usage = {g: u for g, u in self.usage.items() if u["expires"] > now}
             if len(self.usage) + new_records > self.max_grants:
                 return "LedgerFull"
-        self.nonces[key] = d["invocation_time"]
+        self.nonces[key] = (d["invocation_time"], root)
         for gid, lim, exp in zip(ids, limits, expiries):
             if all(lim[k] is None for k in LIMIT_KINDS):
                 continue
@@ -1211,7 +1218,8 @@ class RefLedger:
 def run_ledger_case(case):
     """Runs the steps of a ledger case; returns (results, queries) in the
     shape stored in the case."""
-    ledger = RefLedger(case["config"]["max_nonces"], case["config"]["max_grants"])
+    config = case["config"]
+    ledger = RefLedger(config["max_nonces"], config["max_grants"], config["max_nonces_per_root_grant"])
     results = [ledger.charge(step["decision"]) for step in case["steps"]]
     q = case["queries"]
     out = {
@@ -2205,9 +2213,11 @@ def decision_json(ids, limits, expiries, time, invoker, nonce_byte, now, cost=0,
             "nonce": (bytes([nonce_byte]) * 16).hex(), "now": now, "cost": cost, "bytes": nbytes}
 
 
-def ledger_case(label, note, steps, nonces=(), spent=(), max_nonces=65536, max_grants=16384):
+def ledger_case(label, note, steps, nonces=(), spent=(), max_nonces=65536, max_grants=16384,
+                max_per_root=1024):
     case = {"label": label, "note": note,
-            "config": {"max_nonces": max_nonces, "max_grants": max_grants},
+            "config": {"max_nonces": max_nonces, "max_grants": max_grants,
+                       "max_nonces_per_root_grant": max_per_root},
             "steps": [{"decision": d, "expect": None} for d in steps],
             "queries": {"nonces": [{"invoker": pub(i).hex(), "nonce": (bytes([n]) * 16).hex()} for i, n in nonces],
                         "spent": [{"id": g.hex(), "now": t} for g, t in spent]}}
@@ -2292,6 +2302,20 @@ def make_ledger_cases():
          decision_json([], [], [], 1000, "carol", 3, 1000),
          decision_json([], [], [], 1501, "carol", 3, 1501)],
         nonces=[("carol", 1), ("carol", 2), ("carol", 3)]))
+    # The quota of live nonces per first grant of the chain: shared by every invoker under it, separate
+    # for another first grant, a replay is still a replay, and it falls when the mark passes the nonces.
+    two = [ids[0], ids[1]]
+    add(ledger_case(
+        "nonce-quota-per-first-grant", "a quota of two live nonces per first grant: carol and dave share the "
+        "quota of ids[0]; ids[1] as a first grant has its own; a replay is not a quota refusal; at NOW + 61 the "
+        "mark passes the nonces and the first grant is charged again",
+        [decision_json(two, [nolim, nolim], [9000, 9000], NOW, "carol", 1, NOW),
+         decision_json(two, [nolim, nolim], [9000, 9000], NOW, "dave", 1, NOW),
+         decision_json(two, [nolim, nolim], [9000, 9000], NOW, "carol", 2, NOW),
+         decision_json([ids[1]], [nolim], [9000], NOW, "carol", 3, NOW),
+         decision_json(two, [nolim, nolim], [9000, 9000], NOW, "carol", 1, NOW),
+         decision_json(two, [nolim, nolim], [9000, 9000], NOW + 61, "carol", 2, NOW + 61)],
+        nonces=[("carol", 1), ("carol", 2), ("carol", 3), ("dave", 1)], max_per_root=2))
     add(ledger_case(
         "usage-records-go-when-the-grant-expires", "room for two grants: a third needs an expired one gone",
         [decision_json([ids[0]], [one], [500], 100, "carol", 1, 100),
@@ -2447,7 +2471,7 @@ CONVENTIONS = [
     "feed_cases: whether a feed (hex 'revocations', hex 'head', the trusted 'publisher', 'last_seen_sequence' or null, and the verifier's clock 'now') loads, in this order: decode (DecodeError), head version (UnknownVersion), publisher (WrongPublisher), head signature (BadHeadSignature), sequence above last seen (SequenceRollback), as_of not after now (FutureHead), at most max_feed_revocations (TooMany), no duplicate record (DuplicateRevocation), count (CountMismatch), digest (DigestMismatch), then for each record version (UnknownVersion), signature (BadRevocationSignature) and revoked_at not after as_of (RevokedAfterHead). 'expect' is 'ok' or the first error.",
     "feed_step_cases: like cases, but step 8 reads a feed instead of 'revoked'/'revocation_as_of'. A feed that does not load is no data (step 8 refuses as stale; 'feed_error' says why). Otherwise the feed's as_of is the age basis and a grant counts as revoked when a record in the feed names it and its revoker issued that grant or a grant above it in the chain. 'revocation_bounds' gives the staleness bound in seconds per effect class.",
     "receipt_cases: 'verdict' is the outcome the receipt should record: {ok: true, leaf, invoker, nonce, effect, cost, bytes} for an allowed invocation or {ok: false, denial, step} for a refusal. 'expect_verify' is the outcome of checking the receipt against 'expected_recipient'; 'expect_matches' the outcome of matching it to 'invocation' and 'verdict' (invocation id, last grant, recipient, then the whole body the verdict implies, with the receipt's own result digest and time; DecisionMismatch when the verdict is not for that invocation).",
-    "ledger_cases: a fresh in-memory ledger with 'config' bounds; each step charges one decision (chain_ids, chain_limits and chain_expiries in the same order, invocation_time, floor, invoker, nonce, now, cost, bytes) and states the result: ok, NonceReplayed, LimitExhausted, LedgerFull or MalformedDecision. A charge first raises the ledger's low-water mark to max(mark, floor) and forgets the nonces whose invocation_time is below it; it refuses with NonceReplayed an invocation_time below the mark, and a nonce that is recorded. A refused charge changes no total or record, but the mark, once raised, stays raised. 'queries' then state which nonces are remembered, what each grant has been charged (calls, cost, bytes, and calls within the 60 seconds before the query time) and how many nonces and grants have records.",
+    "ledger_cases: a fresh in-memory ledger with 'config' bounds; each step charges one decision (chain_ids, chain_limits and chain_expiries in the same order, invocation_time, floor, invoker, nonce, now, cost, bytes) and states the result: ok, NonceReplayed, LimitExhausted, ChainNonceQuota, LedgerFull or MalformedDecision. A charge first raises the ledger's low-water mark to max(mark, floor) and forgets the nonces whose invocation_time is below it; it refuses with NonceReplayed an invocation_time below the mark, and a nonce that is recorded. After the limits are checked it refuses with ChainNonceQuota when 'max_nonces_per_root_grant' nonces are already remembered for the first grant of the chain (the first of chain_ids; a decision with no grants counts under 32 zero bytes), then with LedgerFull at the other bounds. A refused charge changes no total or record, but the mark, once raised, stays raised. 'queries' then state which nonces are remembered, what each grant has been charged (calls, cost, bytes, and calls within the 60 seconds before the query time) and how many nonces and grants have records.",
     "bounds and domains are normative constants; an implementation must use them.",
 ]
 
@@ -2609,7 +2633,8 @@ def check_new_sections(doc, keys):
         expect_(results == [step["expect"] for step in c["steps"]], w + ": results")
         expect_(out == c["queries"], w + ": queries")
         results_seen.update(results)
-    expect_(results_seen == {"ok", "NonceReplayed", "LimitExhausted", "LedgerFull", "MalformedDecision"},
+    expect_(results_seen == {"ok", "NonceReplayed", "LimitExhausted", "LedgerFull", "ChainNonceQuota",
+                             "MalformedDecision"},
             "ledger_cases: every charge result has a case")
     counts["ledger_cases"] = len(doc["ledger_cases"])
     return counts

@@ -169,6 +169,10 @@ pub struct AuthorityCounts {
     /// Unix time of the last successful read of the revocation source; 0 when
     /// there has been none or the node has no source (a gauge).
     pub revocation_as_of: u64,
+    /// How many seconds the usage ledger's low-water mark is ahead of the
+    /// node's clock; 0 when it is not (a gauge). While it is above
+    /// `authority.max_invocation_age_secs` every invocation is refused.
+    pub floor_ahead_seconds: u64,
     /// `AUTH_REQUEST`s the gate authorised.
     pub authorised: u64,
     /// `AUTH_REQUEST`s the gate refused, by step 1 to 11 (index 0 to 10).
@@ -362,6 +366,12 @@ fn render_authority(out: &mut String, a: &AuthorityCounts) {
         "authority_revocations_as_of_seconds",
         "Unix time of the last successful read of the revocation source; 0 for none. A required node refuses every command when this is older than authority.revocations_max_age_secs.",
         a.revocation_as_of,
+    );
+    gauge(
+        out,
+        "authority_floor_ahead_seconds",
+        "Seconds the usage ledger's low-water mark is ahead of the node's clock; 0 when it is not. Invocations dated before the mark are refused; see `spine authority reset-floor`.",
+        a.floor_ahead_seconds,
     );
 }
 
@@ -793,6 +803,7 @@ mod tests {
                 revocation_records: 13,
                 revocation_reload_failures: 14,
                 revocation_as_of: 15,
+                floor_ahead_seconds: 16,
                 authorised: 5,
                 refused: [0, 1, 0, 0, 0, 0, 0, 0, 3, 2, 4],
                 unauthenticated: 7,
@@ -964,6 +975,9 @@ spine_authority_revocation_records 13
 # HELP spine_authority_revocations_as_of_seconds Unix time of the last successful read of the revocation source; 0 for none. A required node refuses every command when this is older than authority.revocations_max_age_secs.
 # TYPE spine_authority_revocations_as_of_seconds gauge
 spine_authority_revocations_as_of_seconds 15
+# HELP spine_authority_floor_ahead_seconds Seconds the usage ledger's low-water mark is ahead of the node's clock; 0 when it is not. Invocations dated before the mark are refused; see `spine authority reset-floor`.
+# TYPE spine_authority_floor_ahead_seconds gauge
+spine_authority_floor_ahead_seconds 16
 ";
         assert!(
             text.contains(expected),

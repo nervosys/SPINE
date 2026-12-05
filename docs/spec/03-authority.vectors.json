@@ -3161,7 +3161,7 @@
     "feed_cases: whether a feed (hex 'revocations', hex 'head', the trusted 'publisher', 'last_seen_sequence' or null, and the verifier's clock 'now') loads, in this order: decode (DecodeError), head version (UnknownVersion), publisher (WrongPublisher), head signature (BadHeadSignature), sequence above last seen (SequenceRollback), as_of not after now (FutureHead), at most max_feed_revocations (TooMany), no duplicate record (DuplicateRevocation), count (CountMismatch), digest (DigestMismatch), then for each record version (UnknownVersion), signature (BadRevocationSignature) and revoked_at not after as_of (RevokedAfterHead). 'expect' is 'ok' or the first error.",
     "feed_step_cases: like cases, but step 8 reads a feed instead of 'revoked'/'revocation_as_of'. A feed that does not load is no data (step 8 refuses as stale; 'feed_error' says why). Otherwise the feed's as_of is the age basis and a grant counts as revoked when a record in the feed names it and its revoker issued that grant or a grant above it in the chain. 'revocation_bounds' gives the staleness bound in seconds per effect class.",
     "receipt_cases: 'verdict' is the outcome the receipt should record: {ok: true, leaf, invoker, nonce, effect, cost, bytes} for an allowed invocation or {ok: false, denial, step} for a refusal. 'expect_verify' is the outcome of checking the receipt against 'expected_recipient'; 'expect_matches' the outcome of matching it to 'invocation' and 'verdict' (invocation id, last grant, recipient, then the whole body the verdict implies, with the receipt's own result digest and time; DecisionMismatch when the verdict is not for that invocation).",
-    "ledger_cases: a fresh in-memory ledger with 'config' bounds; each step charges one decision (chain_ids, chain_limits and chain_expiries in the same order, invocation_time, floor, invoker, nonce, now, cost, bytes) and states the result: ok, NonceReplayed, LimitExhausted, LedgerFull or MalformedDecision. A charge first raises the ledger's low-water mark to max(mark, floor) and forgets the nonces whose invocation_time is below it; it refuses with NonceReplayed an invocation_time below the mark, and a nonce that is recorded. A refused charge changes no total or record, but the mark, once raised, stays raised. 'queries' then state which nonces are remembered, what each grant has been charged (calls, cost, bytes, and calls within the 60 seconds before the query time) and how many nonces and grants have records.",
+    "ledger_cases: a fresh in-memory ledger with 'config' bounds; each step charges one decision (chain_ids, chain_limits and chain_expiries in the same order, invocation_time, floor, invoker, nonce, now, cost, bytes) and states the result: ok, NonceReplayed, LimitExhausted, ChainNonceQuota, LedgerFull or MalformedDecision. A charge first raises the ledger's low-water mark to max(mark, floor) and forgets the nonces whose invocation_time is below it; it refuses with NonceReplayed an invocation_time below the mark, and a nonce that is recorded. After the limits are checked it refuses with ChainNonceQuota when 'max_nonces_per_root_grant' nonces are already remembered for the first grant of the chain (the first of chain_ids; a decision with no grants counts under 32 zero bytes), then with LedgerFull at the other bounds. A refused charge changes no total or record, but the mark, once raised, stays raised. 'queries' then state which nonces are remembered, what each grant has been charged (calls, cost, bytes, and calls within the 60 seconds before the query time) and how many nonces and grants have records.",
     "bounds and domains are normative constants; an implementation must use them."
   ],
   "domains": {
@@ -4737,7 +4737,8 @@
     {
       "config": {
         "max_grants": 16384,
-        "max_nonces": 65536
+        "max_nonces": 65536,
+        "max_nonces_per_root_grant": 1024
       },
       "label": "charge-the-whole-chain",
       "note": "one charge: every grant, and the nonce",
@@ -4832,7 +4833,8 @@
     {
       "config": {
         "max_grants": 16384,
-        "max_nonces": 65536
+        "max_nonces": 65536,
+        "max_nonces_per_root_grant": 1024
       },
       "label": "replay-of-a-recorded-nonce",
       "note": "the second charge with the same nonce changes nothing",
@@ -4948,7 +4950,8 @@
     {
       "config": {
         "max_grants": 16384,
-        "max_nonces": 65536
+        "max_nonces": 65536,
+        "max_nonces_per_root_grant": 1024
       },
       "label": "exhausted-last-grant-charges-nothing",
       "note": "the third grant is used up: the first two stay untouched",
@@ -5069,7 +5072,8 @@
     {
       "config": {
         "max_grants": 16384,
-        "max_nonces": 65536
+        "max_nonces": 65536,
+        "max_nonces_per_root_grant": 1024
       },
       "label": "exhausted-middle-grant-charges-nothing",
       "note": "the middle grant is used up: the others stay untouched",
@@ -5185,7 +5189,8 @@
     {
       "config": {
         "max_grants": 16384,
-        "max_nonces": 65536
+        "max_nonces": 65536,
+        "max_nonces_per_root_grant": 1024
       },
       "label": "cost-and-bytes-ceilings",
       "note": "cost 100 and bytes 10000 on the last grant",
@@ -5337,7 +5342,8 @@
     {
       "config": {
         "max_grants": 16384,
-        "max_nonces": 65536
+        "max_nonces": 65536,
+        "max_nonces_per_root_grant": 1024
       },
       "label": "rate-window-rolls",
       "note": "a rate of 2: the window follows the time passed in",
@@ -5543,7 +5549,8 @@
     {
       "config": {
         "max_grants": 16384,
-        "max_nonces": 65536
+        "max_nonces": 65536,
+        "max_nonces_per_root_grant": 1024
       },
       "label": "grants-without-limits-are-not-tracked",
       "note": "a nonce is recorded, no usage record is made",
@@ -5601,7 +5608,8 @@
     {
       "config": {
         "max_grants": 16384,
-        "max_nonces": 65536
+        "max_nonces": 65536,
+        "max_nonces_per_root_grant": 1024
       },
       "label": "malformed-decisions",
       "note": "lists of different lengths, and a grant twice",
@@ -5711,7 +5719,8 @@
     {
       "config": {
         "max_grants": 16384,
-        "max_nonces": 4
+        "max_nonces": 4,
+        "max_nonces_per_root_grant": 1024
       },
       "label": "nonces-are-kept-until-the-mark-passes-them",
       "note": "four nonces dated 100, room for four: refuse, do not forget; the mark (now - 60) passes 100 only at 161",
@@ -5874,7 +5883,8 @@
     {
       "config": {
         "max_grants": 16384,
-        "max_nonces": 65536
+        "max_nonces": 65536,
+        "max_nonces_per_root_grant": 1024
       },
       "label": "the-mark-never-moves-back",
       "note": "accept at 1000, run to 1500 (mark 1440, nonce 1 forgotten), step back to 1000",
@@ -5981,8 +5991,244 @@
     },
     {
       "config": {
+        "max_grants": 16384,
+        "max_nonces": 65536,
+        "max_nonces_per_root_grant": 2
+      },
+      "label": "nonce-quota-per-first-grant",
+      "note": "a quota of two live nonces per first grant: carol and dave share the quota of ids[0]; ids[1] as a first grant has its own; a replay is not a quota refusal; at NOW + 61 the mark passes the nonces and the first grant is charged again",
+      "queries": {
+        "floor": 5001,
+        "grant_count": 0,
+        "nonce_count": 1,
+        "nonces": [
+          {
+            "invoker": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+            "nonce": "01010101010101010101010101010101",
+            "seen": false
+          },
+          {
+            "invoker": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+            "nonce": "02020202020202020202020202020202",
+            "seen": true
+          },
+          {
+            "invoker": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+            "nonce": "03030303030303030303030303030303",
+            "seen": false
+          },
+          {
+            "invoker": "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1",
+            "nonce": "01010101010101010101010101010101",
+            "seen": false
+          }
+        ],
+        "spent": []
+      },
+      "steps": [
+        {
+          "decision": {
+            "bytes": 0,
+            "chain_expiries": [
+              9000,
+              9000
+            ],
+            "chain_ids": [
+              "8f6632aa64b95a30aaa2efb758bee9a3d7c1b054e04b9e85a1b4a65bd5c92676",
+              "20f4d76fd7ad246c7ae833027d2bb66b3c849d9a24026ef507e3270c7b8059ea"
+            ],
+            "chain_limits": [
+              {
+                "bytes": null,
+                "calls": null,
+                "cost": null,
+                "rate": null
+              },
+              {
+                "bytes": null,
+                "calls": null,
+                "cost": null,
+                "rate": null
+              }
+            ],
+            "cost": 0,
+            "floor": 4940,
+            "invocation_time": 5000,
+            "invoker": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+            "nonce": "01010101010101010101010101010101",
+            "now": 5000
+          },
+          "expect": "ok"
+        },
+        {
+          "decision": {
+            "bytes": 0,
+            "chain_expiries": [
+              9000,
+              9000
+            ],
+            "chain_ids": [
+              "8f6632aa64b95a30aaa2efb758bee9a3d7c1b054e04b9e85a1b4a65bd5c92676",
+              "20f4d76fd7ad246c7ae833027d2bb66b3c849d9a24026ef507e3270c7b8059ea"
+            ],
+            "chain_limits": [
+              {
+                "bytes": null,
+                "calls": null,
+                "cost": null,
+                "rate": null
+              },
+              {
+                "bytes": null,
+                "calls": null,
+                "cost": null,
+                "rate": null
+              }
+            ],
+            "cost": 0,
+            "floor": 4940,
+            "invocation_time": 5000,
+            "invoker": "6e7a1cdd29b0b78fd13af4c5598feff4ef2a97166e3ca6f2e4fbfccd80505bf1",
+            "nonce": "01010101010101010101010101010101",
+            "now": 5000
+          },
+          "expect": "ok"
+        },
+        {
+          "decision": {
+            "bytes": 0,
+            "chain_expiries": [
+              9000,
+              9000
+            ],
+            "chain_ids": [
+              "8f6632aa64b95a30aaa2efb758bee9a3d7c1b054e04b9e85a1b4a65bd5c92676",
+              "20f4d76fd7ad246c7ae833027d2bb66b3c849d9a24026ef507e3270c7b8059ea"
+            ],
+            "chain_limits": [
+              {
+                "bytes": null,
+                "calls": null,
+                "cost": null,
+                "rate": null
+              },
+              {
+                "bytes": null,
+                "calls": null,
+                "cost": null,
+                "rate": null
+              }
+            ],
+            "cost": 0,
+            "floor": 4940,
+            "invocation_time": 5000,
+            "invoker": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+            "nonce": "02020202020202020202020202020202",
+            "now": 5000
+          },
+          "expect": "ChainNonceQuota"
+        },
+        {
+          "decision": {
+            "bytes": 0,
+            "chain_expiries": [
+              9000
+            ],
+            "chain_ids": [
+              "20f4d76fd7ad246c7ae833027d2bb66b3c849d9a24026ef507e3270c7b8059ea"
+            ],
+            "chain_limits": [
+              {
+                "bytes": null,
+                "calls": null,
+                "cost": null,
+                "rate": null
+              }
+            ],
+            "cost": 0,
+            "floor": 4940,
+            "invocation_time": 5000,
+            "invoker": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+            "nonce": "03030303030303030303030303030303",
+            "now": 5000
+          },
+          "expect": "ok"
+        },
+        {
+          "decision": {
+            "bytes": 0,
+            "chain_expiries": [
+              9000,
+              9000
+            ],
+            "chain_ids": [
+              "8f6632aa64b95a30aaa2efb758bee9a3d7c1b054e04b9e85a1b4a65bd5c92676",
+              "20f4d76fd7ad246c7ae833027d2bb66b3c849d9a24026ef507e3270c7b8059ea"
+            ],
+            "chain_limits": [
+              {
+                "bytes": null,
+                "calls": null,
+                "cost": null,
+                "rate": null
+              },
+              {
+                "bytes": null,
+                "calls": null,
+                "cost": null,
+                "rate": null
+              }
+            ],
+            "cost": 0,
+            "floor": 4940,
+            "invocation_time": 5000,
+            "invoker": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+            "nonce": "01010101010101010101010101010101",
+            "now": 5000
+          },
+          "expect": "NonceReplayed"
+        },
+        {
+          "decision": {
+            "bytes": 0,
+            "chain_expiries": [
+              9000,
+              9000
+            ],
+            "chain_ids": [
+              "8f6632aa64b95a30aaa2efb758bee9a3d7c1b054e04b9e85a1b4a65bd5c92676",
+              "20f4d76fd7ad246c7ae833027d2bb66b3c849d9a24026ef507e3270c7b8059ea"
+            ],
+            "chain_limits": [
+              {
+                "bytes": null,
+                "calls": null,
+                "cost": null,
+                "rate": null
+              },
+              {
+                "bytes": null,
+                "calls": null,
+                "cost": null,
+                "rate": null
+              }
+            ],
+            "cost": 0,
+            "floor": 5001,
+            "invocation_time": 5061,
+            "invoker": "ca93ac1705187071d67b83c7ff0efe8108e8ec4530575d7726879333dbdabe7c",
+            "nonce": "02020202020202020202020202020202",
+            "now": 5061
+          },
+          "expect": "ok"
+        }
+      ]
+    },
+    {
+      "config": {
         "max_grants": 2,
-        "max_nonces": 65536
+        "max_nonces": 65536,
+        "max_nonces_per_root_grant": 1024
       },
       "label": "usage-records-go-when-the-grant-expires",
       "note": "room for two grants: a third needs an expired one gone",

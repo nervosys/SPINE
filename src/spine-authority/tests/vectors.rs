@@ -442,6 +442,7 @@ fn charge_outcome(result: Result<(), ChargeError>) -> &'static str {
         Err(ChargeError::NonceReplayed) => "NonceReplayed",
         Err(ChargeError::LimitExhausted) => "LimitExhausted",
         Err(ChargeError::LedgerFull) => "LedgerFull",
+        Err(ChargeError::ChainNonceQuota) => "ChainNonceQuota",
         Err(ChargeError::MalformedDecision) => "MalformedDecision",
     }
 }
@@ -839,6 +840,7 @@ fn the_ledger_behaves_as_the_vectors_state() {
         let config = LedgerConfig {
             max_nonces: number(&v["config"], "max_nonces") as usize,
             max_grants: number(&v["config"], "max_grants") as usize,
+            max_nonces_per_root_grant: number(&v["config"], "max_nonces_per_root_grant") as usize,
         };
         let mut ledger = MemoryLedger::with_config(config);
         for (index, step) in v["steps"].as_array().unwrap().iter().enumerate() {

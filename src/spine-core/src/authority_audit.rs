@@ -482,14 +482,45 @@ impl AuthorityNode {
             }
             None => AuthorityGate::new(recipient, roots, gate_settings),
         };
-        Ok(AuthorityNode {
+        let node = AuthorityNode {
             mode,
             gate: Some(gate),
             signer: Some(signer),
             revocations: None,
             log_budget: LogBudget::default(),
             tally: Tally::default(),
-        })
+        };
+        node.warn_if_floor_ahead(now);
+        Ok(node)
+    }
+
+    /// How many seconds the usage ledger's low-water mark is ahead of `now`;
+    /// 0 when it is not, and for a node without a gate.
+    pub fn floor_ahead_secs(&self, now: u64) -> u64 {
+        self.gate
+            .as_ref()
+            .map_or(0, |gate| gate.low_water().saturating_sub(now))
+    }
+
+    /// Logs a warning when the low-water mark is ahead of `now` by more than
+    /// the maximum invocation age: from then on every invocation is refused
+    /// until the clock reaches the mark. Returns how far ahead the mark is.
+    /// Called once the stored mark has been restored, at start-up.
+    pub fn warn_if_floor_ahead(&self, now: u64) -> u64 {
+        let ahead = self.floor_ahead_secs(now);
+        let limit = self
+            .gate
+            .as_ref()
+            .map_or(0, AuthorityGate::max_invocation_age_secs);
+        if ahead > limit {
+            warn!(
+                "authority: the ledger's low-water mark is {ahead} s ahead of the clock (more \
+                 than the {limit} s maximum invocation age), so every invocation is refused \
+                 until the clock reaches it. If the clock was stepped forward and corrected, \
+                 stop the node and run `spine authority reset-floor`"
+            );
+        }
+        ahead
     }
 
     /// Reads the revocation source again and takes in what it holds. `now` is
@@ -597,6 +628,7 @@ impl AuthorityNode {
             revocation_records: read(&t.revocation_records),
             revocation_reload_failures: read(&t.revocation_reload_failures),
             revocation_as_of: read(&t.revocation_as_of),
+            floor_ahead_seconds: self.floor_ahead_secs(crate::authority_files::unix_now()),
             authorised: read(&t.authorised),
             refused,
             unauthenticated: read(&t.unauthenticated),

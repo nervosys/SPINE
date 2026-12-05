@@ -261,6 +261,7 @@ fn nonces_are_kept_until_the_mark_passes_them_and_the_ledger_refuses_rather_than
     let config = LedgerConfig {
         max_nonces: 4,
         max_grants: 16,
+        ..LedgerConfig::default()
     };
     let mut ledger = MemoryLedger::with_config(config);
     for n in 0..4u8 {
@@ -292,6 +293,7 @@ fn eviction_pressure_never_lets_a_replay_inside_the_window_through() {
     let config = LedgerConfig {
         max_nonces: 3,
         max_grants: 16,
+        ..LedgerConfig::default()
     };
     let mut ledger = MemoryLedger::with_config(config);
     let decision = accept(&mut w, 1, &ledger).unwrap();
@@ -403,6 +405,7 @@ fn usage_records_of_expired_grants_are_dropped_when_the_table_is_full() {
     let config = LedgerConfig {
         max_nonces: 100,
         max_grants: 2,
+        ..LedgerConfig::default()
     };
     let mut ledger = MemoryLedger::with_config(config);
     ledger

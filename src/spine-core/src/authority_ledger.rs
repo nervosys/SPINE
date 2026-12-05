@@ -40,8 +40,9 @@
 //! integers are big-endian.
 //!
 //! * [`NONCE_NAMESPACE`] (`spine-authority-nonces-v1`): key invoker (32 bytes)
-//!   then nonce (16 bytes); value `01` then the invocation's `time` (u64): 9
-//!   bytes.
+//!   then nonce (16 bytes); value `01`, the invocation's `time` (u64), then the
+//!   id of the first grant of the chain (32 bytes; the grant the trusted root
+//!   issued, which the per-grant nonce quota counts): 41 bytes.
 //! * [`FLOOR_NAMESPACE`] (`spine-authority-floor-v1`): the one key `floor`;
 //!   value `01` then the low-water mark (u64): 9 bytes.
 //! * [`USAGE_NAMESPACE`] (`spine-authority-usage-v1`): key the grant id (32
@@ -62,8 +63,9 @@
 //!
 //! * a row whose key has the wrong length refuses the open
 //!   ([`LedgerOpenError::BadKey`]): it cannot be tied to a nonce or a grant;
-//! * a nonce row whose value does not decode is restored with a time that is
-//!   never below the mark;
+//! * a nonce row whose value does not decode (a row of the former 9-byte
+//!   layout included) is restored with a time that is never below the mark,
+//!   counted under the all-zero first grant, which no chain has;
 //! * a floor row that does not decode sets the mark to `u64::MAX`, so every
 //!   invocation is refused until an operator deletes the row;
 //! * a usage row whose value does not decode is restored as exhausted: every
@@ -84,6 +86,33 @@
 //! [`DurableLedger::prune`]; a failed delete is retried later and never
 //! refuses a charge.
 //!
+//! # A mark that is ahead of the clock
+//!
+//! The mark only rises. If the node's clock is stepped far forward and then
+//! corrected, the mark stays at the high value and every invocation is refused
+//! until real time reaches it. [`reset_floor`] (the `spine authority
+//! reset-floor` command, run with the node stopped) lowers the mark to
+//! `now + S`, where `S` is the bound by which the node accepts an invocation
+//! dated in the future (`skew_secs`, at most [`MAX_CLOCK_SKEW_SECS`]), and
+//! deletes the nonce rows dated below the new mark.
+//!
+//! Why this does not reopen a replay of an invocation made with a correct
+//! clock: such an invocation was dated at or before the true time plus `S` when
+//! it was accepted. The true time at the reset is not earlier, so the invocation
+//! is dated at or before the new mark. If it is dated below the mark, the mark
+//! refuses it; if it is dated exactly at the mark, its nonce row is kept (only
+//! rows below the mark are deleted). An invocation accepted while the clock
+//! ran ahead and dated at or after the new mark keeps its row too. The cost is
+//! that invocations dated in the next `S` seconds are refused.
+//!
+//! What it does not cover: an invocation dated in the future, between the new
+//! mark and the old one, that was accepted while the clock ran ahead and whose
+//! row was deleted after the old mark passed it. Once the true time comes within
+//! `S` of its date, and for as long as its own `exp` allows, it could be
+//! accepted once more. Only a signer whose own clock was ahead, or one that
+//! dated an invocation in the future on purpose, produces such an invocation.
+//! Limits already charged are not touched by the reset.
+//!
 //! # Not done
 //!
 //! The backend has no multi-key transaction here, so the write is not atomic
@@ -96,7 +125,7 @@ use std::sync::Arc;
 
 use spine_authority::{
     ChargeError, Decision, GrantId, LedgerConfig, MemoryLedger, NonceRecord, PublicKey, Spent,
-    UsageLedger, UsageRecord,
+    UsageLedger, UsageRecord, MAX_CLOCK_SKEW_SECS,
 };
 use spine_storage::StorageBackend;
 
@@ -121,7 +150,10 @@ pub const PRUNE_BATCH: usize = 64;
 
 const ROW_VERSION: u8 = 1;
 const NONCE_KEY_LEN: usize = 48;
-const NONCE_VALUE_LEN: usize = 9;
+const NONCE_VALUE_LEN: usize = 41;
+const FLOOR_VALUE_LEN: usize = 9;
+/// The first grant an unreadable nonce row is counted under. No chain has it.
+const UNKNOWN_ROOT_GRANT: GrantId = [0u8; 32];
 const USAGE_HEADER_LEN: usize = 35;
 const USAGE_ENTRY_LEN: usize = 16;
 
@@ -200,27 +232,36 @@ pub struct OpenReport {
     pub usage_unreadable: usize,
 }
 
-fn encode_nonce(time: u64) -> [u8; NONCE_VALUE_LEN] {
+fn encode_nonce(time: u64, root_grant: &GrantId) -> [u8; NONCE_VALUE_LEN] {
     let mut value = [0u8; NONCE_VALUE_LEN];
     value[0] = ROW_VERSION;
-    value[1..].copy_from_slice(&time.to_be_bytes());
+    value[1..9].copy_from_slice(&time.to_be_bytes());
+    value[9..].copy_from_slice(root_grant);
     value
 }
 
-/// The value of the floor row: the same layout as a nonce row's.
-fn encode_floor(floor: u64) -> [u8; NONCE_VALUE_LEN] {
-    encode_nonce(floor)
+/// The value of the floor row: `01` then the mark (u64).
+fn encode_floor(floor: u64) -> [u8; FLOOR_VALUE_LEN] {
+    let mut value = [0u8; FLOOR_VALUE_LEN];
+    value[0] = ROW_VERSION;
+    value[1..].copy_from_slice(&floor.to_be_bytes());
+    value
 }
 
 fn decode_floor(value: &[u8]) -> Option<u64> {
-    decode_nonce(value)
-}
-
-fn decode_nonce(value: &[u8]) -> Option<u64> {
-    if value.len() != NONCE_VALUE_LEN || value[0] != ROW_VERSION {
+    if value.len() != FLOOR_VALUE_LEN || value[0] != ROW_VERSION {
         return None;
     }
     read_u64(value, 1)
+}
+
+/// The invocation's time and the first grant of its chain.
+fn decode_nonce(value: &[u8]) -> Option<(u64, GrantId)> {
+    if value.len() != NONCE_VALUE_LEN || value[0] != ROW_VERSION {
+        return None;
+    }
+    let root = GrantId::try_from(value.get(9..)?).ok()?;
+    Some((read_u64(value, 1)?, root))
 }
 
 fn nonce_key(invoker: &PublicKey, nonce: &[u8; 16]) -> [u8; NONCE_KEY_LEN] {
@@ -371,11 +412,11 @@ impl DurableLedger {
                     len: key.len(),
                 });
             };
-            let time = match decode_nonce(&value) {
-                Some(time) => time,
+            let (time, root_grant) = match decode_nonce(&value) {
+                Some(decoded) => decoded,
                 None => {
                     report.nonces_unreadable += 1;
-                    u64::MAX
+                    (u64::MAX, UNKNOWN_ROOT_GRANT)
                 }
             };
             if time < stored_floor {
@@ -386,6 +427,7 @@ impl DurableLedger {
                     invoker,
                     nonce,
                     time,
+                    root_grant,
                 });
                 report.nonces_restored += 1;
             }
@@ -493,7 +535,7 @@ impl DurableLedger {
         let written = self.backend.put(
             NONCE_NAMESPACE,
             &nonce_key(&key.0, &key.1),
-            &encode_nonce(plan.nonce.time),
+            &encode_nonce(plan.nonce.time, &plan.nonce.root_grant),
         );
         if let Err(error) = written {
             log::error!("authority ledger: writing a nonce failed: {error}");
@@ -569,6 +611,152 @@ impl UsageLedger for DurableLedger {
     fn low_water(&self) -> u64 {
         self.memory.floor()
     }
+}
+
+/// What [`reset_floor`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FloorReset {
+    /// The mark that was stored.
+    pub old_floor: u64,
+    /// The mark now stored: `now + S`.
+    pub new_floor: u64,
+    /// Nonce rows deleted: those dated below the new mark.
+    pub nonces_removed: usize,
+    /// Nonce rows kept: those dated at or after the new mark, and rows whose
+    /// value could not be read.
+    pub nonces_kept: usize,
+}
+
+/// Why [`reset_floor`] changed nothing, or stopped part way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FloorResetError {
+    /// The backend could not be read or written.
+    Storage(String),
+    /// The floor row does not decode. It is not guessed at: an operator
+    /// deletes it, which is what [`DurableLedger::open`] documents.
+    FloorUnreadable,
+    /// A nonce row has a key of the wrong length.
+    BadKey {
+        /// The length of its key.
+        len: usize,
+    },
+    /// The stored mark is not ahead of `now + S`: there is nothing to fix.
+    NotAhead {
+        /// The stored mark.
+        floor: u64,
+        /// `now + S`, the mark a reset would set.
+        limit: u64,
+    },
+}
+
+impl std::fmt::Display for FloorResetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FloorResetError::Storage(message) => {
+                write!(f, "the authority ledger could not be used: {message}")
+            }
+            FloorResetError::FloorUnreadable => f.write_str(
+                "the low-water mark row does not decode; it is not changed here (see the \
+                 documentation of the authority ledger)",
+            ),
+            FloorResetError::BadKey { len } => write!(
+                f,
+                "the authority ledger has a nonce row with a {len}-byte key"
+            ),
+            FloorResetError::NotAhead { floor, limit } => write!(
+                f,
+                "the low-water mark ({floor}) is not ahead of now plus the accepted skew \
+                 ({limit}): there is nothing to reset"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FloorResetError {}
+
+fn storage_error(error: anyhow::Error) -> FloorResetError {
+    FloorResetError::Storage(error.to_string())
+}
+
+/// Lowers a low-water mark that is ahead of the clock to `now + S`, where `S`
+/// is `skew_secs` capped at [`MAX_CLOCK_SKEW_SECS`], and deletes the nonce rows
+/// dated below the new mark. For a node that is stopped: the ledger assumes it
+/// is the only writer, and this function cannot tell whether another one has
+/// the backend open. See the module documentation for why this does not
+/// reopen a replay, and for the case it does not cover.
+///
+/// Refuses ([`FloorResetError::NotAhead`]) when the stored mark is not above
+/// `now + S`. The new mark is written before any nonce row is deleted, and
+/// rows are only deleted once it is stored, as [`DurableLedger::prune`] does.
+pub fn reset_floor(
+    backend: &dyn StorageBackend,
+    now: u64,
+    skew_secs: u64,
+) -> Result<FloorReset, FloorResetError> {
+    let old_floor = match backend
+        .get(FLOOR_NAMESPACE, FLOOR_KEY)
+        .map_err(storage_error)?
+    {
+        None => 0,
+        Some(value) => decode_floor(&value).ok_or(FloorResetError::FloorUnreadable)?,
+    };
+    let new_floor = now.saturating_add(skew_secs.min(MAX_CLOCK_SKEW_SECS));
+    if old_floor <= new_floor {
+        return Err(FloorResetError::NotAhead {
+            floor: old_floor,
+            limit: new_floor,
+        });
+    }
+
+    let mut stale: Vec<Vec<u8>> = Vec::new();
+    let mut kept = 0usize;
+    for (key, value) in backend.scan(NONCE_NAMESPACE, None).map_err(storage_error)? {
+        if parse_nonce_key(&key).is_none() {
+            return Err(FloorResetError::BadKey { len: key.len() });
+        }
+        // An unreadable row counts as dated never below the mark, as on open.
+        let time = decode_nonce(&value).map_or(u64::MAX, |(time, _)| time);
+        if time < new_floor {
+            stale.push(key);
+        } else {
+            kept += 1;
+        }
+    }
+
+    backend
+        .put(FLOOR_NAMESPACE, FLOOR_KEY, &encode_floor(new_floor))
+        .map_err(storage_error)?;
+    for key in &stale {
+        backend
+            .delete(NONCE_NAMESPACE, key)
+            .map_err(storage_error)?;
+    }
+    Ok(FloorReset {
+        old_floor,
+        new_floor,
+        nonces_removed: stale.len(),
+        nonces_kept: kept,
+    })
+}
+
+/// [`reset_floor`] on the SQLite store at `records_path`, the file the daemon
+/// opens for `namespace.records_path`. The file must exist.
+pub fn reset_floor_at_path(
+    records_path: &str,
+    now: u64,
+    skew_secs: u64,
+) -> anyhow::Result<FloorReset> {
+    anyhow::ensure!(
+        !records_path.is_empty(),
+        "the configuration has no namespace.records_path: without it the usage ledger is in \
+         memory and a stopped node has none to reset"
+    );
+    anyhow::ensure!(
+        std::path::Path::new(records_path).is_file(),
+        "there is no ledger store at {records_path}"
+    );
+    let backend = spine_storage::sqlite::SqliteBackend::open(records_path)?;
+    Ok(reset_floor(&backend, now, skew_secs)?)
 }
 
 /// A backend that can be told to fail, for tests.
@@ -684,11 +872,15 @@ mod tests {
 
     #[test]
     fn row_codecs_round_trip_and_refuse_malformed_values() {
-        assert_eq!(decode_nonce(&encode_nonce(77)), Some(77));
+        assert_eq!(decode_nonce(&encode_nonce(77, &ID)), Some((77, ID)));
         assert_eq!(decode_nonce(&[1u8; 8]), None);
-        let mut bad = encode_nonce(77);
+        // The former layout, without the first grant, does not decode.
+        assert_eq!(decode_nonce(&encode_floor(77)), None);
+        let mut bad = encode_nonce(77, &ID);
         bad[0] = 2;
         assert_eq!(decode_nonce(&bad), None);
+        assert_eq!(decode_floor(&encode_floor(77)), Some(77));
+        assert_eq!(decode_floor(&encode_nonce(77, &ID)), None);
 
         let record = UsageRecord {
             id: ID,
@@ -972,12 +1164,194 @@ mod tests {
     }
 
     #[test]
+    fn a_nonce_row_of_the_former_length_is_remembered_as_unreadable() {
+        let backend = Arc::new(FlakyBackend::new());
+        backend
+            .put(
+                NONCE_NAMESPACE,
+                &nonce_key(&INVOKER, &[4u8; 16]),
+                &encode_floor(100),
+            )
+            .unwrap();
+        let mut ledger = open_on(&backend, 100);
+        assert_eq!(ledger.open_report().nonces_unreadable, 1);
+        assert!(ledger.nonce_seen(&INVOKER, &[4u8; 16]));
+        assert_eq!(
+            ledger.charge(&decision(1, 4, 100, Limits::default())),
+            Err(DurableChargeError::Charge(ChargeError::NonceReplayed))
+        );
+    }
+
+    #[test]
+    fn the_nonce_quota_per_first_grant_survives_a_reopen() {
+        let backend = Arc::new(FlakyBackend::new());
+        let config = LedgerConfig {
+            max_nonces_per_root_grant: 2,
+            ..LedgerConfig::default()
+        };
+        let as_dyn: Arc<dyn StorageBackend> = backend.clone();
+        let mut ledger = DurableLedger::open(as_dyn, config, 100).unwrap();
+        ledger
+            .charge(&decision(1, 1, 100, Limits::default()))
+            .unwrap();
+        ledger
+            .charge(&decision(1, 2, 100, Limits::default()))
+            .unwrap();
+        assert_eq!(
+            ledger.charge(&decision(1, 3, 100, Limits::default())),
+            Err(DurableChargeError::Charge(ChargeError::ChainNonceQuota))
+        );
+        // A refused charge wrote no nonce row.
+        assert_eq!(rows(&backend).0, 2);
+        drop(ledger);
+
+        let as_dyn: Arc<dyn StorageBackend> = backend.clone();
+        let mut reopened = DurableLedger::open(as_dyn, config, 101).unwrap();
+        assert_eq!(
+            reopened.charge(&decision(1, 3, 101, Limits::default())),
+            Err(DurableChargeError::Charge(ChargeError::ChainNonceQuota))
+        );
+        // Another first grant is not affected.
+        reopened
+            .charge(&decision(2, 3, 101, Limits::default()))
+            .unwrap();
+        // Once the mark passes the nonces the first grant is charged again.
+        reopened
+            .charge(&decision(1, 4, 161, Limits::default()))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_mark_far_ahead_is_reset_to_now_plus_the_skew_and_replays_stay_refused() {
+        let backend = Arc::new(FlakyBackend::new());
+        // The clock ran far ahead: an invocation dated 100_000 was accepted
+        // and the mark rose to 99_940.
+        let mut ledger = open_on(&backend, 100_000);
+        ledger
+            .charge(&decision(1, 1, 100_000, Limits::default()))
+            .unwrap();
+        assert_eq!(ledger.low_water(), 99_940);
+        drop(ledger);
+        // A row dated below the new mark, as left by an earlier charge.
+        backend
+            .put(
+                NONCE_NAMESPACE,
+                &nonce_key(&INVOKER, &[9u8; 16]),
+                &encode_nonce(500, &ID),
+            )
+            .unwrap();
+
+        // The clock is corrected to 1_000; the node accepts a skew of 5.
+        let done = reset_floor(&*backend, 1_000, 5).unwrap();
+        assert_eq!(
+            done,
+            FloorReset {
+                old_floor: 99_940,
+                new_floor: 1_005,
+                nonces_removed: 1,
+                nonces_kept: 1,
+            }
+        );
+        assert_eq!(rows(&backend).0, 1);
+
+        let mut reopened = open_on(&backend, 1_000);
+        assert_eq!(reopened.low_water(), 1_005);
+        // Dated now + S + 1: charged.
+        reopened
+            .charge(&decision(1, 3, 1_006, Limits::default()))
+            .unwrap();
+        // Dated before the new mark: refused.
+        assert_eq!(
+            reopened.charge(&decision(1, 4, 1_004, Limits::default())),
+            Err(DurableChargeError::Charge(ChargeError::NonceReplayed))
+        );
+        // The nonce row dated after the new mark is still there and still
+        // refuses its replay (the decision is made at 1_006, the true time).
+        assert!(reopened.nonce_seen(&INVOKER, &[1u8; 16]));
+        let mut replay = decision(1, 1, 1_006, Limits::default());
+        replay.invocation_time = 100_000;
+        assert_eq!(
+            reopened.charge(&replay),
+            Err(DurableChargeError::Charge(ChargeError::NonceReplayed))
+        );
+        // The row of the nonce dated 500 is gone, but 500 is below the mark.
+        assert!(!reopened.nonce_seen(&INVOKER, &[9u8; 16]));
+        let mut old = decision(1, 9, 1_006, Limits::default());
+        old.invocation_time = 500;
+        assert_eq!(
+            reopened.charge(&old),
+            Err(DurableChargeError::Charge(ChargeError::NonceReplayed))
+        );
+    }
+
+    #[test]
+    fn a_reset_refuses_when_the_mark_is_not_ahead_and_caps_the_skew() {
+        let backend = Arc::new(FlakyBackend::new());
+        // No floor row: nothing to fix.
+        assert_eq!(
+            reset_floor(&*backend, 1_000, 0),
+            Err(FloorResetError::NotAhead {
+                floor: 0,
+                limit: 1_000
+            })
+        );
+        backend
+            .put(FLOOR_NAMESPACE, FLOOR_KEY, &encode_floor(1_300))
+            .unwrap();
+        // The skew is capped at MAX_CLOCK_SKEW_SECS: 1_000 + 300 = 1_300, and
+        // a mark equal to the limit is not ahead of it.
+        assert_eq!(
+            reset_floor(&*backend, 1_000, 10_000),
+            Err(FloorResetError::NotAhead {
+                floor: 1_300,
+                limit: 1_300
+            })
+        );
+        // Nothing was changed.
+        assert_eq!(
+            backend.get(FLOOR_NAMESPACE, FLOOR_KEY).unwrap(),
+            Some(encode_floor(1_300).to_vec())
+        );
+        // With no skew the same mark is ahead.
+        assert_eq!(reset_floor(&*backend, 1_000, 0).unwrap().new_floor, 1_000);
+    }
+
+    #[test]
+    fn a_reset_does_not_guess_at_unreadable_rows() {
+        let backend = Arc::new(FlakyBackend::new());
+        backend.put(FLOOR_NAMESPACE, FLOOR_KEY, b"garbage").unwrap();
+        assert_eq!(
+            reset_floor(&*backend, 1_000, 0),
+            Err(FloorResetError::FloorUnreadable)
+        );
+
+        let backend = Arc::new(FlakyBackend::new());
+        backend
+            .put(FLOOR_NAMESPACE, FLOOR_KEY, &encode_floor(5_000))
+            .unwrap();
+        backend
+            .put(NONCE_NAMESPACE, &nonce_key(&INVOKER, &[4u8; 16]), b"x")
+            .unwrap();
+        backend.put(NONCE_NAMESPACE, &[0u8; 47], &[]).unwrap();
+        assert_eq!(
+            reset_floor(&*backend, 1_000, 0),
+            Err(FloorResetError::BadKey { len: 47 })
+        );
+        backend.delete(NONCE_NAMESPACE, &[0u8; 47]).unwrap();
+        // An unreadable nonce row is kept.
+        let done = reset_floor(&*backend, 1_000, 0).unwrap();
+        assert_eq!((done.nonces_removed, done.nonces_kept), (0, 1));
+        assert_eq!(rows(&backend).0, 1);
+    }
+
+    #[test]
     fn the_bounds_hold_and_a_refused_charge_writes_nothing() {
         let backend = Arc::new(FlakyBackend::new());
         let as_dyn: Arc<dyn StorageBackend> = backend.clone();
         let config = LedgerConfig {
             max_nonces: 2,
             max_grants: 1,
+            ..LedgerConfig::default()
         };
         let mut ledger = DurableLedger::open(as_dyn, config, 100).unwrap();
         ledger.charge(&decision(1, 1, 100, calls(5))).unwrap();
@@ -1003,6 +1377,7 @@ mod tests {
         let smaller = LedgerConfig {
             max_nonces: 0,
             max_grants: 0,
+            ..LedgerConfig::default()
         };
         let as_dyn: Arc<dyn StorageBackend> = backend.clone();
         let mut over = DurableLedger::open(as_dyn, smaller, 200).unwrap();

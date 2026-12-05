@@ -146,6 +146,10 @@ pub struct LedgerConfig {
     pub max_nonces: usize,
     /// Most grants with a usage record at once. Default 16384.
     pub max_grants: usize,
+    /// Most nonces remembered at once for invocations under one first grant of
+    /// a chain (the grant the trusted root issued; see
+    /// [`ChargeError::ChainNonceQuota`]). Default 1024.
+    pub max_nonces_per_root_grant: usize,
 }
 
 impl Default for LedgerConfig {
@@ -153,6 +157,7 @@ impl Default for LedgerConfig {
         LedgerConfig {
             max_nonces: 65_536,
             max_grants: 16_384,
+            max_nonces_per_root_grant: 1_024,
         }
     }
 }
@@ -166,6 +171,13 @@ pub enum ChargeError {
     /// Charging would put a grant of the chain over a limit.
     #[error("a limit of the chain would be exceeded")]
     LimitExhausted,
+    /// The first grant of the chain (the one the trusted root issued) already
+    /// has as many live nonces as [`LedgerConfig::max_nonces_per_root_grant`]
+    /// allows. Everything delegated under that grant shares the quota, so a
+    /// holder can only fill the table for its own subtree. The refusal lasts
+    /// until the low-water mark passes some of those nonces.
+    #[error("the chain has used its share of the nonce table")]
+    ChainNonceQuota,
     /// The ledger is at a bound and nothing in it may be evicted yet. Charging
     /// is refused rather than forgetting a nonce or a total that still counts.
     #[error("the ledger is full of records that are still needed")]
@@ -177,6 +189,18 @@ pub enum ChargeError {
 }
 
 type NonceKey = (PublicKey, [u8; 16]);
+
+/// The grant a nonce is counted under when a decision has no grants (never the
+/// case for a decision made by [`crate::verify`]).
+const NO_ROOT_GRANT: GrantId = [0u8; 32];
+
+/// The grant whose quota an invocation counts against: the first of
+/// `Decision::chain_ids`, which lists the chain root first, so this is the
+/// grant issued by the trusted root.
+fn root_grant(decision: &Decision) -> GrantId {
+    decision.chain_ids.first().copied().unwrap_or(NO_ROOT_GRANT)
+}
+
 type TimeKey = (u64, PublicKey, [u8; 16]);
 
 #[derive(Debug, Clone)]
@@ -278,6 +302,10 @@ pub struct NonceRecord {
     /// The invocation's `time`. The nonce is remembered until the ledger's
     /// low-water mark passes it, and not before.
     pub time: u64,
+    /// The first grant of the chain the invocation was made under (the grant
+    /// the trusted root issued). The ledger counts live nonces per first grant
+    /// ([`LedgerConfig::max_nonces_per_root_grant`]).
+    pub root_grant: GrantId,
 }
 
 /// Everything a [`MemoryLedger`] holds about one grant: the totals, the grant's
@@ -342,7 +370,10 @@ pub struct Expired {
 ///    call and the decision's cost and bytes stay within `calls`, `cost`,
 ///    `bytes` and `rate` ([`ChargeError::LimitExhausted`]). Nothing has been
 ///    changed so far.
-/// 5. Checks the bounds ([`ChargeError::LedgerFull`]).
+/// 5. Checks that the first grant of the chain has fewer than
+///    `max_nonces_per_root_grant` live nonces
+///    ([`ChargeError::ChainNonceQuota`]), then the bounds
+///    ([`ChargeError::LedgerFull`]).
 /// 6. Only then records the nonce and charges every grant.
 ///
 /// A grant with no limit is not tracked: [`crate::verify`] does not consult
@@ -350,7 +381,9 @@ pub struct Expired {
 ///
 /// # Bounds and eviction
 ///
-/// Memory is bounded by [`LedgerConfig`]: at most `max_nonces` nonces and
+/// Memory is bounded by [`LedgerConfig`]: at most `max_nonces` nonces (and at
+/// most `max_nonces_per_root_grant` of them under one first grant of a chain,
+/// so that one chain with no `rate` limit cannot fill the table for everyone) and
 /// `max_grants` usage records, and per record at most one counter per second of
 /// the rolling window (60 under a monotone clock), whatever the `rate` limit.
 ///
@@ -387,9 +420,12 @@ pub struct Expired {
 #[derive(Debug, Clone, Default)]
 pub struct MemoryLedger {
     config: LedgerConfig,
-    /// Remembered nonces, each with the `time` of its invocation.
-    nonces: BTreeMap<NonceKey, u64>,
+    /// Remembered nonces, each with the `time` of its invocation and the first
+    /// grant of its chain.
+    nonces: BTreeMap<NonceKey, (u64, GrantId)>,
     times: BTreeSet<TimeKey>,
+    /// Live nonces per first grant. An entry is removed when it reaches zero.
+    root_counts: BTreeMap<GrantId, usize>,
     usage: BTreeMap<GrantId, Usage>,
     /// The low-water mark `W`. Only ever raised.
     floor: u64,
@@ -430,13 +466,43 @@ impl MemoryLedger {
         self.floor = self.floor.max(floor);
     }
 
+    /// Number of live nonces counted under this first grant.
+    pub fn root_grant_nonce_count(&self, root: &GrantId) -> usize {
+        self.root_counts.get(root).copied().unwrap_or(0)
+    }
+
+    fn count_root(&mut self, root: GrantId) {
+        let slot = self.root_counts.entry(root).or_insert(0);
+        *slot = slot.saturating_add(1);
+    }
+
+    fn uncount_root(&mut self, root: GrantId) {
+        let remaining = match self.root_counts.get_mut(&root) {
+            Some(slot) => {
+                *slot = slot.saturating_sub(1);
+                *slot
+            }
+            None => return,
+        };
+        if remaining == 0 {
+            self.root_counts.remove(&root);
+        }
+    }
+
+    /// Drops a nonce and its count.
+    fn forget_nonce(&mut self, key: &NonceKey) {
+        if let Some((_, root)) = self.nonces.remove(key) {
+            self.uncount_root(root);
+        }
+    }
+
     fn evict_nonces(&mut self) {
         while let Some(first) = self.times.iter().next().copied() {
             if first.0 >= self.floor {
                 break;
             }
             self.times.remove(&first);
-            self.nonces.remove(&(first.1, first.2));
+            self.forget_nonce(&(first.1, first.2));
         }
     }
 
@@ -500,6 +566,12 @@ impl MemoryLedger {
             }
         }
 
+        // Per first grant: a holder can delegate to any number of keys, so the
+        // quota is per grant the root issued, not per invoker.
+        let root = root_grant(decision);
+        if self.root_grant_nonce_count(&root) >= self.config.max_nonces_per_root_grant {
+            return Err(ChargeError::ChainNonceQuota);
+        }
         if self.nonces.len() >= self.config.max_nonces {
             return Err(ChargeError::LedgerFull);
         }
@@ -532,6 +604,7 @@ impl MemoryLedger {
                 invoker: decision.invoker,
                 nonce: decision.nonce,
                 time: decision.invocation_time,
+                root_grant: root,
             },
             usage,
         })
@@ -561,7 +634,7 @@ impl MemoryLedger {
                 break;
             }
             self.times.remove(&first);
-            self.nonces.remove(&(first.1, first.2));
+            self.forget_nonce(&(first.1, first.2));
             expired.nonces.push((first.1, first.2));
         }
         expired.grants = self
@@ -580,11 +653,14 @@ impl MemoryLedger {
     /// records expire.
     pub fn restore_nonce(&mut self, record: NonceRecord) {
         let key: NonceKey = (record.invoker, record.nonce);
-        if let Some(old) = self.nonces.insert(key, record.time) {
+        let previous = self.nonces.insert(key, (record.time, record.root_grant));
+        if let Some((old, old_root)) = previous {
             self.times.remove(&(old, record.invoker, record.nonce));
+            self.uncount_root(old_root);
         }
         self.times
             .insert((record.time, record.invoker, record.nonce));
+        self.count_root(record.root_grant);
     }
 
     /// Puts the whole record of a grant back, replacing any record of it:
@@ -740,11 +816,13 @@ mod tests {
             invoker: [7u8; 32],
             nonce: [1u8; 16],
             time: 100,
+            root_grant: [1u8; 32],
         });
         restored.restore_nonce(NonceRecord {
             invoker: [7u8; 32],
             nonce: [2u8; 16],
             time: 130,
+            root_grant: [1u8; 32],
         });
         for now in [130u64, 159, 160, 161, 189, 190, 191] {
             assert_eq!(
@@ -767,6 +845,7 @@ mod tests {
             invoker: [7u8; 32],
             nonce: [1u8; 16],
             time: 300,
+            root_grant: [1u8; 32],
         });
         assert_eq!(restored.nonce_count(), 2);
         assert_eq!(
@@ -843,5 +922,102 @@ mod tests {
         ledger
             .charge(&decision(1, 1, 561, Limits::default()))
             .unwrap();
+    }
+
+    fn quota(max: usize) -> LedgerConfig {
+        LedgerConfig {
+            max_nonces_per_root_grant: max,
+            ..LedgerConfig::default()
+        }
+    }
+
+    /// A decision by `invoker` under the chain `[root, 0x80 + invoker]`.
+    fn chain_decision(root: u8, invoker: u8, nonce: u8, now: u64) -> Decision {
+        let mut d = decision(root, nonce, now, Limits::default());
+        d.chain_ids = vec![[root; 32], [0x80 + invoker; 32]];
+        d.chain_limits = vec![Limits::default(), Limits::default()];
+        d.chain_expiries = vec![now + 1_000, now + 1_000];
+        d.invoker = [invoker; 32];
+        d
+    }
+
+    #[test]
+    fn a_first_grant_at_its_quota_is_refused_and_another_is_not() {
+        let mut ledger = MemoryLedger::with_config(quota(2));
+        ledger.charge(&chain_decision(1, 7, 1, 100)).unwrap();
+        ledger.charge(&chain_decision(1, 7, 2, 100)).unwrap();
+        assert_eq!(
+            ledger.charge(&chain_decision(1, 7, 3, 100)),
+            Err(ChargeError::ChainNonceQuota)
+        );
+        // Nothing was recorded by the refused charge.
+        assert_eq!(ledger.nonce_count(), 2);
+        assert!(!ledger.nonce_seen(&[7u8; 32], &[3u8; 16]));
+        // A replay is still a replay, not a quota refusal.
+        assert_eq!(
+            ledger.charge(&chain_decision(1, 7, 1, 100)),
+            Err(ChargeError::NonceReplayed)
+        );
+        // Another first grant has its own quota.
+        ledger.charge(&chain_decision(2, 7, 4, 100)).unwrap();
+        assert_eq!(ledger.root_grant_nonce_count(&[1u8; 32]), 2);
+        assert_eq!(ledger.root_grant_nonce_count(&[2u8; 32]), 1);
+    }
+
+    #[test]
+    fn invokers_under_one_first_grant_share_its_quota() {
+        let mut ledger = MemoryLedger::with_config(quota(2));
+        ledger.charge(&chain_decision(1, 7, 1, 100)).unwrap();
+        ledger.charge(&chain_decision(1, 8, 1, 100)).unwrap();
+        assert_eq!(
+            ledger.charge(&chain_decision(1, 9, 1, 100)),
+            Err(ChargeError::ChainNonceQuota)
+        );
+    }
+
+    #[test]
+    fn the_count_falls_when_the_mark_passes_the_nonces() {
+        let mut ledger = MemoryLedger::with_config(quota(2));
+        ledger.charge(&chain_decision(1, 7, 1, 100)).unwrap();
+        ledger.charge(&chain_decision(1, 7, 2, 100)).unwrap();
+        assert_eq!(
+            ledger.charge(&chain_decision(1, 7, 3, 160)),
+            Err(ChargeError::ChainNonceQuota)
+        );
+        // The mark (now - 60) passes 100 at 161: both nonces go.
+        ledger.charge(&chain_decision(1, 7, 3, 161)).unwrap();
+        assert_eq!(ledger.root_grant_nonce_count(&[1u8; 32]), 1);
+        assert_eq!(ledger.nonce_count(), 1);
+        // The entry is removed at zero.
+        let dropped = ledger.expire(300, 240);
+        assert_eq!(dropped.nonces.len(), 1);
+        assert_eq!(ledger.root_grant_nonce_count(&[1u8; 32]), 0);
+        assert!(ledger.root_counts.is_empty());
+    }
+
+    #[test]
+    fn the_count_survives_a_restore() {
+        let mut restored = MemoryLedger::with_config(quota(2));
+        for nonce in [1u8, 2] {
+            restored.restore_nonce(NonceRecord {
+                invoker: [7u8; 32],
+                nonce: [nonce; 16],
+                time: 100,
+                root_grant: [1u8; 32],
+            });
+        }
+        // Restoring the same nonce again does not count it twice.
+        restored.restore_nonce(NonceRecord {
+            invoker: [7u8; 32],
+            nonce: [2u8; 16],
+            time: 100,
+            root_grant: [1u8; 32],
+        });
+        assert_eq!(restored.root_grant_nonce_count(&[1u8; 32]), 2);
+        assert_eq!(
+            restored.charge(&chain_decision(1, 7, 3, 100)),
+            Err(ChargeError::ChainNonceQuota)
+        );
+        restored.charge(&chain_decision(2, 7, 3, 100)).unwrap();
     }
 }

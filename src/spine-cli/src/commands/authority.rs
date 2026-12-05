@@ -88,6 +88,26 @@ pub enum AuthorityAction {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Lower the authority ledger's low-water mark to now plus the accepted
+    /// clock skew, when it is ahead of that. For a node whose clock was
+    /// stepped far forward and then corrected: until real time reaches the
+    /// mark, every invocation is refused. Deletes the nonce rows dated below
+    /// the new mark. Run it with the node STOPPED: it opens the ledger store
+    /// named by the node's configuration, and running it against a live node
+    /// is not detected (the store has no lock this command can test), so the
+    /// node's own writes could race it. Prints the old and the new mark, and
+    /// does nothing when the mark is not ahead.
+    ResetFloor {
+        /// The node's configuration file (`spine.toml`): its
+        /// `namespace.records_path` is the ledger store and its
+        /// `authority.skew_secs` is the future-dating the node accepts
+        #[arg(long)]
+        config: PathBuf,
+        /// Confirm that the node is stopped and that invocations dated in the
+        /// next `skew_secs` seconds may be refused as the cost of the reset
+        #[arg(long)]
+        yes_the_node_is_stopped: bool,
+    },
 }
 
 /// What a grant allows. Every grant has an expiry: there is no option for none.
@@ -204,7 +224,38 @@ pub fn run(action: AuthorityAction) -> Result<()> {
             grant_index,
             out,
         } => revoke(&signing_key, &chain_file, grant_index, &out),
+        AuthorityAction::ResetFloor {
+            config,
+            yes_the_node_is_stopped,
+        } => reset_floor(&config, yes_the_node_is_stopped),
     }
+}
+
+fn reset_floor(config: &Path, node_is_stopped: bool) -> Result<()> {
+    ensure!(
+        node_is_stopped,
+        "reset-floor changes the ledger of a node that must not be running; stop the node and \
+         pass --yes-the-node-is-stopped (a running node is not detected)"
+    );
+    let config = spine_core::SpineConfig::from_file(config)?;
+    let done = spine_core::authority_ledger::reset_floor_at_path(
+        &config.namespace.records_path,
+        files::unix_now(),
+        config.authority.skew_secs,
+    )?;
+    println!(
+        "low-water mark: was {} ({} s ahead of now), now {}; {} nonce row(s) deleted, {} kept",
+        done.old_floor,
+        done.old_floor.saturating_sub(files::unix_now()),
+        done.new_floor,
+        done.nonces_removed,
+        done.nonces_kept
+    );
+    println!(
+        "invocations dated before {} are refused. Start the node again.",
+        done.new_floor
+    );
+    Ok(())
 }
 
 fn keygen(out: &Path, public_out: Option<&Path>) -> Result<()> {

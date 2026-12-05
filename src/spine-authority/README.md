@@ -83,7 +83,8 @@ over `spine-authority-feed-digest-v1` and the sorted revocation ids.
   and the limits of every limited grant of the chain first and then records the
   nonce and charges them all, or changes nothing. The rate window is per second
   over the 60 seconds before the decision's `now`. Bounds (`LedgerConfig`):
-  65536 nonces, 16384 grant records. A nonce is stored with the invocation's
+  65536 nonces (at most 1024 under one first grant of a chain, `ChainNonceQuota`),
+  16384 grant records. A nonce is stored with the invocation's
   `time` and forgotten only once the ledger's low-water mark (it only rises:
   `max(mark, now - max invocation age)` at every charge) is above it. Step 9
   refuses an invocation dated below the mark (`InvocationBelowFloor`), so a

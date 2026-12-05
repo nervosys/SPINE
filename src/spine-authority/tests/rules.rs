@@ -356,6 +356,7 @@ fn a_nonce_is_recorded_only_when_every_check_passed() {
     let mut full = MemoryLedger::with_config(LedgerConfig {
         max_nonces: 1,
         max_grants: 16,
+        ..LedgerConfig::default()
     });
     let other = run_at(
         &{
