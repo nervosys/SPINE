@@ -62,7 +62,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use crate::auth::MAX_RECEIPT_BYTES;
 use crate::cbor::{self, CborError};
 use crate::frame::{
-    encode_frame, read_frame, write_frame, CloseCode, Frame, FrameError, FrameType,
+    encode_frame, read_frame, write_frame, CloseCode, Frame, FrameError, FrameType, MAX_BODY_ITEMS,
     PRE_HELLO_MAX_FRAME, VERSION,
 };
 use crate::hello::{negotiate, AuthorityMode, Close, Hello, HelloAck, LocalConfig};
@@ -618,7 +618,15 @@ impl Tracker {
     /// Applies the post-handshake rules to one received frame, without any
     /// I/O: the caller does what the result says.
     fn admit(&mut self, frame: Frame) -> Result<Admit, Fault> {
-        if let Err(e) = cbor::check_deterministic(&frame.body) {
+        // A server bounds the number of data items a received body may hold
+        // (see `MAX_BODY_ITEMS`); a client does not, because a legitimate
+        // response can be larger than any bound the request side needs. Both
+        // refusals take the one path below: `malformed_frame`, connection closed.
+        let max_items = match self.role {
+            Role::Server => MAX_BODY_ITEMS,
+            Role::Client => usize::MAX,
+        };
+        if let Err(e) = cbor::check_deterministic_within(&frame.body, max_items) {
             return Err(Fault::Violation(
                 CloseCode::MalformedFrame,
                 format!("body is not deterministic CBOR: {e}"),
@@ -2146,6 +2154,51 @@ mod tests {
         for (name, bytes, code) in cases {
             assert_server_rejects(name, bytes, code).await;
         }
+    }
+
+    /// A deterministic array of `n` zeros: the header is one item, each zero
+    /// another, so it holds `n + 1` data items.
+    fn array_of_zeros(n: usize) -> Vec<u8> {
+        let mut body = Vec::with_capacity(n + 9);
+        body.push(0x9a);
+        body.extend_from_slice(&(n as u32).to_be_bytes());
+        body.resize(body.len() + n, 0x00);
+        body
+    }
+
+    #[tokio::test]
+    async fn server_closes_on_a_body_over_the_item_bound() {
+        use crate::frame::MAX_BODY_ITEMS;
+        // MAX_BODY_ITEMS zeros plus the array header is one item over.
+        let bytes = enc(FrameType::Request, 1, &array_of_zeros(MAX_BODY_ITEMS));
+        let (mut conn, mut peer) = server_pair(local_cfg(2, &[EXT_A]), hello_of(&[EXT_A])).await;
+        // The frame is larger than the duplex buffer, so write and read at once.
+        let (written, result) = tokio::join!(
+            peer.write_all(&bytes),
+            tokio::time::timeout(LONG, conn.recv())
+        );
+        written.unwrap();
+        let err = result.expect("recv hung").unwrap_err();
+        assert_eq!(err.close_code(), Some(CloseCode::MalformedFrame), "{err:?}");
+        expect_close(&mut peer, CloseCode::MalformedFrame).await;
+        assert!(conn.is_finished());
+    }
+
+    #[tokio::test]
+    async fn server_accepts_a_body_at_the_item_bound() {
+        use crate::frame::MAX_BODY_ITEMS;
+        // The header plus MAX_BODY_ITEMS - 1 zeros is exactly the bound. The
+        // body is not a command, so the admit step passes it on as a request
+        // for the layer above to judge.
+        let bytes = enc(FrameType::Request, 1, &array_of_zeros(MAX_BODY_ITEMS - 1));
+        let (mut conn, mut peer) = server_pair(local_cfg(2, &[EXT_A]), hello_of(&[EXT_A])).await;
+        let (written, result) = tokio::join!(
+            peer.write_all(&bytes),
+            tokio::time::timeout(LONG, conn.recv())
+        );
+        written.unwrap();
+        let frame = result.expect("recv hung").unwrap().expect("a frame");
+        assert_eq!(frame.frame_type, FrameType::Request);
     }
 
     #[tokio::test]

@@ -73,6 +73,10 @@ MIN_MAX_FRAME = 1024
 HEADER_AFTER_LENGTH = 11
 HEADER_LEN = 15
 MAX_DEPTH = 32
+# Most data items a body a server receives may hold (00-wire.md, C.5 rule 7).
+# Every scalar, every array and map header, every map key and every map value
+# is one item. A client does not bound the bodies it receives.
+MAX_BODY_ITEMS = 1_048_576
 MAX_AGENT_LEN = 128
 MAX_EXTENSION_ID_LEN = 128
 U64_MAX = 2**64 - 1
@@ -401,7 +405,14 @@ def _fits(value, fmt):
     return _bits64(struct.unpack(fmt, packed)[0]) == _bits64(value)
 
 
-def _scan(data, pos, depth):
+def _scan(data, pos, depth, budget=None):
+    # `budget` is None (unbounded) or a one-element list holding the number of
+    # items still allowed; the scan fails as soon as it would spend one it
+    # does not have, as spine_cbor::check_deterministic_within does.
+    if budget is not None:
+        if budget[0] == 0:
+            raise Reject("TooManyItems", "more than the allowed number of data items")
+        budget[0] -= 1
     raw, pos = _take(data, pos, 1)
     initial = raw[0]
     major, info = initial >> 5, initial & 0x1F
@@ -432,13 +443,13 @@ def _scan(data, pos, depth):
         previous = None
         for _ in range(n):
             start = pos
-            pos = _scan(data, pos, depth + 1)
+            pos = _scan(data, pos, depth + 1, budget)
             if major == 5:
                 key = data[start:pos]
                 if previous is not None and key <= previous:
                     raise Reject("UnsortedOrDuplicateKey", "key at offset %d" % start)
                 previous = key
-                pos = _scan(data, pos, depth + 1)
+                pos = _scan(data, pos, depth + 1, budget)
         return pos
     if major == 6:
         raise Reject("Tag", "tags are not allowed")
@@ -477,10 +488,13 @@ def _scan(data, pos, depth):
     raise Reject("UnsupportedSimple", "simple value %d" % info)
 
 
-def validate(data):
-    """Raise `Reject` unless `data` is exactly one item satisfying C.5."""
+def validate(data, max_items=None):
+    """Raise `Reject` unless `data` is exactly one item satisfying C.5. With
+    `max_items` (a server passes MAX_BODY_ITEMS for a received body) it also
+    raises `Reject("TooManyItems")` once the item count would pass it. No
+    vector exercises the bound: the smallest body over it is about a megabyte."""
     data = bytes(data)
-    end = _scan(data, 0, 0)
+    end = _scan(data, 0, 0, None if max_items is None else [max_items])
     if end != len(data):
         raise Reject("TrailingBytes", "%d bytes after the item" % (len(data) - end))
 
@@ -531,9 +545,9 @@ def _decode(data, pos):
     return Map(pairs), pos
 
 
-def decode(data):
+def decode(data, max_items=None):
     """Validate, then decode one item to a Python value."""
-    validate(data)
+    validate(data, max_items)
     return _decode(bytes(data), 0)[0]
 
 

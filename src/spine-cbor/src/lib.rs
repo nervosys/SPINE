@@ -75,6 +75,10 @@ pub enum CborError {
     /// Arrays and maps are nested deeper than [`MAX_DEPTH`].
     #[error("nesting is deeper than the limit")]
     DepthExceeded,
+    /// The body holds more data items than the caller allowed (see
+    /// [`check_deterministic_within`]).
+    #[error("body has more data items than the limit")]
+    TooManyItems,
     /// A value could not be encoded.
     #[error("encode error: {0}")]
     Encode(String),
@@ -179,8 +183,12 @@ fn fits_f32(x: f64) -> bool {
     f64::from(x as f32).to_bits() == x.to_bits()
 }
 
-/// Scans one item starting at `*pos`, advancing `*pos` past it.
-fn scan(data: &[u8], pos: &mut usize, depth: usize) -> Result<(), CborError> {
+/// Scans one item starting at `*pos`, advancing `*pos` past it. `budget` is
+/// the number of data items still allowed; every item visited (scalars, array
+/// and map headers, map keys and map values) spends one, and the scan fails
+/// with `TooManyItems` the moment it would spend one it does not have.
+fn scan(data: &[u8], pos: &mut usize, depth: usize, budget: &mut usize) -> Result<(), CborError> {
+    *budget = budget.checked_sub(1).ok_or(CborError::TooManyItems)?;
     let first = take(data, pos, 1)?;
     let initial = first[0];
     let major = initial >> 5;
@@ -217,7 +225,7 @@ fn scan(data: &[u8], pos: &mut usize, depth: usize) -> Result<(), CborError> {
                 return Err(CborError::Truncated);
             }
             for _ in 0..count {
-                scan(data, pos, inner)?;
+                scan(data, pos, inner, budget)?;
             }
             Ok(())
         }
@@ -238,7 +246,7 @@ fn scan(data: &[u8], pos: &mut usize, depth: usize) -> Result<(), CborError> {
             let mut previous: Option<&[u8]> = None;
             for _ in 0..count {
                 let start = *pos;
-                scan(data, pos, inner)?;
+                scan(data, pos, inner, budget)?;
                 let key = data.get(start..*pos).ok_or(CborError::Truncated)?;
                 if let Some(prev) = previous {
                     if key <= prev {
@@ -246,7 +254,7 @@ fn scan(data: &[u8], pos: &mut usize, depth: usize) -> Result<(), CborError> {
                     }
                 }
                 previous = Some(key);
-                scan(data, pos, inner)?;
+                scan(data, pos, inner, budget)?;
             }
             Ok(())
         }
@@ -301,8 +309,19 @@ fn scan(data: &[u8], pos: &mut usize, depth: usize) -> Result<(), CborError> {
 /// spec C.5 (rules 1 to 6). Allocation-free, depth-bounded by [`MAX_DEPTH`],
 /// and free of panics on any input.
 pub fn check_deterministic(bytes: &[u8]) -> Result<(), CborError> {
+    check_deterministic_within(bytes, usize::MAX)
+}
+
+/// [`check_deterministic`] that also fails with [`CborError::TooManyItems`] as
+/// soon as the body would hold more than `max_items` data items. Every item
+/// counts: each integer, string, simple value and float, each array and map
+/// header, and each key and each value inside a map. The bound is on items,
+/// not bytes, because a decoded item can occupy far more memory than its
+/// encoding. Allocation-free and free of panics on any input.
+pub fn check_deterministic_within(bytes: &[u8], max_items: usize) -> Result<(), CborError> {
     let mut pos = 0usize;
-    scan(bytes, &mut pos, 0)?;
+    let mut budget = max_items;
+    scan(bytes, &mut pos, 0, &mut budget)?;
     if pos != bytes.len() {
         return Err(CborError::TrailingBytes);
     }
@@ -1072,5 +1091,52 @@ mod tests {
             let bytes = to_vec(v).unwrap();
             assert_eq!(check_deterministic(&bytes), Ok(()));
         }
+    }
+
+    /// An array of `n` zeros: the header is one item, each element another.
+    fn zeros(n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_head(&mut out, 4, n as u64);
+        out.resize(out.len() + n, 0);
+        out
+    }
+
+    #[test]
+    fn item_bound_counts_the_array_header() {
+        let n = 1000;
+        let body = zeros(n);
+        assert_eq!(check_deterministic_within(&body, n + 1), Ok(()));
+        assert_eq!(
+            check_deterministic_within(&body, n),
+            Err(CborError::TooManyItems)
+        );
+        assert_eq!(check_deterministic(&body), Ok(()));
+        assert_eq!(
+            check_deterministic_within(&body, 0),
+            Err(CborError::TooManyItems)
+        );
+    }
+
+    #[test]
+    fn item_bound_counts_keys_and_values_of_nested_maps() {
+        // {"a": {"b": 1, "c": [2]}}: outer map 1, "a" 1, inner map 1,
+        // "b" 1, 1 1, "c" 1, array 1, 2 1 = 8 items.
+        let v = Value::Map(vec![(
+            Value::Text("a".into()),
+            Value::Map(vec![
+                (Value::Text("b".into()), Value::Integer(1.into())),
+                (
+                    Value::Text("c".into()),
+                    Value::Array(vec![Value::Integer(2.into())]),
+                ),
+            ]),
+        )]);
+        let bytes = to_vec(&v).unwrap();
+        assert_eq!(check_deterministic_within(&bytes, 8), Ok(()));
+        assert_eq!(
+            check_deterministic_within(&bytes, 7),
+            Err(CborError::TooManyItems)
+        );
+        assert_eq!(check_deterministic(&bytes), Ok(()));
     }
 }

@@ -41,6 +41,15 @@ pub const HEADER_AFTER_LENGTH: usize = 11;
 pub const HEADER_LEN: usize = 15;
 /// Default and absolute ceiling for `length`.
 pub const MAX_FRAME: u32 = 16_777_216;
+/// Most CBOR data items a frame body a SERVER receives may hold: every
+/// integer, string, simple value and float, every array and map header, and
+/// every map key and value. The frame limit bounds a body's bytes, but not what
+/// it costs once decoded: a one-byte integer inside a `serde_json::Value` is
+/// about 32 bytes, an empty `String` in a `Vec` is 24 bytes for one encoded
+/// byte. With the 16 MiB frame limit this bounds what a decoded body can
+/// occupy to tens of megabytes where it was hundreds (estimated from type
+/// sizes, not measured). See spec 00-wire.md.
+pub const MAX_BODY_ITEMS: usize = 1_048_576;
 /// Ceiling for `length` before `HELLO` has been processed.
 pub const PRE_HELLO_MAX_FRAME: u32 = 65_536;
 /// Flag bit 0: the body is compressed.
