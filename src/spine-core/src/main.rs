@@ -3380,3 +3380,194 @@ where
     over.send_replace(true);
     while tasks.join_next().await.is_some() {}
 }
+
+// The `research` feature adds fields to `BrowserState` (a cluster node and its
+// proposal maps) that need a running cluster, so these tests build the state
+// of the default build only.
+#[cfg(all(test, not(feature = "research")))]
+mod tests {
+    use super::*;
+
+    /// A state with in-memory storage, no mesh, the default configuration and
+    /// authority mode `off`: every field built as `main` builds it, without
+    /// the research-only fields and without the optional store closures.
+    fn test_state() -> Arc<BrowserState> {
+        let config = SpineConfig::default();
+        let name_backend: Arc<dyn spine_storage::StorageBackend> =
+            Arc::new(spine_storage::InMemoryBackend::new());
+        let names = Arc::new(
+            spine_name::LocalResolver::persistent(unix_now, name_backend.clone())
+                .expect("in-memory name resolver"),
+        );
+        let authority =
+            Arc::new(build_authority(&config, &name_backend).expect("authority mode off"));
+        Arc::new(BrowserState {
+            resources: spine_core::resources::ResourceStore::new(name_backend),
+            sessions: DashMap::new(),
+            session_gate: Default::default(),
+            snapshot_gate: Mutex::new(()),
+            knowledge_base: DashMap::new(),
+            knowledge_budget: spine_core::knowledge::KnowledgeBudget::new(
+                spine_core::knowledge::MAX_KNOWLEDGE_BYTES,
+            ),
+            fetcher: outbound::Fetcher::new(config.outbound.clone()).expect("default outbound"),
+            rate_limits: DashMap::new(),
+            wasm_runtime: Arc::new(WasmRuntime::new().expect("wasm runtime")),
+            execute_permits: Arc::new(tokio::sync::Semaphore::new(EXECUTE_CONCURRENCY)),
+            connections: spine_core::connections::ConnectionBudget::new(
+                config.server.max_connections,
+                config.server.max_connections_per_ip,
+            ),
+            start_time: std::time::Instant::now(),
+            shutting_down: std::sync::atomic::AtomicBool::new(false),
+            persistence_failing: std::sync::atomic::AtomicBool::new(false),
+            shutdown: tokio::sync::watch::channel(false).0,
+            config: config.clone(),
+            names,
+            mesh_names: None,
+            namespace_counters: Arc::new(namespace::NamespaceCounters::default()),
+            authority,
+        })
+    }
+
+    /// The JSON of a success answer; panics on an error or another payload.
+    fn ok_json(answer: Answer) -> serde_json::Value {
+        match answer {
+            Ok(Output::Json(value)) => value,
+            Ok(_) => panic!("expected a JSON answer"),
+            Err(e) => panic!("expected success, got {}: {}", e.code, e.message),
+        }
+    }
+
+    /// The wire code of an error answer; panics on a success.
+    fn err_code(answer: Answer) -> String {
+        match answer {
+            Err(e) => e.code,
+            Ok(_) => panic!("expected an error answer"),
+        }
+    }
+
+    const PAGE: &str = "<html><head><title>Hello</title></head><body><p>hi</p></body></html>";
+
+    /// Gives the session a page, as a navigation would.
+    fn set_page(state: &Arc<BrowserState>, id: &str, html: &str) {
+        state.sessions.get_mut(id).expect("session").current_html = Some(html.to_string());
+    }
+
+    fn is_cached(state: &Arc<BrowserState>, id: &str) -> bool {
+        state.sessions.get(id).expect("session").cached_ur.is_some()
+    }
+
+    #[tokio::test]
+    async fn get_ur_unknown_session_is_not_found() {
+        let state = test_state();
+        let answer = handle_command(&state, "no-such-session", BrowserCommand::GetUR, 1).await;
+        assert_eq!(err_code(answer).as_str(), ERR_SESSION_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn get_ur_without_a_page_is_no_page() {
+        let state = test_state();
+        let lease = state.create_session().expect("session");
+        let answer = handle_command(&state, &lease.id, BrowserCommand::GetUR, 1).await;
+        assert_eq!(err_code(answer).as_str(), ERR_NO_PAGE);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_ur_parses_caches_and_returns_the_permit() {
+        let state = test_state();
+        let lease = state.create_session().expect("session");
+        set_page(&state, &lease.id, PAGE);
+        assert!(!is_cached(&state, &lease.id));
+
+        let answer = handle_command(&state, &lease.id, BrowserCommand::GetUR, 1).await;
+        let json = ok_json(answer);
+        assert_eq!(json["parsed_ur"]["title"], "Hello");
+        assert!(is_cached(&state, &lease.id));
+        assert_eq!(
+            state.execute_permits.available_permits(),
+            EXECUTE_CONCURRENCY
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_ur_answers_from_the_cache_with_no_permit() {
+        let state = test_state();
+        let lease = state.create_session().expect("session");
+        set_page(&state, &lease.id, PAGE);
+        ok_json(handle_command(&state, &lease.id, BrowserCommand::GetUR, 1).await);
+        assert!(is_cached(&state, &lease.id));
+
+        let _held = state
+            .execute_permits
+            .clone()
+            .acquire_many_owned(EXECUTE_CONCURRENCY as u32)
+            .await
+            .expect("permits");
+        // A cache miss would wait EXECUTE_PERMIT_WAIT and then refuse, so a
+        // quicker success shows the cache answered.
+        let answer = tokio::time::timeout(
+            EXECUTE_PERMIT_WAIT / 2,
+            handle_command(&state, &lease.id, BrowserCommand::GetUR, 2),
+        )
+        .await
+        .expect("answered from the cache at once");
+        assert_eq!(ok_json(answer)["parsed_ur"]["title"], "Hello");
+    }
+
+    // Waits the real EXECUTE_PERMIT_WAIT (2 s): tokio's `test-util` feature is
+    // not enabled, so time cannot be paused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_ur_with_no_permit_free_is_overloaded() {
+        let state = test_state();
+        let lease = state.create_session().expect("session");
+        set_page(&state, &lease.id, PAGE);
+
+        let _held = state
+            .execute_permits
+            .clone()
+            .acquire_many_owned(EXECUTE_CONCURRENCY as u32)
+            .await
+            .expect("permits");
+        let answer = handle_command(&state, &lease.id, BrowserCommand::GetUR, 1).await;
+        assert_eq!(err_code(answer).as_str(), ERR_OVERLOADED);
+        assert!(!is_cached(&state, &lease.id));
+    }
+
+    #[tokio::test]
+    async fn get_raw_html_returns_the_page_that_was_set() {
+        let state = test_state();
+        let lease = state.create_session().expect("session");
+        set_page(&state, &lease.id, PAGE);
+        let answer = handle_command(&state, &lease.id, BrowserCommand::GetRawHTML, 1).await;
+        assert_eq!(ok_json(answer)["html"], PAGE);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_binary_over_the_instruction_cap_is_refused_before_a_permit() {
+        let state = test_state();
+        let lease = state.create_session().expect("session");
+        let bin = spine_protocol::SpineBinary {
+            instructions: vec![spine_protocol::Instruction::Pop; spine_wasm::MAX_INSTRUCTIONS + 1],
+            data: Vec::new(),
+            render_start: 0,
+            exported_functions: Default::default(),
+            capabilities: Vec::new(),
+        };
+        // With every permit held, a run that reached the permit wait would
+        // answer `overloaded` after EXECUTE_PERMIT_WAIT instead.
+        let _held = state
+            .execute_permits
+            .clone()
+            .acquire_many_owned(EXECUTE_CONCURRENCY as u32)
+            .await
+            .expect("permits");
+        let answer = tokio::time::timeout(
+            EXECUTE_PERMIT_WAIT / 2,
+            handle_command(&state, &lease.id, BrowserCommand::ExecuteBinary(bin), 1),
+        )
+        .await
+        .expect("refused at once");
+        assert_eq!(err_code(answer).as_str(), ERR_EXECUTION_FAILED);
+    }
+}
