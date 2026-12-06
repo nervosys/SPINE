@@ -5,7 +5,7 @@ use nom::{
     branch::alt,
     bytes::complete::{tag, take_while, take_while1},
     character::complete::{char as nom_char, digit1, multispace0, multispace1},
-    combinator::{map, opt, recognize, value},
+    combinator::{map, opt, peek, recognize, value},
     multi::{many0, separated_list0},
     sequence::preceded,
     IResult, Parser,
@@ -2625,10 +2625,17 @@ fn parse_capability_stmt(input: &str) -> IResult<&str, HlsStatement> {
     Ok((input, HlsStatement::Capability(name.to_string())))
 }
 
+/// What separates a statement keyword from its operand: whitespace, or
+/// nothing when the operand opens with a parenthesis (`return(x)`,
+/// `navigate("u")`).
+fn keyword_gap(input: &str) -> IResult<&str, &str> {
+    alt((multispace1, peek(tag("(")))).parse(input)
+}
+
 fn parse_navigate_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let (input, _) = multispace0(input)?;
     let (input, _) = tag("navigate").parse(input)?;
-    let (input, _) = multispace1(input)?;
+    let (input, _) = keyword_gap(input)?;
     let (input, url) = parse_expr(input)?;
     Ok((input, HlsStatement::Navigate(url)))
 }
@@ -2636,7 +2643,7 @@ fn parse_navigate_stmt(input: &str) -> IResult<&str, HlsStatement> {
 fn parse_search_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let (input, _) = multispace0(input)?;
     let (input, _) = tag("search").parse(input)?;
-    let (input, _) = multispace1(input)?;
+    let (input, _) = keyword_gap(input)?;
     let (input, query) = parse_expr(input)?;
     Ok((input, HlsStatement::Search(query)))
 }
@@ -2644,7 +2651,7 @@ fn parse_search_stmt(input: &str) -> IResult<&str, HlsStatement> {
 fn parse_return_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let (input, _) = multispace0(input)?;
     let (input, _) = tag("return").parse(input)?;
-    let (input, expr) = opt(preceded(multispace1, parse_expr)).parse(input)?;
+    let (input, expr) = opt(preceded(keyword_gap, parse_expr)).parse(input)?;
     Ok((input, HlsStatement::Return(expr)))
 }
 
@@ -2722,8 +2729,21 @@ fn parse_assign_stmt(input: &str) -> IResult<&str, HlsStatement> {
     ))
 }
 
+/// Statement keywords whose operand may begin with `(`. They are tried after
+/// the call statement, so without this `return (a + b) * 2` was read as a call
+/// to a function named `return` followed by input that is not a statement, and
+/// `navigate("u")` as a call to an unknown host function that did nothing.
+const STATEMENT_KEYWORDS: [&str; 4] = ["return", "text", "navigate", "search"];
+
 fn parse_call_stmt(input: &str) -> IResult<&str, HlsStatement> {
+    let start = input;
     let (input, name) = parse_identifier(input)?;
+    if STATEMENT_KEYWORDS.contains(&name) {
+        return Err(nom::Err::Error(nom::error::Error::new(
+            start,
+            nom::error::ErrorKind::Tag,
+        )));
+    }
     let (input, _) = multispace0(input)?;
     let (input, _) = nom_char('(').parse(input)?;
     let _guard = DepthGuard::enter(input)?;
@@ -3007,7 +3027,7 @@ fn parse_while_stmt(input: &str) -> IResult<&str, HlsStatement> {
 fn parse_text_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let (input, _) = multispace0(input)?;
     let (input, _) = tag("text").parse(input)?;
-    let (input, _) = multispace1(input)?;
+    let (input, _) = keyword_gap(input)?;
     let (input, expr) = parse_expr(input)?;
 
     Ok((input, HlsStatement::Text(expr)))
@@ -3480,6 +3500,37 @@ mod tests {
         let src = "fn f(a, b) {\n  return (a + b) * 2\n}\nlet n = f(1, 2)";
         Compiler::type_check(src).unwrap();
         Compiler::compile(src).unwrap();
+    }
+
+    #[test]
+    fn test_a_keyword_before_a_parenthesis_is_not_a_call() {
+        let binary = Compiler::compile("return (1 + 2) * 2").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![num(6.0), Instruction::Return],
+            "return with a parenthesised operand"
+        );
+        for src in [
+            "navigate (\"https://example.org/\")",
+            "navigate(\"https://example.org/\")",
+        ] {
+            let binary = Compiler::compile(src).unwrap();
+            assert!(
+                binary
+                    .instructions
+                    .iter()
+                    .any(|i| matches!(i, Instruction::NavigateFromStack)),
+                "{src}: {:?}",
+                binary.instructions
+            );
+            assert!(
+                !binary
+                    .instructions
+                    .iter()
+                    .any(|i| matches!(i, Instruction::Call { .. })),
+                "{src}"
+            );
+        }
     }
 
     #[test]
