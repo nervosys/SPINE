@@ -221,6 +221,10 @@ jobs:
         run: cargo build --workspace --target ${{ matrix.target }}
 
       - name: Run tests (lib + integration)
+        # The workspace is built above, so the gateway's end-to-end test must
+        # find the daemon binary: with this set, a skip is a failure.
+        env:
+          SPINE_E2E_REQUIRE_DAEMON: "1"
         run: cargo test --workspace --lib --tests --target ${{ matrix.target }}
 
       - name: Run doc tests

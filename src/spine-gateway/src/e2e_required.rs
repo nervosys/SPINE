@@ -126,6 +126,15 @@ fn node_config(origin: u16, metrics: u16) -> String {
     )
 }
 
+/// A skipped test passes, and a pass in a log does not say which. CI's `test`
+/// job builds the daemon first and sets `SPINE_E2E_REQUIRE_DAEMON=1`, so there
+/// a skip is a failure and a pass means the test ran.
+fn must_not_skip(why: &str) {
+    if std::env::var_os("SPINE_E2E_REQUIRE_DAEMON").is_some_and(|v| v == "1") {
+        panic!("SPINE_E2E_REQUIRE_DAEMON=1 and the end-to-end test would skip: {why}");
+    }
+}
+
 /// Starts the daemon, or `None` (after printing why) when it cannot run here.
 async fn start_node() -> Option<Node> {
     let binary = daemon_binary();
@@ -135,6 +144,7 @@ async fn start_node() -> Option<Node> {
              --workspace`) to run the gateway's end-to-end test against a node in mode `required`",
             binary.display()
         );
+        must_not_skip("the spine-core binary is missing");
         return None;
     }
     let dir = std::env::temp_dir().join(format!("spine-gateway-e2e-{}", std::process::id()));
@@ -187,6 +197,7 @@ async fn start_node() -> Option<Node> {
                      and refuses authority.mode = \"required\"",
                     binary.display()
                 );
+                must_not_skip("the spine-core binary is a `research` build");
                 return None;
             }
             panic!("core exited {status}: {log}");
