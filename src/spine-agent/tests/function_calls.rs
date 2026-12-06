@@ -430,3 +430,94 @@ fn the_search_example_renders_the_state_the_top_level_ends_in() {
     assert!(tags.contains(&"Results"), "{tags:?}");
     assert!(!tags.contains(&"Action"), "{tags:?}");
 }
+
+/// `row` has a `return`, so it is a real call each time (a small body without
+/// one is inlined, which would give each copy its own compile-time id and hide
+/// what this tests). The element and the text inside it are compiled once and
+/// defined three times: each definition has its own id, and each text is
+/// attached to the row that was made with it.
+#[test]
+fn an_element_made_by_a_function_called_three_times_has_three_ids() {
+    let result = run("fn row(label) {
+  element Row {
+    text label
+  }
+  return 0
+}
+row(\"a\")
+row(\"b\")
+row(\"c\")
+");
+    assert_eq!(tags(&result), ["Row", "text", "Row", "text", "Row", "text"]);
+    assert_eq!(texts(&result), ["a", "b", "c"]);
+    let mut ids: Vec<u32> = result.elements.iter().map(|e| e.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 6, "every element has its own id");
+    for pair in result.elements.chunks(2) {
+        let (row, text) = (&pair[0], &pair[1]);
+        assert_eq!(row.tag, "Row");
+        assert_eq!(row.parent_id, None);
+        assert_eq!(text.parent_id, Some(row.id));
+    }
+}
+
+#[test]
+fn a_string_state_is_built_with_plus_and_str() {
+    let result = run("state s = \"a\" + str(1) + \"b\"
+fn render() {
+  element Root {
+    text s
+  }
+}
+");
+    assert_eq!(texts(&result), ["a1b"]);
+}
+
+fn chain(n: u32) -> String {
+    format!(
+        "state n = {n}
+state r = \"none\"
+if n > 2 {{
+  r = \"big\"
+}} else if n > 1 {{
+  r = \"mid\"
+}} else {{
+  r = \"small\"
+}}
+fn render() {{
+  element Root {{
+    text r
+  }}
+}}
+"
+    )
+}
+
+#[test]
+fn if_else_if_else_picks_the_middle_branch() {
+    assert_eq!(texts(&run(&chain(3))), ["big"]);
+    assert_eq!(texts(&run(&chain(2))), ["mid"]);
+    assert_eq!(texts(&run(&chain(1))), ["small"]);
+}
+
+/// `s = s + s` in a loop would be terabytes after 40 rounds: the run stops in
+/// the host's size budget.
+#[test]
+fn doubling_a_string_in_a_loop_ends_in_the_size_budget() {
+    let binary = Compiler::compile(
+        "state s = \"a\"
+state i = 0
+while i < 40 {
+  s = s + s
+  i = i + 1
+}
+",
+    )
+    .expect("compiles");
+    let err = WasmRuntime::new()
+        .expect("runtime")
+        .execute(&binary)
+        .expect_err("the loop must not run to the end");
+    assert!(format!("{err:#}").contains("MAX_VALUE_BYTES"), "{err:#}");
+}

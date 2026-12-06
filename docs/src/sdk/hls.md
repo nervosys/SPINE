@@ -38,6 +38,17 @@ let rest = 7 % 3         // 1
 `/` and `%` give null for a zero divisor. There is no conditional expression,
 property access or indexing.
 
+`+` joins two strings and adds two numbers. A string with a number is a type
+error: convert the number with `str(x)`.
+
+```
+state label = "items: " + str(3)    // items: 3
+```
+
+A join that would pass the host's string size limit (64 KiB) stops the run
+with a `MAX_VALUE_BYTES` error, so doubling a string in a loop ends in that
+error rather than in memory.
+
 ### Conditionals
 
 ```
@@ -50,7 +61,22 @@ if score >= 90 {
 }
 ```
 
-`if` is a statement, and `else` is followed by a block: there is no `else if`.
+`if` is a statement. `else` is followed by a block or by `else if`:
+
+```
+if score >= 90 {
+    grade = "A"
+} else if score >= 80 {
+    grade = "B"
+} else {
+    grade = "C"
+}
+```
+
+`else if C { .. }` is the same program as `else { if C { .. } }`. A chain may
+have up to 64 `else if` links; a longer one is a parse error. The links do not
+count against the parser's nesting limit (16), which still bounds blocks nested
+inside one another.
 
 ### Loops
 

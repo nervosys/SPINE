@@ -18,7 +18,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use spine_protocol::{Instruction, SpineBinary};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wasmtime::*;
@@ -126,6 +126,14 @@ pub const MAX_LIVE_BYTES: usize = 1024 * 1024;
 
 /// Maximum number of elements one execution may create.
 pub const MAX_ELEMENTS: usize = 4096;
+
+/// First run-time element id the host hands out when the id a program asked
+/// for is already taken (see [`HostState::issue_element_id`]). It is far above
+/// the compile-time ids of any program the compiler can emit and above the
+/// `len + 1000` ids of top-level text, but that is only to keep the ids easy to
+/// tell apart: uniqueness does not rest on the range, it rests on the
+/// `used_ids` check.
+const FRESH_ELEMENT_ID_BASE: u32 = 1 << 30;
 
 /// Maximum number of events one execution may emit.
 pub const MAX_EVENTS: usize = 4096;
@@ -290,6 +298,24 @@ struct HostState {
     value_stack: Vec<serde_json::Value>,
     variables: HashMap<String, serde_json::Value>,
     element_stack: Vec<u32>,
+    /// Element ids, per run. A `text` or `element` in a function body or a
+    /// loop is compiled once, with one compile-time id, and defined once per
+    /// run of that code. The rule: the first definition made with a
+    /// compile-time id keeps that id as its run-time id (a program that
+    /// defines each element once gets exactly the ids it names); a later
+    /// definition with the same id gets a fresh, unused run-time id, and from
+    /// then on every id-taking host call (`AddChild`, `SetAttribute*`) given
+    /// the compile-time id acts on the most recent definition made with it.
+    /// This maps a compile-time id to the run-time id of that definition.
+    element_ids: HashMap<u32, u32>,
+    /// Every element id in use in this run. A run-time id is never issued
+    /// twice: a requested id that is in here (a repeat, or a compile-time id
+    /// that an earlier fresh id or top-level text id already took) is
+    /// replaced by a fresh one, so ids stay unique whatever the program names.
+    /// At most [`MAX_ELEMENTS`] entries.
+    used_ids: HashSet<u32>,
+    /// Fresh ids probed so far, counted from [`FRESH_ELEMENT_ID_BASE`].
+    fresh_issued: u32,
     /// Block numbers `Return` goes back to, innermost last; at most
     /// [`MAX_CALL_DEPTH`] long.
     return_stack: Vec<i32>,
@@ -427,10 +453,53 @@ impl HostState {
         Ok(())
     }
 
-    /// Set an attribute on the first element with `id`, if there is one.
+    /// The run-time id of the most recent definition made with the
+    /// compile-time id `id`; an id nothing was defined with stands for itself.
+    fn resolve_element_id(&self, id: u32) -> u32 {
+        self.element_ids.get(&id).copied().unwrap_or(id)
+    }
+
+    /// An element id that no element of this run has. `wanted` is returned
+    /// when it is free and this is its first definition (`defined_before`
+    /// false); otherwise the next unused id from [`FRESH_ELEMENT_ID_BASE`]
+    /// up. The `used_ids` check is what makes the result unique: it does not
+    /// matter which ids the program names, which ids top-level text took
+    /// (`len + 1000`), or where the fresh range starts. The probe ends,
+    /// because at most [`MAX_ELEMENTS`] ids are ever in use.
+    fn issue_element_id(&mut self, wanted: u32, defined_before: bool) -> u32 {
+        if !defined_before && !self.used_ids.contains(&wanted) {
+            return wanted;
+        }
+        loop {
+            let candidate = FRESH_ELEMENT_ID_BASE.wrapping_add(self.fresh_issued);
+            self.fresh_issued = self.fresh_issued.wrapping_add(1);
+            if !self.used_ids.contains(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    /// Define an element for the compile-time id `compile_id` (see
+    /// `element_ids` for the rule) and make it the one that id stands for.
+    fn define_element_for(&mut self, compile_id: u32, tag: String) -> Result<()> {
+        let defined_before = self.element_ids.contains_key(&compile_id);
+        let id = self.issue_element_id(compile_id, defined_before);
+        self.add_element(WasmElement {
+            id,
+            tag,
+            attributes: HashMap::new(),
+            parent_id: None,
+        })?;
+        self.element_ids.insert(compile_id, id);
+        Ok(())
+    }
+
+    /// Set an attribute on the element the compile-time id `id` stands for
+    /// (its most recent definition), if there is one.
     fn set_element_attribute(&mut self, id: u32, key: String, val: String) -> Result<()> {
         self.check_str(&key)?;
         self.check_str(&val)?;
+        let id = self.resolve_element_id(id);
         if let Some(i) = self.elements.iter().position(|e| e.id == id) {
             self.charge(RECORD_OVERHEAD + key.len() + val.len())?;
             let key_len = key.len();
@@ -452,6 +521,7 @@ impl HostState {
             cost += RECORD_OVERHEAD + k.len() + v.len();
         }
         self.charge(cost)?;
+        self.used_ids.insert(e.id);
         self.elements.push(e);
         Ok(())
     }
@@ -1827,12 +1897,7 @@ impl WasmRuntime {
                 charge_fuel(&mut caller, HOST_CALL_FUEL)?;
                 let tag = read_guest_string(&mut caller, tag_ptr, tag_len)?;
                 let mut state = host(&caller);
-                state.add_element(WasmElement {
-                    id: id as u32,
-                    tag,
-                    attributes: HashMap::new(),
-                    parent_id: None,
-                })?;
+                state.define_element_for(id as u32, tag)?;
                 state.instruction_count += 1;
                 Ok(())
             },
@@ -1870,8 +1935,12 @@ impl WasmRuntime {
                 let scanned = host(&caller).elements.len() as u64;
                 charge_fuel(&mut caller, scanned)?;
                 let mut state = host(&caller);
-                if let Some(child) = state.elements.iter_mut().find(|e| e.id == child_id as u32) {
-                    child.parent_id = Some(parent_id as u32);
+                // Both ids are compile-time ids: each stands for its most
+                // recent definition (see `HostState::element_ids`).
+                let parent = state.resolve_element_id(parent_id as u32);
+                let child = state.resolve_element_id(child_id as u32);
+                if let Some(el) = state.elements.iter_mut().find(|e| e.id == child) {
+                    el.parent_id = Some(parent);
                 }
                 state.instruction_count += 1;
                 Ok(())
@@ -2112,12 +2181,7 @@ impl WasmRuntime {
                 charge_fuel(&mut caller, HOST_CALL_FUEL)?;
                 let mut state = host(&caller);
                 let tag = state.pop_str().unwrap_or_else(|| "div".to_string());
-                state.add_element(WasmElement {
-                    id: id as u32,
-                    tag,
-                    attributes: HashMap::new(),
-                    parent_id: None,
-                })
+                state.define_element_for(id as u32, tag)
             },
         )?;
 
@@ -2166,7 +2230,10 @@ impl WasmRuntime {
                     .unwrap_or_default();
 
                 // Text elements are special, for now we'll just create a "text" element
-                let id = state.elements.len() as u32 + 1000; // Simple ID generation
+                // `len + 1000` when that is free, else a fresh id; nothing
+                // refers to a text node by id, so it has no compile-time id.
+                let wanted = state.elements.len() as u32 + 1000;
+                let id = state.issue_element_id(wanted, false);
                 state.add_element(WasmElement {
                     id,
                     tag: "text".to_string(),
@@ -3091,6 +3158,193 @@ mod tests {
         let msg =
             err_text(runtime.execute(&doubling_program(40, spine_protocol::ProtocolBinOp::Add)));
         assert!(msg.contains("MAX_VALUE_BYTES"), "got: {msg}");
+    }
+
+    /// The content of the one text node a program made.
+    fn only_text(result: &WasmExecutionResult) -> &str {
+        assert_eq!(result.elements.len(), 1);
+        result.elements[0].attributes["content"].as_str()
+    }
+
+    #[test]
+    fn test_add_joins_two_strings() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![
+            Instruction::Push(serde_json::json!("a")),
+            Instruction::Push(serde_json::json!("b")),
+            Instruction::BinOp(spine_protocol::ProtocolBinOp::Add),
+            Instruction::DefineTextFromStack,
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(only_text(&result), "ab");
+    }
+
+    /// A string and a number have no sum: null, as before strings could be
+    /// added at all. Two numbers still add.
+    #[test]
+    fn test_add_of_a_string_and_a_number_is_null() {
+        let runtime = WasmRuntime::new().unwrap();
+        for (left, right) in [
+            (serde_json::json!("a"), serde_json::json!(1.0)),
+            (serde_json::json!(1.0), serde_json::json!("a")),
+        ] {
+            let binary = empty_binary(vec![
+                Instruction::Push(left),
+                Instruction::Push(right),
+                Instruction::BinOp(spine_protocol::ProtocolBinOp::Add),
+                Instruction::DefineTextFromStack,
+            ]);
+            let result = runtime.execute(&binary).unwrap();
+            assert_eq!(only_text(&result), "null");
+        }
+        let binary = empty_binary(vec![
+            Instruction::Push(serde_json::json!(1.0)),
+            Instruction::Push(serde_json::json!(2.0)),
+            Instruction::BinOp(spine_protocol::ProtocolBinOp::Add),
+            Instruction::DefineTextFromStack,
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(only_text(&result), "3.0");
+    }
+
+    /// `s = "a"; i = 0; while i < 40 { s = s + s; i = i + 1 }`: 40 doublings
+    /// would be terabytes, so the loop ends in the size budget, not in memory.
+    #[test]
+    fn test_string_doubling_in_a_loop_hits_the_size_cap() {
+        use spine_protocol::ProtocolBinOp::{Add, Lt};
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![
+            Instruction::Push(serde_json::json!("a")),
+            Instruction::Store("s".to_string()),
+            Instruction::Push(serde_json::json!(0.0)),
+            Instruction::Store("i".to_string()),
+            Instruction::Load("i".to_string()),
+            Instruction::Push(serde_json::json!(40.0)),
+            Instruction::BinOp(Lt),
+            Instruction::JumpIfNot(17),
+            Instruction::Load("s".to_string()),
+            Instruction::Load("s".to_string()),
+            Instruction::BinOp(Add),
+            Instruction::Store("s".to_string()),
+            Instruction::Load("i".to_string()),
+            Instruction::Push(serde_json::json!(1.0)),
+            Instruction::BinOp(Add),
+            Instruction::Store("i".to_string()),
+            Instruction::Jump(4),
+            event("done"),
+        ]);
+        let msg = err_text(runtime.execute(&binary));
+        assert!(msg.contains("MAX_VALUE_BYTES"), "got: {msg}");
+    }
+
+    /// `i = 0; while i < 2 { element p; element c; add c to p; i = i + 1 }`:
+    /// the same compile-time ids are defined twice. The second `p` and `c` get
+    /// fresh ids, and the second `AddChild` attaches the second `c` to the
+    /// second `p`.
+    #[test]
+    fn test_an_element_defined_twice_gets_two_ids_and_its_own_parent() {
+        use spine_protocol::ProtocolBinOp::{Add, Lt};
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![
+            Instruction::Push(serde_json::json!(0.0)),
+            Instruction::Store("i".to_string()),
+            Instruction::Load("i".to_string()),
+            Instruction::Push(serde_json::json!(2.0)),
+            Instruction::BinOp(Lt),
+            Instruction::JumpIfNot(16),
+            Instruction::DefineElement {
+                id: 1,
+                tag: "p".to_string(),
+            },
+            Instruction::DefineElement {
+                id: 2,
+                tag: "c".to_string(),
+            },
+            Instruction::AddChild {
+                parent_id: 1,
+                child_id: 2,
+            },
+            Instruction::Push(serde_json::json!("x")),
+            Instruction::SetAttributeFromStack {
+                id: 2,
+                key: "k".to_string(),
+            },
+            Instruction::Load("i".to_string()),
+            Instruction::Push(serde_json::json!(1.0)),
+            Instruction::BinOp(Add),
+            Instruction::Store("i".to_string()),
+            Instruction::Jump(2),
+            event("done"),
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        let ids: Vec<u32> = result.elements.iter().map(|e| e.id).collect();
+        assert_eq!(
+            ids,
+            [1, 2, FRESH_ELEMENT_ID_BASE, FRESH_ELEMENT_ID_BASE + 1]
+        );
+        let tags: Vec<&str> = result.elements.iter().map(|e| e.tag.as_str()).collect();
+        assert_eq!(tags, ["p", "c", "p", "c"]);
+        assert_eq!(result.elements[1].parent_id, Some(1));
+        assert_eq!(result.elements[3].parent_id, Some(FRESH_ELEMENT_ID_BASE));
+        // Each attribute went to the definition that was current when it ran.
+        assert_eq!(result.elements[1].attributes["k"], "x");
+        assert_eq!(result.elements[3].attributes["k"], "x");
+        assert!(result.elements[0].attributes.is_empty());
+        assert!(result.elements[2].attributes.is_empty());
+    }
+
+    /// A program that defines each element once gets the ids it names, and a
+    /// top-level text gets `len + 1000`.
+    #[test]
+    fn test_elements_defined_once_keep_their_ids() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![
+            Instruction::DefineElement {
+                id: 1,
+                tag: "a".to_string(),
+            },
+            Instruction::DefineElement {
+                id: 2,
+                tag: "b".to_string(),
+            },
+            Instruction::AddChild {
+                parent_id: 1,
+                child_id: 2,
+            },
+            Instruction::Push(serde_json::json!("t")),
+            Instruction::DefineTextFromStack,
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        let ids: Vec<u32> = result.elements.iter().map(|e| e.id).collect();
+        assert_eq!(ids, [1, 2, 1002]);
+        assert_eq!(result.elements[1].parent_id, Some(1));
+    }
+
+    /// An id the program names that a top-level text already took is not
+    /// handed out twice: the element gets a fresh id.
+    #[test]
+    fn test_a_named_id_taken_by_a_text_node_is_replaced() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![
+            Instruction::Push(serde_json::json!("t")),
+            Instruction::DefineTextFromStack,
+            Instruction::DefineElement {
+                id: 1000,
+                tag: "a".to_string(),
+            },
+            Instruction::DefineElement {
+                id: 7,
+                tag: "b".to_string(),
+            },
+            Instruction::AddChild {
+                parent_id: 1000,
+                child_id: 7,
+            },
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        let ids: Vec<u32> = result.elements.iter().map(|e| e.id).collect();
+        assert_eq!(ids, [1000, FRESH_ELEMENT_ID_BASE, 7]);
+        assert_eq!(result.elements[2].parent_id, Some(FRESH_ELEMENT_ID_BASE));
     }
 
     #[test]

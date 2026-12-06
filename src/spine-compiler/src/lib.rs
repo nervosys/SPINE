@@ -181,6 +181,16 @@ pub const MAX_PARSE_NESTING: usize = 16;
 /// [`MAX_PARSE_NESTING`] for the depth this implies.
 pub const MAX_CHAIN_OPERANDS: usize = 20;
 
+/// Maximum number of `else if` links in one `if` chain. The chain is parsed in
+/// a loop and takes no [`MAX_PARSE_NESTING`] level per link (each block of it
+/// takes one level while it is parsed, as any block does), but the tree it
+/// builds is the nested form `else { if .. { } else { if .. } }`, one `If` per
+/// link, so the passes recurse that many frames deeper: at most
+/// `MAX_ELSE_IF_LINKS` more per `if`, and the nesting limit bounds how many
+/// chains are inside one another. A longer chain is a parse failure, never
+/// silently truncated.
+pub const MAX_ELSE_IF_LINKS: usize = 64;
+
 /// Maximum depth of function-inlining recursion in the optimiser. Beyond it a
 /// call is left as a call.
 pub const MAX_INLINE_DEPTH: usize = 8;
@@ -1184,8 +1194,28 @@ impl Compiler {
                 let lt = Self::infer_expr_type(ctx, left)?;
                 let rt = Self::infer_expr_type(ctx, right)?;
                 match op {
-                    ProtocolBinOp::Add
-                    | ProtocolBinOp::Sub
+                    // `+` is concatenation when both operands are strings
+                    // (the host does the same at run time), and addition when
+                    // both are numbers. A string with a number is an error:
+                    // the host gives null for it, so the program is told to
+                    // convert with `str(x)`. An operand of unknown (`Any`)
+                    // type is accepted as before; two of them stay a number,
+                    // as before, one of them takes the type of the other.
+                    ProtocolBinOp::Add => match (&lt, &rt) {
+                        (HlsType::String, HlsType::String)
+                        | (HlsType::String, HlsType::Any)
+                        | (HlsType::Any, HlsType::String) => Ok(HlsType::String),
+                        (HlsType::String, HlsType::Number) | (HlsType::Number, HlsType::String) => {
+                            Err(anyhow::anyhow!(
+                                "`+` cannot add a string and a number; convert the number with str(x)"
+                            ))
+                        }
+                        (HlsType::Number | HlsType::Any, HlsType::Number | HlsType::Any) => {
+                            Ok(HlsType::Number)
+                        }
+                        _ => Err(anyhow::anyhow!("Arithmetic operators require numbers")),
+                    },
+                    ProtocolBinOp::Sub
                     | ProtocolBinOp::Mul
                     | ProtocolBinOp::Div
                     | ProtocolBinOp::Mod => {
@@ -2040,6 +2070,16 @@ impl Compiler {
                     (HlsExpr::NumberLit(a), ProtocolBinOp::Add, HlsExpr::NumberLit(b)) => {
                         HlsExpr::NumberLit(a + b)
                     }
+                    // Two string literals join into one. This cannot make
+                    // the program bigger: the new literal has exactly the
+                    // bytes of the two it replaces, and those are already
+                    // in the tree (counted by the source limit, or by the
+                    // inliner's node budget when they were copied in), so
+                    // folding never grows what the later passes hold. The
+                    // host applies its own size cap to a pushed value.
+                    (HlsExpr::StringLit(a), ProtocolBinOp::Add, HlsExpr::StringLit(b)) => {
+                        HlsExpr::StringLit(format!("{}{}", a, b))
+                    }
                     (HlsExpr::NumberLit(a), ProtocolBinOp::Sub, HlsExpr::NumberLit(b)) => {
                         HlsExpr::NumberLit(a - b)
                     }
@@ -2538,7 +2578,7 @@ fn parse_source(source: &str) -> Result<Vec<HlsStatement>, String> {
             let offset = source.len() - e.input.len();
             if e.code == nom::error::ErrorKind::TooLarge {
                 Err(format!(
-                    "Parse error at byte {}: nesting or operator chain exceeds limit",
+                    "Parse error at byte {}: nesting, operator chain or else-if chain exceeds limit",
                     offset
                 ))
             } else {
@@ -2856,27 +2896,85 @@ fn parse_state_stmt(input: &str) -> IResult<&str, HlsStatement> {
     ))
 }
 
+/// `{ statements }`. Takes one nesting level while the statements are parsed;
+/// the level is given back at the closing brace.
+fn parse_block(input: &str) -> IResult<&str, Vec<HlsStatement>> {
+    let (input, _) = nom_char('{').parse(input)?;
+    let _guard = DepthGuard::enter(input)?;
+    let (input, body) = many0(preceded(multispace0, parse_statement)).parse(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, _) = nom_char('}').parse(input)?;
+    Ok((input, body))
+}
+
+/// `if COND { .. }` followed by any number of `else if COND { .. }` and an
+/// optional `else { .. }`:
+///
+/// ```text
+/// if_stmt = "if" cond block { "else" "if" cond block } [ "else" block ]
+/// ```
+///
+/// `else if C { B } rest` is sugar for `else { if C { B } rest }`: the tree
+/// is the nested one, built from the end of the chain, so the AST and the
+/// code are exactly those of the hand-nested form. The chain is read in a
+/// loop, not by recursion, and each block takes a nesting level only while it
+/// is parsed, so a chain does not use up [`MAX_PARSE_NESTING`] per link; it is
+/// bounded by [`MAX_ELSE_IF_LINKS`] instead. An `else` that is not followed by
+/// a block or an `else if` is left alone, as it was before `else if`.
 fn parse_if_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let (input, _) = multispace0(input)?;
     let (input, _) = tag("if").parse(input)?;
     let (input, _) = multispace1(input)?;
     let (input, condition) = parse_expr(input)?;
     let (input, _) = multispace0(input)?;
-    let (input, _) = nom_char('{').parse(input)?;
-    let _guard = DepthGuard::enter(input)?;
-    let (input, then_branch) = many0(preceded(multispace0, parse_statement)).parse(input)?;
-    let (input, _) = multispace0(input)?;
-    let (input, _) = nom_char('}').parse(input)?;
+    let (mut input, then_branch) = parse_block(input)?;
 
-    // Optional else branch
-    let (input, else_branch) = opt(preceded(
-        (multispace0, tag("else"), multispace0, nom_char('{')),
-        terminated(
-            many0(preceded(multispace0, parse_statement)),
-            preceded(multispace0, nom_char('}')),
-        ),
-    ))
-    .parse(input)?;
+    let mut links: Vec<(HlsExpr, Vec<HlsStatement>)> = Vec::new();
+    let mut final_else: Option<Vec<HlsStatement>> = None;
+    loop {
+        let keyword: IResult<&str, &str> = preceded(multispace0, tag("else")).parse(input);
+        let after_else = match keyword {
+            Ok((rest, _)) => rest,
+            Err(nom::Err::Error(_)) => break,
+            Err(e) => return Err(e),
+        };
+        match parse_else_if_link(after_else) {
+            Ok((rest, link)) => {
+                if links.len() >= MAX_ELSE_IF_LINKS {
+                    return Err(nom::Err::Failure(nom::error::Error::new(
+                        after_else,
+                        nom::error::ErrorKind::TooLarge,
+                    )));
+                }
+                links.push(link);
+                input = rest;
+                continue;
+            }
+            Err(nom::Err::Error(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let plain: IResult<&str, Vec<HlsStatement>> =
+            preceded(multispace0, parse_block).parse(after_else);
+        match plain {
+            Ok((rest, block)) => {
+                final_else = Some(block);
+                input = rest;
+            }
+            Err(nom::Err::Error(_)) => {}
+            Err(e) => return Err(e),
+        }
+        break;
+    }
+
+    // Build the nested form from the last link back to the first.
+    let mut else_branch = final_else;
+    while let Some((cond, body)) = links.pop() {
+        else_branch = Some(vec![HlsStatement::If {
+            condition: cond,
+            then_branch: body,
+            else_branch,
+        }]);
+    }
 
     Ok((
         input,
@@ -2886,6 +2984,17 @@ fn parse_if_stmt(input: &str) -> IResult<&str, HlsStatement> {
             else_branch,
         },
     ))
+}
+
+/// What follows `else` in `else if COND { .. }`: the condition and the block.
+fn parse_else_if_link(input: &str) -> IResult<&str, (HlsExpr, Vec<HlsStatement>)> {
+    let (input, _) = multispace1(input)?;
+    let (input, _) = tag("if").parse(input)?;
+    let (input, _) = multispace1(input)?;
+    let (input, condition) = parse_expr(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, body) = parse_block(input)?;
+    Ok((input, (condition, body)))
 }
 
 fn parse_for_stmt(input: &str) -> IResult<&str, HlsStatement> {
@@ -4314,5 +4423,156 @@ mod tests {
             .instructions
             .iter()
             .any(|i| matches!(i, Instruction::CallTarget(_))));
+    }
+
+    // ---- else if ------------------------------------------------------------
+
+    fn print_calls(binary: &SpineBinary) -> usize {
+        binary
+            .instructions
+            .iter()
+            .filter(|i| matches!(i, Instruction::Call { name, .. } if name == "print"))
+            .count()
+    }
+
+    /// `else if` is sugar: the program has the instructions of the nested form.
+    #[test]
+    fn test_else_if_is_the_nested_form() {
+        let flat = "state a = true\nstate b = false\n\
+            if a { print(1) } else if b { print(2) } else { print(3) }";
+        let nested = "state a = true\nstate b = false\n\
+            if a { print(1) } else { if b { print(2) } else { print(3) } }";
+        let flat = Compiler::compile(flat).unwrap();
+        let nested = Compiler::compile(nested).unwrap();
+        assert_eq!(flat.instructions, nested.instructions);
+        assert_eq!(print_calls(&flat), 3);
+        // Without a final `else` too, and with line breaks between the parts.
+        let flat =
+            "state a = true\nstate b = false\nif a {\n  print(1)\n}\nelse if b {\n  print(2)\n}";
+        let nested =
+            "state a = true\nstate b = false\nif a { print(1) } else { if b { print(2) } }";
+        assert_eq!(
+            Compiler::compile(flat).unwrap().instructions,
+            Compiler::compile(nested).unwrap().instructions
+        );
+    }
+
+    fn else_if_chain(links: usize) -> String {
+        let mut source = String::from("state a = true\nif a { print(0) }");
+        for i in 1..=links {
+            source.push_str(&format!(" else if a {{ print({i}) }}"));
+        }
+        source.push_str(" else { print(99) }");
+        source
+    }
+
+    /// A chain of 40 links is far past `MAX_PARSE_NESTING`: the links do not
+    /// take a nesting level each.
+    #[test]
+    fn test_a_long_else_if_chain_compiles() {
+        assert!(40 > MAX_PARSE_NESTING);
+        let binary = Compiler::compile(&else_if_chain(40)).unwrap();
+        // The first `if`, 40 links and the last `else`.
+        assert_eq!(print_calls(&binary), 42);
+        assert!(Compiler::compile(&else_if_chain(MAX_ELSE_IF_LINKS)).is_ok());
+    }
+
+    #[test]
+    fn test_an_else_if_chain_over_the_cap_is_refused() {
+        assert_limit_error(&else_if_chain(MAX_ELSE_IF_LINKS + 1));
+    }
+
+    /// Real nesting is still bounded.
+    #[test]
+    fn test_nested_ifs_are_still_bounded() {
+        let n = 1_000;
+        let source = format!("state a = true\n{}{}", "if a {".repeat(n), "}".repeat(n));
+        assert_limit_error(&source);
+    }
+
+    #[test]
+    fn test_else_if_in_an_element_body() {
+        let flat = "state a = true\nstate b = false\nelement Root {\n\
+            if a { text \"x\" } else if b { text \"y\" } else { text \"z\" }\n}";
+        let nested = "state a = true\nstate b = false\nelement Root {\n\
+            if a { text \"x\" } else { if b { text \"y\" } else { text \"z\" } }\n}";
+        let flat = Compiler::compile(flat).unwrap();
+        let nested = Compiler::compile(nested).unwrap();
+        assert_eq!(flat.instructions, nested.instructions);
+        let texts = flat
+            .instructions
+            .iter()
+            .filter(|i| matches!(i, Instruction::DefineElementFromStack { .. }))
+            .count();
+        assert_eq!(texts, 3);
+    }
+
+    /// An `else` that is not a block or an `else if` is still not a statement.
+    #[test]
+    fn test_a_malformed_else_is_still_refused() {
+        assert!(Compiler::compile("state a = true\nif a { print(1) } else print(2)").is_err());
+        assert!(Compiler::compile("state a = true\nif a { print(1) } else if a print(2)").is_err());
+        assert!(
+            Compiler::compile("state a = true\nif a { print(1) } elseif a { print(2) }").is_err()
+        );
+    }
+
+    // ---- string + ------------------------------------------------------------
+
+    #[test]
+    fn test_two_string_literals_fold() {
+        let binary = Compiler::compile("let x = \"a\" + \"b\"").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![push_str("ab"), Instruction::Store("x".to_string())]
+        );
+        let binary = Compiler::compile("let x = \"a\" + \"b\" + \"c\"").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![push_str("abc"), Instruction::Store("x".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_string_plus_number_is_a_type_error() {
+        for source in [
+            "let x = \"a\" + 1",
+            "let x = 1 + \"a\"",
+            "let n = 1\nlet x = \"a\" + n",
+        ] {
+            let err = Compiler::compile(source).expect_err(source);
+            assert!(err.to_string().contains("str"), "{source}: {err}");
+        }
+        // `str(x)` is the way, and numbers still add.
+        assert!(Compiler::compile("let x = \"a\" + str(1)").is_ok());
+        assert!(Compiler::compile("let x = 1 + 2").is_ok());
+        // Other operators still want numbers.
+        assert!(Compiler::compile("let x = \"a\" - \"b\"").is_err());
+    }
+
+    #[test]
+    fn test_variables_concatenate() {
+        let binary = Compiler::compile("let a = \"x\"\nlet b = \"y\"\nlet c = a + b").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                push_str("x"),
+                Instruction::Store("a".to_string()),
+                push_str("y"),
+                Instruction::Store("b".to_string()),
+                Instruction::Load("a".to_string()),
+                Instruction::Load("b".to_string()),
+                Instruction::BinOp(ProtocolBinOp::Add),
+                Instruction::Store("c".to_string()),
+            ]
+        );
+    }
+
+    /// An operand of unknown type is accepted, as before.
+    #[test]
+    fn test_unknown_operands_of_plus_are_accepted() {
+        assert!(Compiler::compile("fn f(p) {\n  let q = p + \"x\"\n}").is_ok());
+        assert!(Compiler::compile("fn f(p) {\n  let q = p + 1\n}").is_ok());
+        assert!(Compiler::compile("fn f(p, r) {\n  let q = p + r\n}").is_ok());
     }
 }
