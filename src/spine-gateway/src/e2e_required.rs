@@ -40,13 +40,23 @@ const DEADLINE: Duration = Duration::from_secs(120);
 /// `spine-node.key` as 64 hex characters, as `agent_web.rs` writes it.
 const NODE_SEED: u8 = 9;
 
-/// Where the daemon binary should be: next to the directory `deps` that holds
-/// this test executable.
+/// Where the daemon binary is: in the profile directory above this test
+/// executable. How far above depends on cargo's layout (`debug/deps/`, or
+/// `debug/build/<package>/<hash>/out/`), so each ancestor is tried; the first
+/// that holds the binary wins. When none does, the path in the nearest
+/// ancestor is returned and the caller reports it as missing.
 fn daemon_binary() -> PathBuf {
+    let name = format!("spine-core{}", std::env::consts::EXE_SUFFIX);
     let exe = std::env::current_exe().expect("the path of the test executable");
-    let deps = exe.parent().expect("the directory of the test executable");
-    let profile = deps.parent().unwrap_or(deps);
-    profile.join(format!("spine-core{}", std::env::consts::EXE_SUFFIX))
+    let mut fallback = None;
+    for dir in exe.ancestors().skip(1).take(6) {
+        let candidate = dir.join(&name);
+        if candidate.is_file() {
+            return candidate;
+        }
+        fallback.get_or_insert(candidate);
+    }
+    fallback.expect("the test executable has a parent directory")
 }
 
 /// A running daemon. Killed, reaped and its directory removed on drop, so a
