@@ -1,0 +1,432 @@
+//! HLS programs, compiled by `spine-compiler` and run by `spine-wasm`: calls
+//! carry their arguments and their result, and `render` runs after the top
+//! level. The two crates are tested apart elsewhere, with hand-built
+//! instruction lists on one side and instruction vectors on the other; these
+//! tests are the join.
+//!
+//! What a run exposes is the `elements` of the result. A `text` node inside an
+//! element has that element as its `parent_id`; one outside every element has
+//! none. A number is shown as the JSON text of an `f64`, which is `5.0`, so
+//! the tests parse it (the built-in `str` prints it as `5`).
+
+use spine_compiler::Compiler;
+use spine_wasm::{WasmExecutionResult, WasmRuntime};
+
+fn run(source: &str) -> WasmExecutionResult {
+    let binary = Compiler::compile(source).unwrap_or_else(|e| panic!("does not compile: {e}"));
+    WasmRuntime::new()
+        .expect("runtime")
+        .execute(&binary)
+        .unwrap_or_else(|e| panic!("does not run: {e:#}"))
+}
+
+fn tags(result: &WasmExecutionResult) -> Vec<&str> {
+    result.elements.iter().map(|e| e.tag.as_str()).collect()
+}
+
+/// The content of each `text` node, in the order they were made.
+fn texts(result: &WasmExecutionResult) -> Vec<&str> {
+    result
+        .elements
+        .iter()
+        .filter(|e| e.tag == "text")
+        .map(|e| e.attributes["content"].as_str())
+        .collect()
+}
+
+fn numbers(result: &WasmExecutionResult) -> Vec<f64> {
+    texts(result)
+        .iter()
+        .map(|t| {
+            t.parse::<f64>()
+                .unwrap_or_else(|_| panic!("{t:?} is not a number"))
+        })
+        .collect()
+}
+
+#[test]
+fn a_function_with_a_parameter_changes_state_and_render_shows_it() {
+    let result = run("state n = 0
+fn inc(by) {
+  n = n + by
+}
+inc(2)
+inc(3)
+fn render() {
+  element Root {
+    text n
+  }
+}
+");
+    assert_eq!(tags(&result), ["Root", "text"]);
+    assert_eq!(numbers(&result), [5.0]);
+}
+
+#[test]
+fn render_runs_after_the_top_level_even_when_it_is_defined_first() {
+    let result = run("state n = 1
+fn render() {
+  element Root {
+    text n
+  }
+}
+n = 2
+");
+    assert_eq!(numbers(&result), [2.0]);
+}
+
+#[test]
+fn a_program_without_render_makes_only_what_the_top_level_makes() {
+    let result = run("state n = 4
+fn unused() {
+  element Never {}
+}
+element Root {
+  text n
+}
+");
+    assert_eq!(tags(&result), ["Root", "text"]);
+    assert_eq!(numbers(&result), [4.0]);
+}
+
+#[test]
+fn a_call_expression_gives_the_result_and_a_call_statement_leaves_nothing() {
+    // `scale` has a `return` and three statements, so the optimiser leaves
+    // both calls as calls.
+    let result = run("state out = 0
+fn scale(x, factor) {
+  let scaled = x * factor
+  let ignored = 0
+  return scaled
+}
+out = scale(6, 7)
+scale(1, 1)
+fn render() {
+  element Root {
+    text out
+  }
+}
+");
+    assert_eq!(numbers(&result), [42.0]);
+}
+
+#[test]
+fn arguments_are_given_to_the_parameters_in_order() {
+    let result = run("state out = 0
+fn minus(a, b) {
+  let d = a - b
+  let ignored = 0
+  return d
+}
+out = minus(10, 4)
+fn render() {
+  element Root {
+    text out
+  }
+}
+");
+    assert_eq!(numbers(&result), [6.0]);
+}
+
+#[test]
+fn a_call_before_the_definition_runs() {
+    let result = run("state out = 0
+out = later(5)
+fn later(x) {
+  let y = x + 1
+  return y
+}
+fn render() {
+  element Root {
+    text out
+  }
+}
+");
+    assert_eq!(numbers(&result), [6.0]);
+}
+
+#[test]
+fn a_function_without_return_gives_null() {
+    let result = run("state out = 1
+fn nothing() {
+  let a = 1
+}
+out = nothing()
+fn render() {
+  element Root {
+    text out
+  }
+}
+");
+    assert_eq!(texts(&result), ["null"]);
+}
+
+fn branch(n: u32) -> String {
+    format!(
+        "state n = {n}
+state r = \"none\"
+if n > 2 {{
+  r = \"big\"
+}} else {{
+  r = \"small\"
+}}
+fn render() {{
+  element Root {{
+    text r
+  }}
+}}
+"
+    )
+}
+
+#[test]
+fn if_else_runs_one_branch() {
+    assert_eq!(texts(&run(&branch(3))), ["big"]);
+    assert_eq!(texts(&run(&branch(1))), ["small"]);
+}
+
+#[test]
+fn a_while_loop_counts_to_five() {
+    let result = run("state i = 0
+while i < 5 {
+  i = i + 1
+}
+fn render() {
+  element Root {
+    text i
+  }
+}
+");
+    assert_eq!(numbers(&result), [5.0]);
+}
+
+#[test]
+fn a_recursive_function_terminates() {
+    let result = run("state n = 5
+state calls = 0
+fn countdown() {
+  if n > 0 {
+    n = n - 1
+    calls = calls + 1
+    countdown()
+  }
+}
+countdown()
+fn render() {
+  element Root {
+    text calls
+    text n
+  }
+}
+");
+    assert_eq!(numbers(&result), [5.0, 0.0]);
+}
+
+/// Variables are global and a parameter is a variable: a recursive call
+/// overwrites the parameter of the call that made it. `f` has four
+/// statements, so it is not inlined (an inlined call substitutes the
+/// argument, which does not show this). With scopes the last `seen = k` would
+/// be the outermost call's, `seen = 2`; here every `k` read after a call
+/// returns is the innermost one, 0. This test records the limit; it is not a
+/// promise. If parameters ever get scopes, the right answer is 2.
+#[test]
+fn recursion_overwrites_the_parameters_of_the_caller() {
+    let result = run("state seen = 99
+fn f(k) {
+  if k > 0 {
+    f(k - 1)
+  }
+  seen = k
+  let pad_a = 0
+  let pad_b = 0
+}
+f(2)
+fn render() {
+  element Root {
+    text seen
+  }
+}
+");
+    assert_eq!(numbers(&result), [0.0]);
+}
+
+/// Every program in `examples/hls` that is not kept invalid on purpose
+/// (`example_programs.rs` lists them) runs to its end.
+#[test]
+fn the_example_programs_execute() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hls");
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .expect("examples/hls")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "hls"))
+        .filter(|path| !path.to_string_lossy().ends_with("_invalid.hls"))
+        .collect();
+    names.sort();
+    assert!(names.len() >= 11, "found {names:?}");
+    let runtime = WasmRuntime::new().expect("runtime");
+    for path in names {
+        let source = std::fs::read_to_string(&path).expect("read");
+        let binary = Compiler::compile(&source)
+            .unwrap_or_else(|e| panic!("{} does not compile: {e}", path.display()));
+        runtime
+            .execute(&binary)
+            .unwrap_or_else(|e| panic!("{} does not run: {e:#}", path.display()));
+    }
+}
+
+/// The program rendered: one `text` of `expr` inside `Root`, after `setup`.
+fn show(setup: &str, expr: &str) -> WasmExecutionResult {
+    run(&format!(
+        "{setup}
+fn render() {{
+  element Root {{
+    text {expr}
+  }}
+}}
+"
+    ))
+}
+
+fn compile_error(source: &str) -> String {
+    Compiler::compile(source)
+        .err()
+        .unwrap_or_else(|| panic!("should not compile: {source}"))
+        .to_string()
+}
+
+#[test]
+fn str_and_len_count_characters_and_print_whole_numbers() {
+    let result = show("state s = str(len(\"héllo\"))", "s");
+    assert_eq!(texts(&result), ["5"]);
+}
+
+#[test]
+fn list_and_len() {
+    let result = show("state n = len([10, 20, 30])\nstate s = str(n)", "s");
+    assert_eq!(texts(&result), ["3"]);
+    let result = show("", "str([\"x\", 2])");
+    assert_eq!(texts(&result), ["[\"x\",2.0]"]);
+}
+
+#[test]
+fn an_object_keeps_its_pairs_and_num_parses_text() {
+    let result = show(
+        "state o = object(\"a\", 1, \"b\", \"two\")\nstate n = len(o)\nstate t = str(o)",
+        "t",
+    );
+    assert_eq!(texts(&result), ["{\"a\":1.0,\"b\":\"two\"}"]);
+    let result = show("state n = num(\"41.5\") + 1", "str(n)");
+    assert_eq!(texts(&result), ["42.5"]);
+    let result = show("state n = num(\"abc\")", "n");
+    assert_eq!(texts(&result), ["null"]);
+}
+
+#[test]
+fn two_thousand_print_statements_do_not_hit_the_stack_cap() {
+    let result = run("state i = 0
+while i < 2000 {
+  print(\"x\")
+  i = i + 1
+}
+fn render() {
+  element Root {
+    text i
+  }
+}
+");
+    assert_eq!(numbers(&result), [2000.0]);
+}
+
+#[test]
+fn a_text_node_belongs_to_the_element_that_holds_it() {
+    let result = run("element Root {
+  text \"hi\"
+}
+");
+    assert_eq!(tags(&result), ["Root", "text"]);
+    assert_eq!(result.elements[0].parent_id, None);
+    assert_eq!(result.elements[1].parent_id, Some(result.elements[0].id));
+    assert_eq!(texts(&result), ["hi"]);
+}
+
+#[test]
+fn text_nodes_attach_to_the_innermost_element_and_a_top_level_one_to_none() {
+    let result = run("text \"free\"
+element Outer {
+  element Inner {
+    text \"in\"
+  }
+  text \"out\"
+}
+");
+    assert_eq!(tags(&result), ["text", "Outer", "Inner", "text", "text"]);
+    let outer = result.elements[1].id;
+    let inner = result.elements[2].id;
+    assert_eq!(result.elements[0].parent_id, None);
+    assert_eq!(result.elements[2].parent_id, Some(outer));
+    assert_eq!(result.elements[3].parent_id, Some(inner));
+    assert_eq!(result.elements[4].parent_id, Some(outer));
+    assert_eq!(texts(&result), ["free", "in", "out"]);
+}
+
+#[test]
+fn modulo_folded_and_at_run_time() {
+    // Both operands are literals: folded by the compiler, no `Mod` is left.
+    let source = "element Root {\n  text 7 % 3\n}\n";
+    let binary = Compiler::compile(source).expect("compiles");
+    assert!(!format!("{:?}", binary.instructions).contains("Mod"));
+    assert_eq!(numbers(&run(source)), [1.0]);
+
+    // Through state variables: the backend computes it.
+    let result = show("state a = 7\nstate b = 3\nstate r = a % b", "r");
+    assert_eq!(numbers(&result), [1.0]);
+    let binary = Compiler::compile("state a = 7\nstate b = 3\nstate r = a % b").unwrap();
+    assert!(format!("{:?}", binary.instructions).contains("Mod"));
+}
+
+#[test]
+fn a_zero_divisor_gives_null_folded_or_not() {
+    for expr in ["7 % 0", "7 / 0"] {
+        assert_eq!(texts(&show("", expr)), ["null"], "{expr}");
+    }
+    for op in ["%", "/"] {
+        let result = show(&format!("state z = 0\nstate r = 7 {op} z"), "r");
+        assert_eq!(texts(&result), ["null"], "{op}");
+    }
+}
+
+#[test]
+fn a_for_over_a_list_that_is_not_a_literal_does_not_compile() {
+    let msg = compile_error("let xs = [1, 2]\nfor x in xs {\n  element e {}\n}\n");
+    assert!(msg.contains("not a literal is not supported"), "{msg}");
+    let msg = compile_error("element Root {\n  for x in len(\"ab\") {\n    text x\n  }\n}\n");
+    assert!(msg.contains("is not supported"), "{msg}");
+    // A literal list still unrolls.
+    let result = run("for x in [1, 2] {\n  element e {}\n}\n");
+    assert_eq!(tags(&result), ["e", "e"]);
+}
+
+#[test]
+fn ternary_property_and_index_do_not_parse() {
+    // The grammar has no syntax for them, so they never reach the compiler
+    // (which also refuses them if built by hand: a unit test there).
+    for source in [
+        "let x = true ? 1 : 2",
+        "let xs = [1]\nlet y = xs[0]",
+        "let o = object(\"p\", 1)\nlet y = o.p",
+    ] {
+        compile_error(source);
+    }
+}
+
+/// `render` of the autonomous-search example reads `step`, which the top
+/// level sets after the definition: it shows the final state.
+#[test]
+fn the_search_example_renders_the_state_the_top_level_ends_in() {
+    let source = include_str!("../examples/hls/agent_autonomous_search_navigate.hls");
+    let result = run(source);
+    let tags = tags(&result);
+    assert!(tags.contains(&"Dashboard"), "{tags:?}");
+    assert!(tags.contains(&"Results"), "{tags:?}");
+    assert!(!tags.contains(&"Action"), "{tags:?}");
+}

@@ -1,0 +1,20 @@
+state counter = 0
+let title = "Reactive Counter"
+
+counter = counter + 1
+
+element App {
+    element Header {
+        text title
+    }
+    element CounterDisplay {
+        text "Current Count"
+        text counter
+    }
+    element Controls {
+        element Button {
+            attribute id "increment-btn"
+            text "Increment"
+        }
+    }
+}

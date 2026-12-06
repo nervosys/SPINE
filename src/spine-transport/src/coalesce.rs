@@ -287,7 +287,7 @@ impl CoalescedBatch {
         }
 
         // Compress using zstd
-        let compressed = zstd::encode_all(buffer.as_ref(), 3).ok();
+        let compressed = crate::zstd_compress(&buffer, 3).ok();
 
         if let Some(compressed_data) = compressed {
             if compressed_data.len() < self.total_bytes {
@@ -317,8 +317,27 @@ impl CoalescedBatch {
         }
 
         // Decompress
-        let decompressed = zstd::decode_all(frame.payload.as_ref())
-            .map_err(|e| TransportError::Compression(e.to_string()))?;
+        // Bounded: a small batch frame must not expand without limit.
+        let decompressed = {
+            use std::io::Read;
+            let limit = crate::MAX_DECOMPRESSED_FRAME_SIZE;
+            let mut decoder = zstd::stream::read::Decoder::new(&frame.payload[..])
+                .map_err(|e| TransportError::Compression(e.to_string()))?;
+            decoder
+                .window_log_max(crate::ZSTD_WINDOW_LOG_MAX)
+                .map_err(|e| TransportError::Compression(e.to_string()))?;
+            let mut out = Vec::new();
+            decoder
+                .take(limit as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(|e| TransportError::Compression(e.to_string()))?;
+            if out.len() > limit {
+                return Err(TransportError::Compression(format!(
+                    "decompressed batch exceeds limit of {limit} bytes"
+                )));
+            }
+            out
+        };
 
         // Parse frames
         let mut frames = Vec::new();
@@ -593,6 +612,28 @@ mod tests {
         assert!(batch.compressed);
         assert!(batch.compressed_bytes.unwrap() < total_bytes);
         assert!(batch.compression_ratio() > 1.0);
+
+        // Round trip through the bounded decoder.
+        let frames = CoalescedBatch::decompress(&batch.frames[0]).unwrap();
+        assert_eq!(frames.len(), 10);
+    }
+
+    #[test]
+    fn test_batch_decompress_rejects_large_zstd_window() {
+        use std::io::Write;
+
+        let data = vec![0u8; 4096];
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        encoder.window_log(24).unwrap();
+        encoder.write_all(&data).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut frame = Frame::new(Bytes::from(compressed));
+        frame.header.flags |= FrameFlags::COMPRESSED | FrameFlags::BATCHED;
+        assert!(matches!(
+            CoalescedBatch::decompress(&frame),
+            Err(TransportError::Compression(_))
+        ));
     }
 
     #[test]

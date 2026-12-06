@@ -1,0 +1,34 @@
+// Autonomous navigation: the program asks for a search and a navigation as
+// top-level statements, and describes its progress in `render`.
+capability network
+
+state step = "start"
+state query = "SPINE Browser engine"
+
+fn render() {
+    element Dashboard {
+        element Status {
+            text "Current step"
+            text step
+        }
+        if step == "start" {
+            element Action {
+                text "Search for the query below"
+                text query
+            }
+        } else {
+            element Results {
+                text "Search broadcast to cluster."
+                element Link {
+                    attribute href "https://github.com/nervosys/SPINE"
+                    text "View Source"
+                }
+            }
+        }
+    }
+}
+
+search query
+step = "searching"
+navigate "https://github.com/nervosys/SPINE"
+step = "navigating"
