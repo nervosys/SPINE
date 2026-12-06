@@ -100,6 +100,16 @@ pub const MAX_INSTRUCTIONS: usize = spine_protocol::MAX_PROGRAM_INSTRUCTIONS;
 /// Maximum depth of the host value stack.
 pub const MAX_STACK_DEPTH: usize = 1024;
 
+/// Maximum depth of the call stack of `CallTarget`: a call that would be the
+/// 257th nested one stops the run with a `MAX_CALL_DEPTH` error. Provisional.
+pub const MAX_CALL_DEPTH: usize = 256;
+
+/// Maximum number of basic blocks of a program with control flow. Each block
+/// is one more nested `block` in the generated function, and how deep a nest
+/// `wat` and wasmtime accept has not been measured, so the limit is a guess
+/// that is kept low on purpose. Provisional: raise it once it is measured.
+pub const MAX_BASIC_BLOCKS: usize = 4_096;
+
 /// Maximum size, in estimated bytes, of one host value (a string's
 /// length, or the recursive sum for an array or object). Also bounds a
 /// string produced by `Concat` or `Add`.
@@ -202,6 +212,31 @@ fn value_size(v: &serde_json::Value, depth: usize) -> Option<usize> {
     }
 }
 
+/// Whether a value counts as true when a program branches on it
+/// (`JumpIf`, `JumpIfNot`). The one definition: false are JSON `false`,
+/// `null`, the number `0` and the empty string; every other value is true,
+/// including an empty array or object. An empty stack is false too (see
+/// `HostState::pop_truthy`).
+pub fn is_truthy(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => true,
+    }
+}
+
+/// How two JSON numbers compare, or `None` when either is not a number.
+fn number_order(left: &serde_json::Value, right: &serde_json::Value) -> Option<std::cmp::Ordering> {
+    match (left, right) {
+        (serde_json::Value::Number(l), serde_json::Value::Number(r)) => {
+            l.as_f64()?.partial_cmp(&r.as_f64()?)
+        }
+        _ => None,
+    }
+}
+
 /// Bytes in one wasm linear-memory page.
 const WASM_PAGE_BYTES: usize = 65_536;
 
@@ -255,6 +290,9 @@ struct HostState {
     value_stack: Vec<serde_json::Value>,
     variables: HashMap<String, serde_json::Value>,
     element_stack: Vec<u32>,
+    /// Block numbers `Return` goes back to, innermost last; at most
+    /// [`MAX_CALL_DEPTH`] long.
+    return_stack: Vec<i32>,
 
     /// Estimated bytes of live host values, checked against
     /// [`MAX_LIVE_BYTES`].
@@ -340,6 +378,30 @@ impl HostState {
         let v = self.value_stack.pop()?;
         self.release(value_size(&v, 0).unwrap_or(0));
         Some(v)
+    }
+
+    /// Pop the top value and say whether it is true ([`is_truthy`]); an empty
+    /// stack is false.
+    fn pop_truthy(&mut self) -> bool {
+        self.pop_val().is_some_and(|v| is_truthy(&v))
+    }
+
+    /// Remember where a `Return` goes, refusing a call nested past
+    /// [`MAX_CALL_DEPTH`].
+    fn push_return(&mut self, block: i32) -> Result<()> {
+        if self.return_stack.len() >= MAX_CALL_DEPTH {
+            return Err(self.violate(
+                "MAX_CALL_DEPTH",
+                format!("calls nested deeper than {MAX_CALL_DEPTH}"),
+            ));
+        }
+        self.return_stack.push(block);
+        Ok(())
+    }
+
+    /// Where a `Return` goes, or -1 when there is no caller.
+    fn pop_return(&mut self) -> i32 {
+        self.return_stack.pop().unwrap_or(-1)
     }
 
     /// Pop a value and take it as a string if it is one.
@@ -476,13 +538,14 @@ fn epoch_ticks(deadline: Duration) -> u64 {
 /// build) draw on the same budget, so total work is bounded by fuel.
 ///
 /// This is also where the wall-clock deadline is enforced between loop
-/// headers: every host function calls it first, and the generated guest is
-/// one straight-line function that does its work only through host calls, so
-/// a check here sees every step the program takes. wasmtime's epoch
-/// interruption (see [`EPOCH_TICK`]) covers the rest: it checks at function
-/// entry and loop headers, so it stops a loop that makes no host call, which
-/// the generated guest does not contain but a bug in the compiler could let
-/// in. A straight-line stretch between two host calls is checked by neither.
+/// headers: every host function calls it first, and the generated guest does
+/// its work only through host calls, so a check here sees every step that has
+/// an effect. A program with a jump runs in a `$dispatch` loop, which can
+/// repeat without a host call (`Jump(0)`); wasmtime's epoch interruption (see
+/// [`EPOCH_TICK`]) covers that: it checks at function entry and at the
+/// `$dispatch` loop header, which every jump goes through, and fuel is spent
+/// by each trip round the loop. A straight-line stretch between two host
+/// calls is checked by neither.
 fn charge_fuel(caller: &mut Caller<'_, StoreData>, units: u64) -> Result<()> {
     let past = caller
         .data()
@@ -541,6 +604,123 @@ fn read_guest_string(caller: &mut Caller<'_, StoreData>, ptr: i32, len: i32) -> 
 // HLB TO WAT COMPILER
 // =============================================================================
 
+/// How a program with control flow is cut into basic blocks.
+///
+/// A leader (the first instruction of a block) is instruction 0, every jump or
+/// call target, and every instruction after a jump, a conditional jump, a
+/// `CallTarget` or a `Return`. A target equal to the number of instructions is
+/// the end of the program, not a block.
+struct ControlPlan {
+    /// Number of instructions of the program.
+    len: usize,
+    /// `leader[i]`: instruction `i` starts a block (`len + 1` entries).
+    leader: Vec<bool>,
+    /// `block_of[i]`: number of the block that instruction `i` is in, or for
+    /// `i == len` the number of blocks, which `$pc` takes to leave the loop.
+    block_of: Vec<usize>,
+    /// Number of blocks.
+    blocks: usize,
+}
+
+impl ControlPlan {
+    /// The plan for `instructions`, or `None` for a program with no jump,
+    /// call or return. Refuses a target past the end of the program and a
+    /// program of more than [`MAX_BASIC_BLOCKS`] blocks.
+    fn new(instructions: &[Instruction]) -> Result<Option<Self>> {
+        let len = instructions.len();
+        let mut leader = vec![false; len + 1];
+        let mut has_control = false;
+        for (index, instruction) in instructions.iter().enumerate() {
+            match instruction {
+                Instruction::Jump(target)
+                | Instruction::JumpIf(target)
+                | Instruction::JumpIfNot(target)
+                | Instruction::CallTarget(target) => {
+                    // A target is a number the sender chose: it is checked
+                    // before it is used to index anything.
+                    if *target > len {
+                        anyhow::bail!(
+                            "instruction {} jumps to {}, past the end of the program ({} instructions)",
+                            index,
+                            target,
+                            len
+                        );
+                    }
+                    leader[*target] = true;
+                    leader[index + 1] = true;
+                    has_control = true;
+                }
+                Instruction::Return => {
+                    leader[index + 1] = true;
+                    has_control = true;
+                }
+                _ => {}
+            }
+        }
+        if !has_control {
+            return Ok(None);
+        }
+        leader[0] = true;
+
+        let mut block_of = vec![0usize; len + 1];
+        let mut blocks = 0usize;
+        for (index, is_leader) in leader.iter().enumerate().take(len) {
+            if *is_leader {
+                blocks += 1;
+            }
+            block_of[index] = blocks - 1;
+        }
+        block_of[len] = blocks;
+        if blocks > MAX_BASIC_BLOCKS {
+            anyhow::bail!(
+                "program has {} basic blocks, exceeds MAX_BASIC_BLOCKS ({})",
+                blocks,
+                MAX_BASIC_BLOCKS
+            );
+        }
+        Ok(Some(Self {
+            len,
+            leader,
+            block_of,
+            blocks,
+        }))
+    }
+
+    /// WAT that continues at instruction `target` (at most `len`).
+    fn goto(&self, target: usize) -> String {
+        if target >= self.len {
+            "(br $exit)".to_string()
+        } else {
+            format!(
+                "(local.set $pc (i32.const {})) (br $dispatch)",
+                self.block_of[target]
+            )
+        }
+    }
+
+    /// The local, the `$exit` block, the `$dispatch` loop, one nested `block`
+    /// per basic block, and the `br_table` on `$pc` at the innermost.
+    ///
+    /// The code of block `k` is written after the `end` of `$blk{k}`, so a
+    /// `br` to `$blk{k}` lands on the start of block `k`, and a block that
+    /// does not branch falls through into the next. A `$pc` past the last
+    /// block (the number of blocks) takes the default label and leaves.
+    fn write_prologue(&self, wat: &mut String) {
+        wat.push_str("    (local $pc i32)\n");
+        wat.push_str("    block $exit\n");
+        wat.push_str("    loop $dispatch\n");
+        for block in (0..self.blocks).rev() {
+            wat.push_str(&format!("    block $blk{}\n", block));
+        }
+        wat.push_str("    local.get $pc\n");
+        wat.push_str("    br_table");
+        for block in 0..self.blocks {
+            wat.push_str(&format!(" $blk{}", block));
+        }
+        wat.push_str(" $exit\n");
+    }
+}
+
 /// Compiles HLB instructions to WebAssembly Text format
 pub struct HlbToWatCompiler;
 
@@ -548,7 +728,14 @@ impl HlbToWatCompiler {
     /// Compile HLB binary to WAT (WebAssembly Text).
     ///
     /// Refuses a program of more than [`MAX_INSTRUCTIONS`] instructions,
-    /// or one whose string data does not fit [`MAX_STRING_DATA_BYTES`].
+    /// or one whose string data does not fit [`MAX_STRING_DATA_BYTES`], a
+    /// jump or call target past the end of the program, and a program of more
+    /// than [`MAX_BASIC_BLOCKS`] basic blocks.
+    ///
+    /// A program with a `Jump`, `JumpIf`, `JumpIfNot`, `CallTarget` or `Return`
+    /// is compiled to a `$dispatch` loop over its basic blocks (see
+    /// `ControlPlan`); a target equal to the number of instructions ends the
+    /// program. `Call` (a built-in by name) is a host call, not control flow.
     ///
     /// No string of the program is written into the text outside a data
     /// segment, where `escape_wat_string` escapes it. A comment that carried
@@ -597,7 +784,14 @@ impl HlbToWatCompiler {
         wat.push_str("  (import \"env\" \"bin_op\" (func $bin_op (param i32)))\n");
         wat.push_str("  (import \"env\" \"unary_op\" (func $unary_op (param i32)))\n");
         wat.push_str("  (import \"env\" \"call_func\" (func $call_func (param i32 i32 i32)))\n");
-        wat.push_str("  (import \"env\" \"call_target\" (func $call_target (param i32)))\n");
+
+        // Control flow. `pop_truthy` takes the top of the host value stack as
+        // a condition; `push_return` / `pop_return` are the call stack of
+        // `CallTarget` / `Return`, kept by the host so that its depth is
+        // bounded by `MAX_CALL_DEPTH` and the guest has no state to corrupt.
+        wat.push_str("  (import \"env\" \"pop_truthy\" (func $pop_truthy (result i32)))\n");
+        wat.push_str("  (import \"env\" \"push_return\" (func $push_return (param i32)))\n");
+        wat.push_str("  (import \"env\" \"pop_return\" (func $pop_return (result i32)))\n");
 
         // New stack-based DOM host functions
         wat.push_str("  (import \"env\" \"define_element_from_stack\" (func $define_element_from_stack (param i32)))\n");
@@ -807,8 +1001,20 @@ impl HlbToWatCompiler {
         wat.push_str("  ;; Main HLB execution function\n");
         wat.push_str("  (func (export \"execute\") (result i32)\n");
 
+        // A program with a jump, a call or a return is run by a program-counter
+        // dispatch loop; one without is the straight-line body it always was.
+        let plan = ControlPlan::new(&binary.instructions)?;
+        if let Some(plan) = &plan {
+            plan.write_prologue(&mut wat);
+        }
+
         // Generate instructions
-        for instruction in &binary.instructions {
+        for (index, instruction) in binary.instructions.iter().enumerate() {
+            // The first instruction of a basic block follows the `end` of the
+            // `block` that a `br_table` arm leaves.
+            if plan.as_ref().is_some_and(|p| p.leader[index]) {
+                wat.push_str("    end\n");
+            }
             match instruction {
                 Instruction::DefineElement { id, tag } => {
                     let (offset, len) = string_offsets
@@ -964,16 +1170,25 @@ impl HlbToWatCompiler {
                     ));
                 }
                 Instruction::Jump(target) => {
-                    // This is tricky in WAT without labels.
-                    // For now, we'll just emit a comment.
-                    // Real jump support requires a more complex WAT structure (block/loop).
+                    let plan = plan.as_ref().context("jump without a control-flow plan")?;
                     wat.push_str(&format!("    ;; Jump to {}\n", target));
+                    wat.push_str(&format!("    {}\n", plan.goto(*target)));
                 }
                 Instruction::JumpIf(target) => {
+                    let plan = plan.as_ref().context("jump without a control-flow plan")?;
                     wat.push_str(&format!("    ;; JumpIf to {}\n", target));
+                    wat.push_str(&format!(
+                        "    (if (call $pop_truthy) (then {}))\n",
+                        plan.goto(*target)
+                    ));
                 }
                 Instruction::JumpIfNot(target) => {
+                    let plan = plan.as_ref().context("jump without a control-flow plan")?;
                     wat.push_str(&format!("    ;; JumpIfNot to {}\n", target));
+                    wat.push_str(&format!(
+                        "    (if (i32.eqz (call $pop_truthy)) (then {}))\n",
+                        plan.goto(*target)
+                    ));
                 }
                 Instruction::Call { name, num_args } => {
                     let (offset, len) = string_offsets
@@ -985,10 +1200,26 @@ impl HlbToWatCompiler {
                     ));
                 }
                 Instruction::CallTarget(target) => {
-                    wat.push_str(&format!("    (call $call_target (i32.const {}))\n", target));
+                    let plan = plan.as_ref().context("call without a control-flow plan")?;
+                    wat.push_str(&format!("    ;; CallTarget {}\n", target));
+                    if *target < plan.len {
+                        // Return to the block after this instruction (the
+                        // number of blocks, which leaves the loop, if none).
+                        wat.push_str(&format!(
+                            "    (call $push_return (i32.const {}))\n",
+                            plan.block_of[index + 1]
+                        ));
+                    }
+                    wat.push_str(&format!("    {}\n", plan.goto(*target)));
                 }
                 Instruction::Return => {
-                    wat.push_str("    return\n");
+                    // To the caller; with no caller, the end of the program.
+                    wat.push_str("    ;; Return\n");
+                    wat.push_str("    (local.set $pc (call $pop_return))\n");
+                    wat.push_str(
+                        "    (if (i32.lt_s (local.get $pc) (i32.const 0)) (then (br $exit)))\n",
+                    );
+                    wat.push_str("    (br $dispatch)\n");
                 }
 
                 // --- Stack-based DOM Operations ---
@@ -1089,6 +1320,12 @@ impl HlbToWatCompiler {
             }
         }
 
+        if plan.is_some() {
+            // The last block falls out of the loop, and `$exit` ends the program.
+            wat.push_str("    end ;; $dispatch\n");
+            wat.push_str("    end ;; $exit\n");
+        }
+
         // Return number of instructions executed
         wat.push_str(&format!("    (i32.const {})\n", binary.instructions.len()));
         wat.push_str("  )\n");
@@ -1171,10 +1408,10 @@ impl WasmRuntime {
         // {id}/execute. consume_fuel is the wasmtime-recommended way to
         // bound an untrusted program's CPU. Epoch interruption adds the
         // wall-clock deadline for code that loops without a host call:
-        // wasmtime checks the epoch at function entry and loop headers. The
-        // generated guest is a single loop-free function that works through
-        // host calls, so there the deadline is checked in `charge_fuel`
-        // (see `DEFAULT_EXECUTION_DEADLINE`); the epoch is the second line.
+        // wasmtime checks the epoch at function entry and loop headers. A
+        // program with a jump loops in the `$dispatch` loop, so the epoch is
+        // what stops `Jump(0)`; a loop that makes host calls is also stopped
+        // by the check in `charge_fuel` (see `DEFAULT_EXECUTION_DEADLINE`).
         config.consume_fuel(true);
         config.epoch_interruption(true);
 
@@ -1584,6 +1821,19 @@ impl WasmRuntime {
                             _ => serde_json::Value::Null,
                         }
                     }
+                    // Lt, Le, Gt, Ge: numbers only; anything else is false.
+                    7 => serde_json::Value::Bool(
+                        number_order(&left, &right).is_some_and(|o| o.is_lt()),
+                    ),
+                    8 => serde_json::Value::Bool(
+                        number_order(&left, &right).is_some_and(|o| o.is_le()),
+                    ),
+                    9 => serde_json::Value::Bool(
+                        number_order(&left, &right).is_some_and(|o| o.is_gt()),
+                    ),
+                    10 => serde_json::Value::Bool(
+                        number_order(&left, &right).is_some_and(|o| o.is_ge()),
+                    ),
                     5 => {
                         // Eq
                         serde_json::Value::Bool(left == right)
@@ -1961,13 +2211,35 @@ impl WasmRuntime {
             },
         )?;
 
-        // call_target(target: i32)
+        // pop_truthy() -> i32: the condition of JumpIf / JumpIfNot
         linker.func_wrap(
             "env",
-            "call_target",
-            |mut caller: Caller<'_, StoreData>, _target: i32| -> Result<()> {
-                // Internal calls not yet supported in WASM runtime
-                charge_fuel(&mut caller, HOST_CALL_FUEL)
+            "pop_truthy",
+            |mut caller: Caller<'_, StoreData>| -> Result<i32> {
+                charge_fuel(&mut caller, HOST_CALL_FUEL)?;
+                let truthy = host(&caller).pop_truthy();
+                Ok(i32::from(truthy))
+            },
+        )?;
+
+        // push_return(block: i32): a CallTarget
+        linker.func_wrap(
+            "env",
+            "push_return",
+            |mut caller: Caller<'_, StoreData>, block: i32| -> Result<()> {
+                charge_fuel(&mut caller, HOST_CALL_FUEL)?;
+                host(&caller).push_return(block)
+            },
+        )?;
+
+        // pop_return() -> i32: a Return; -1 when there is no caller
+        linker.func_wrap(
+            "env",
+            "pop_return",
+            |mut caller: Caller<'_, StoreData>| -> Result<i32> {
+                charge_fuel(&mut caller, HOST_CALL_FUEL)?;
+                let block = host(&caller).pop_return();
+                Ok(block)
             },
         )?;
 
@@ -2946,6 +3218,239 @@ mod tests {
         let result = runtime.execute(&binary).unwrap();
         assert_eq!(result.elements.len(), 1);
         assert_eq!(result.actions.len(), 1);
+    }
+
+    // --- Control flow: Jump, JumpIf, JumpIfNot, CallTarget, Return ------
+
+    fn event(name: &str) -> Instruction {
+        Instruction::EmitEvent {
+            name: name.to_string(),
+            payload: serde_json::json!(null),
+        }
+    }
+
+    fn event_names(result: &WasmExecutionResult) -> Vec<&str> {
+        result.events.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    /// `if cond { "then" } else { "else" }` then `"after"`, laid out as the
+    /// HLS compiler lays it out: `cond; JumpIf(then); else; Jump(end); then`.
+    fn if_program(cond: bool) -> SpineBinary {
+        empty_binary(vec![
+            Instruction::Push(serde_json::json!(cond)),
+            Instruction::JumpIf(4),
+            event("else"),
+            Instruction::Jump(5),
+            event("then"),
+            event("after"),
+        ])
+    }
+
+    #[test]
+    fn test_if_true_runs_only_the_then_branch() {
+        let runtime = WasmRuntime::new().unwrap();
+        let result = runtime.execute(&if_program(true)).unwrap();
+        assert_eq!(event_names(&result), ["then", "after"]);
+    }
+
+    #[test]
+    fn test_if_false_runs_only_the_else_branch() {
+        let runtime = WasmRuntime::new().unwrap();
+        let result = runtime.execute(&if_program(false)).unwrap();
+        assert_eq!(event_names(&result), ["else", "after"]);
+    }
+
+    #[test]
+    fn test_jump_if_on_an_empty_stack_is_false() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![Instruction::JumpIf(2), event("fell"), event("after")]);
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(event_names(&result), ["fell", "after"]);
+    }
+
+    #[test]
+    fn test_truthiness() {
+        use serde_json::json;
+        for v in [json!(false), json!(null), json!(0), json!(0.0), json!("")] {
+            assert!(!is_truthy(&v), "{v} is false");
+        }
+        for v in [
+            json!(true),
+            json!(1),
+            json!(-2.5),
+            json!("a"),
+            json!("false"),
+            json!([]),
+            json!({}),
+        ] {
+            assert!(is_truthy(&v), "{v} is true");
+        }
+    }
+
+    /// `while i < 5 { "tick"; i = i + 1 }` then `"done"`, as the HLS compiler
+    /// lays it out: `start: cond; JumpIfNot(end); body; Jump(start)`.
+    #[test]
+    fn test_while_runs_its_body_five_times() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![
+            Instruction::Push(serde_json::json!(0.0)),
+            Instruction::Store("i".to_string()),
+            Instruction::Load("i".to_string()),
+            Instruction::Push(serde_json::json!(5.0)),
+            Instruction::BinOp(spine_protocol::ProtocolBinOp::Lt),
+            Instruction::JumpIfNot(12),
+            event("tick"),
+            Instruction::Load("i".to_string()),
+            Instruction::Push(serde_json::json!(1.0)),
+            Instruction::BinOp(spine_protocol::ProtocolBinOp::Add),
+            Instruction::Store("i".to_string()),
+            Instruction::Jump(2),
+            event("done"),
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(
+            event_names(&result),
+            ["tick", "tick", "tick", "tick", "tick", "done"]
+        );
+    }
+
+    /// `fn f() { "body" }`, `f()`, `"mid"`, `f()`, `"end"`: the definition is
+    /// `Jump(over); body; Return`, a call is `CallTarget(start)`.
+    #[test]
+    fn test_function_runs_at_each_call_and_not_at_its_definition() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![
+            Instruction::Jump(3),
+            event("body"),
+            Instruction::Return,
+            Instruction::CallTarget(1),
+            event("mid"),
+            Instruction::CallTarget(1),
+            event("end"),
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(event_names(&result), ["body", "mid", "body", "end"]);
+    }
+
+    #[test]
+    fn test_nested_calls_return_to_their_own_callers() {
+        let runtime = WasmRuntime::new().unwrap();
+        // fn g() { "g" }; fn f() { "f_in"; g(); "f_out" }; f(); "main_after"
+        let binary = empty_binary(vec![
+            Instruction::Jump(7),
+            event("f_in"),
+            Instruction::CallTarget(5),
+            event("f_out"),
+            Instruction::Return,
+            event("g"),
+            Instruction::Return,
+            Instruction::CallTarget(1),
+            event("main_after"),
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(event_names(&result), ["f_in", "g", "f_out", "main_after"]);
+    }
+
+    #[test]
+    fn test_return_at_top_level_ends_the_program() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![event("a"), Instruction::Return, event("b")]);
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(event_names(&result), ["a"]);
+    }
+
+    #[test]
+    fn test_a_jump_to_the_end_of_the_program_exits() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![event("a"), Instruction::Jump(2)]);
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(event_names(&result), ["a"]);
+    }
+
+    #[test]
+    fn test_infinite_loop_without_a_host_call_runs_out_of_fuel() {
+        let runtime = WasmRuntime::with_fuel(1_000_000).unwrap();
+        let started = Instant::now();
+        let msg = err_text(runtime.execute(&empty_binary(vec![Instruction::Jump(0)])));
+        assert!(started.elapsed() < Duration::from_secs(5), "took too long");
+        assert!(msg.to_lowercase().contains("fuel"), "got: {msg}");
+    }
+
+    #[test]
+    fn test_infinite_loop_with_host_calls_stops_at_the_deadline() {
+        let runtime = WasmRuntime::new()
+            .unwrap()
+            .with_deadline(Duration::from_millis(200));
+        let started = Instant::now();
+        let binary = empty_binary(vec![
+            Instruction::Push(serde_json::json!(1)),
+            Instruction::Pop,
+            Instruction::Jump(0),
+        ]);
+        let msg = err_text(runtime.execute(&binary));
+        assert!(started.elapsed() < Duration::from_secs(5), "took too long");
+        assert!(msg.contains("host budget exceeded: deadline"), "got: {msg}");
+    }
+
+    #[test]
+    fn test_unbounded_recursion_hits_the_call_depth_cap() {
+        let runtime = WasmRuntime::new().unwrap();
+        let msg = err_text(runtime.execute(&empty_binary(vec![Instruction::CallTarget(0)])));
+        assert!(msg.contains("MAX_CALL_DEPTH"), "got: {msg}");
+    }
+
+    #[test]
+    fn test_a_target_past_the_end_is_refused_when_compiling() {
+        for binary in [
+            empty_binary(vec![Instruction::Jump(2)]),
+            empty_binary(vec![
+                Instruction::Push(serde_json::json!(true)),
+                Instruction::JumpIf(3),
+            ]),
+            empty_binary(vec![Instruction::JumpIfNot(9)]),
+            empty_binary(vec![Instruction::CallTarget(2)]),
+        ] {
+            let err = HlbToWatCompiler::compile(&binary).expect_err("target past the end");
+            assert!(format!("{err:#}").contains("past the end"), "got: {err:#}");
+            assert!(WasmRuntime::new().unwrap().execute(&binary).is_err());
+        }
+    }
+
+    /// `blocks` basic blocks: `Jump(1); Jump(2); ...; "end"`.
+    fn jump_chain(blocks: usize) -> SpineBinary {
+        let mut instructions: Vec<Instruction> =
+            (0..blocks - 1).map(|i| Instruction::Jump(i + 1)).collect();
+        instructions.push(event("end"));
+        empty_binary(instructions)
+    }
+
+    /// This is the test that shows whether a function with this many nested
+    /// `block`s is accepted by the `wat` parser and by wasmtime.
+    #[test]
+    fn test_a_program_of_max_basic_blocks_compiles_and_runs() {
+        let runtime = WasmRuntime::new().unwrap();
+        let result = runtime.execute(&jump_chain(MAX_BASIC_BLOCKS)).unwrap();
+        assert_eq!(event_names(&result), ["end"]);
+    }
+
+    #[test]
+    fn test_a_program_of_too_many_basic_blocks_is_refused() {
+        let binary = jump_chain(MAX_BASIC_BLOCKS + 1);
+        let err = HlbToWatCompiler::compile(&binary).expect_err("too many blocks");
+        assert!(
+            format!("{err:#}").contains("MAX_BASIC_BLOCKS"),
+            "got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_only_a_program_with_control_flow_gets_a_dispatch_loop() {
+        let straight = HlbToWatCompiler::compile(&small_program()).unwrap();
+        assert!(!straight.contains("$dispatch"), "{straight}");
+        assert!(!straight.contains("br_table"), "{straight}");
+        let branching = HlbToWatCompiler::compile(&if_program(true)).unwrap();
+        assert!(branching.contains("loop $dispatch"), "{branching}");
+        assert!(branching.contains("br_table"), "{branching}");
     }
 
     #[test]
