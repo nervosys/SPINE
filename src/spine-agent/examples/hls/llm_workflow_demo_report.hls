@@ -1,0 +1,7 @@
+let title = "Report"
+
+element Report {
+    element Body {
+        text title
+    }
+}

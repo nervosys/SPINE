@@ -1,0 +1,14 @@
+let topic = "Research Summary"
+let count = 3
+
+element Summary {
+    element Title {
+        text "SPINE Research"
+        text topic
+    }
+    element Stats {
+        text "Agents deployed"
+        text count
+        text "Topic: collaborative web research"
+    }
+}

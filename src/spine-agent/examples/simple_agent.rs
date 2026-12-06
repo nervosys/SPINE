@@ -40,32 +40,9 @@ async fn main() -> Result<()> {
 
     println!("[5] Compiling reactive HLS program...\n");
 
-    // Demonstrate reactive state and event handling
-    let hls_source = r#"
-        state counter = 0
-        let title = "Reactive Counter"
-        
-        element App {
-            element Header {
-                text title
-            }
-            
-            element CounterDisplay {
-                text "Current Count: " ++ str(counter)
-            }
-            
-            element Controls {
-                element Button {
-                    attribute id "increment-btn"
-                    text "Increment"
-                    on_click -> {
-                        counter = counter + 1
-                        emit("counter_updated", { new_value: counter })
-                    }
-                }
-            }
-        }
-    "#;
+    // Demonstrate reactive state. HLS has no event handlers, so the program
+    // updates `counter` itself instead of waiting for a click.
+    let hls_source = include_str!("hls/simple_agent_counter.hls");
 
     let binary = Compiler::compile(hls_source)?;
     println!(

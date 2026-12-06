@@ -63,28 +63,7 @@ fn demo_compiler() {
     println!("│ 2. HLS Compiler → SpineBinary                               │");
     println!("└─────────────────────────────────────────────────────────────┘\n");
 
-    let hls_source = r#"
-        state counter = 0
-        let greeting = "Hello from SPINE"
-        let version = 28
-
-        fn fibonacci(n) {
-            if n <= 1 {
-                n
-            } else {
-                fibonacci(n - 1) + fibonacci(n - 2)
-            }
-        }
-
-        element Dashboard {
-            element Header {
-                text greeting ++ " v" ++ str(version)
-            }
-            element Counter {
-                text "Compilation #" ++ str(counter)
-            }
-        }
-    "#;
+    let hls_source = include_str!("hls/offline_demo_dashboard.hls");
 
     let start = Instant::now();
     let binary = Compiler::compile(hls_source).unwrap();

@@ -177,7 +177,7 @@ fn main() {
         .unwrap();
 
     // Compile HLS
-    let hls = "let title = \"Report\"\nelement Report { element Body { } }";
+    let hls = include_str!("hls/llm_workflow_demo_report.hls");
     let report = match Compiler::compile(hls) {
         Ok(b) => format!("SpineBinary({} bytes)", b.instructions.len()),
         Err(e) => format!("Note: {:?}", e),

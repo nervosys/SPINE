@@ -1,0 +1,16 @@
+let score = 85
+state grade = "C"
+
+if score >= 90 {
+    grade = "A"
+} else {
+    if score >= 80 {
+        grade = "B"
+    } else {
+        grade = "C"
+    }
+}
+
+element Grade {
+    text grade
+}

@@ -86,20 +86,7 @@ async fn aggregator_agent(topic: &str, expected_results: usize) -> Result<()> {
     }
 
     // Execute HLS summary template
-    let hls = r#"
-        let topic = "Research Summary"
-        let count = 3
-
-        element Summary {
-            element Title {
-                text "SPINE Research: " ++ topic
-            }
-            element Stats {
-                text "Agents deployed: " ++ str(count)
-                text "Topic: collaborative web research"
-            }
-        }
-    "#;
+    let hls = include_str!("hls/research_swarm_summary.hls");
 
     println!("\n  [Aggregator] Compiling HLS summary template...");
     let binary = Compiler::compile(hls)?;

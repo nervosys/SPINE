@@ -37,19 +37,7 @@ async fn main() -> anyhow::Result<()> {
 
     // 4. Execute HLS with capabilities
     println!("Executing HLS with capabilities...");
-    let script = r#"
-        capability network
-        capability storage
-        
-        on_mount -> {
-            print("Agent is active and has network/storage capabilities");
-            navigate("https://example.com");
-        }
-        
-        element App {
-            text "Knowledgeable Agent UI"
-        }
-    "#;
+    let script = include_str!("hls/knowledgeable_agent_capabilities.hls");
 
     let result = client.execute_hls(script).await?;
     println!("HLS Execution Result: {:?}", result.stats);

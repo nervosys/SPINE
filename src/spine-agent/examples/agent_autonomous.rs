@@ -16,50 +16,10 @@ async fn main() -> Result<()> {
 
     println!("[1] Compiling autonomous HLS program...\n");
 
-    // This HLS program uses the new 'navigate' and 'search' statements
-    // to perform autonomous actions from within the browser runtime.
-    let hls_source = r#"
-        state step = "start"
-        state query = "SPINE Browser engine"
-        
-        fn render() {
-            element Dashboard {
-                element Status {
-                    text "Current Step: " ++ step
-                }
-                
-                if step == "start" {
-                    element Action {
-                        text "Initiating search for: " ++ query
-                        on_mount -> {
-                            search(query)
-                            step = "searching"
-                        }
-                    }
-                } else if step == "searching" {
-                    element Results {
-                        text "Search broadcast to cluster. Waiting for results..."
-                        // In a real app, we'd handle search results via events
-                        element Button {
-                            text "Simulate Result Found"
-                            on_click -> {
-                                navigate("https://github.com/nervosys/SPINE")
-                                step = "navigating"
-                            }
-                        }
-                    }
-                } else if step == "navigating" {
-                    element Final {
-                        text "Navigated to GitHub repository."
-                        element Link {
-                            attribute href "https://github.com/nervosys/SPINE"
-                            text "View Source"
-                        }
-                    }
-                }
-            }
-        }
-    "#;
+    // This HLS program uses the 'navigate' and 'search' statements to ask for
+    // actions from the browser runtime. It has no event handlers: progress is
+    // recorded by assigning the `step` state, and `render` describes it.
+    let hls_source = include_str!("hls/agent_autonomous_search_navigate.hls");
 
     let binary = Compiler::compile(hls_source)?;
     println!(
