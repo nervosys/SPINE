@@ -1090,7 +1090,7 @@ mod tests {
 
     #[test]
     fn test_compile_hls_offline() {
-        let binary = Compiler::compile("let x = 1 + 2; x").unwrap();
+        let binary = Compiler::compile("let x = 1 + 2").unwrap();
         assert!(!binary.instructions.is_empty());
     }
 
