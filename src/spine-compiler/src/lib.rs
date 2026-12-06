@@ -2293,19 +2293,26 @@ fn reset_parse_depth() {
 
 /// Parse a whole program.
 ///
-/// Known fault, kept on purpose: input after the last statement that parses
-/// is dropped without an error, so a program with an unsupported statement
-/// compiles to its prefix. Refusing it was tried and broke callers that
-/// depend on it (the research transpiler emits `attribute` lines the
-/// grammar does not have). A limit failure is not affected: it is a
-/// `Failure` and always an error.
+/// The whole input must parse: anything but whitespace after the last
+/// statement that parses is an error naming the byte where parsing stopped.
+/// It used to be dropped, so a program with one statement the grammar does
+/// not have compiled to its prefix and reported success.
 /// Errors are short messages that do not echo the (possibly huge) source.
 fn parse_source(source: &str) -> Result<Vec<HlsStatement>, String> {
     reset_parse_depth();
     let result = parse_program(source);
     reset_parse_depth();
     match result {
-        Ok((_rest, statements)) => Ok(statements),
+        Ok((rest, statements)) => {
+            if rest.trim().is_empty() {
+                Ok(statements)
+            } else {
+                Err(format!(
+                    "Parse error at byte {}: not a statement",
+                    source.len() - rest.len()
+                ))
+            }
+        }
         Err(nom::Err::Error(e)) | Err(nom::Err::Failure(e)) => {
             let offset = source.len() - e.input.len();
             if e.code == nom::error::ErrorKind::TooLarge {
@@ -3555,13 +3562,15 @@ mod tests {
 
     #[test]
     fn test_top_level_attribute_is_not_a_statement() {
-        // Leftover input is dropped without an error (see `parse_source`), so
-        // a lone `attribute` line compiles to nothing, and cuts off what
-        // follows it.
-        let binary = Compiler::compile("attribute x \"y\"").unwrap();
-        assert!(binary.instructions.is_empty());
-        let binary = Compiler::compile("element a {}\nattribute x \"y\"\nelement b {}").unwrap();
-        assert_eq!(binary.instructions, vec![def(1, "a")]);
+        // `attribute` exists only inside an element body, and input that
+        // is not a statement is an error, not a silently shorter program.
+        let err = Compiler::compile("attribute x \"y\"").unwrap_err();
+        assert!(err.to_string().contains("byte 0: not a statement"), "{err}");
+        let err = Compiler::compile("element a {}\nattribute x \"y\"\nelement b {}").unwrap_err();
+        assert!(err.to_string().contains("not a statement"), "{err}");
+        assert!(Compiler::type_check("let x = 1\n???").is_err());
+        // Trailing whitespace and comments are not leftover input.
+        assert!(Compiler::compile("element a {}\n// done\n  \n").is_ok());
     }
 
     #[test]
