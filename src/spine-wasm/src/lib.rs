@@ -319,6 +319,11 @@ struct HostState {
     /// Block numbers `Return` goes back to, innermost last; at most
     /// [`MAX_CALL_DEPTH`] long.
     return_stack: Vec<i32>,
+    /// The local variables of each active function call, innermost last: one
+    /// frame is pushed by every `CallTarget` (with the return address) and
+    /// popped by the `Return` that goes back, so it is never deeper than
+    /// [`MAX_CALL_DEPTH`]. `variables` holds the globals only.
+    local_frames: Vec<HashMap<String, serde_json::Value>>,
 
     /// Estimated bytes of live host values, checked against
     /// [`MAX_LIVE_BYTES`].
@@ -422,12 +427,69 @@ impl HostState {
             ));
         }
         self.return_stack.push(block);
+        self.local_frames.push(HashMap::new());
         Ok(())
     }
 
-    /// Where a `Return` goes, or -1 when there is no caller.
+    /// Where a `Return` goes, or -1 when there is no caller. The locals of the
+    /// call that ends are dropped and their bytes released.
     fn pop_return(&mut self) -> i32 {
-        self.return_stack.pop().unwrap_or(-1)
+        let Some(block) = self.return_stack.pop() else {
+            return -1;
+        };
+        if let Some(frame) = self.local_frames.pop() {
+            let freed: usize = frame
+                .iter()
+                .map(|(name, val)| name.len() + RECORD_OVERHEAD + value_size(val, 0).unwrap_or(0))
+                .sum();
+            self.release(freed);
+        }
+        block
+    }
+
+    /// The error for a local variable instruction with no call active. It is
+    /// recorded like a budget violation so that `execute` reports its text.
+    fn no_frame(&mut self, name: &str) -> anyhow::Error {
+        let msg = format!("local variable '{name}' used outside a function call");
+        if self.violation.is_none() {
+            self.violation = Some(msg.clone());
+        }
+        anyhow::anyhow!(msg)
+    }
+
+    /// The value of a local of the running call (null when unassigned).
+    fn get_local(&mut self, name: &str) -> Result<serde_json::Value> {
+        match self.local_frames.last() {
+            Some(frame) => Ok(frame.get(name).cloned().unwrap_or(serde_json::Value::Null)),
+            None => Err(self.no_frame(name)),
+        }
+    }
+
+    /// Bind a local of the running call, charging the new value and releasing
+    /// the old one, as [`HostState::set_var`] does for a global.
+    fn set_local(&mut self, name: String, val: serde_json::Value) -> Result<()> {
+        if self.local_frames.is_empty() {
+            return Err(self.no_frame(&name));
+        }
+        let size = self.sized(&val)?;
+        let is_new = self
+            .local_frames
+            .last()
+            .is_some_and(|frame| !frame.contains_key(&name));
+        let name_cost = if is_new {
+            name.len() + RECORD_OVERHEAD
+        } else {
+            0
+        };
+        self.charge(size + name_cost)?;
+        let old = self
+            .local_frames
+            .last_mut()
+            .and_then(|frame| frame.insert(name, val));
+        if let Some(old) = old {
+            self.release(value_size(&old, 0).unwrap_or(0));
+        }
+        Ok(())
     }
 
     /// Pop a value and take it as a string if it is one.
@@ -1027,6 +1089,8 @@ impl HlbToWatCompiler {
         wat.push_str("  (import \"env\" \"pop_value\" (func $pop_value))\n");
         wat.push_str("  (import \"env\" \"load_var\" (func $load_var (param i32 i32)))\n");
         wat.push_str("  (import \"env\" \"store_var\" (func $store_var (param i32 i32)))\n");
+        wat.push_str("  (import \"env\" \"load_local\" (func $load_local (param i32 i32)))\n");
+        wat.push_str("  (import \"env\" \"store_local\" (func $store_local (param i32 i32)))\n");
         wat.push_str("  (import \"env\" \"bin_op\" (func $bin_op (param i32)))\n");
         wat.push_str("  (import \"env\" \"unary_op\" (func $unary_op (param i32)))\n");
         wat.push_str("  (import \"env\" \"call_func\" (func $call_func (param i32 i32 i32)))\n");
@@ -1154,7 +1218,10 @@ impl HlbToWatCompiler {
                         data_offset += len + 1;
                     }
                 }
-                Instruction::Load(name) | Instruction::Store(name)
+                Instruction::Load(name)
+                | Instruction::Store(name)
+                | Instruction::LoadLocal(name)
+                | Instruction::StoreLocal(name)
                     if !string_offsets.contains_key(name) =>
                 {
                     let len = name.len() as u32;
@@ -1407,6 +1474,24 @@ impl HlbToWatCompiler {
                         .context("missing string offset for store variable")?;
                     wat.push_str(&format!(
                         "    (call $store_var (i32.const {}) (i32.const {}))\n",
+                        offset, len
+                    ));
+                }
+                Instruction::LoadLocal(name) => {
+                    let (offset, len) = string_offsets
+                        .get(name)
+                        .context("missing string offset for load local variable")?;
+                    wat.push_str(&format!(
+                        "    (call $load_local (i32.const {}) (i32.const {}))\n",
+                        offset, len
+                    ));
+                }
+                Instruction::StoreLocal(name) => {
+                    let (offset, len) = string_offsets
+                        .get(name)
+                        .context("missing string offset for store local variable")?;
+                    wat.push_str(&format!(
+                        "    (call $store_local (i32.const {}) (i32.const {}))\n",
                         offset, len
                     ));
                 }
@@ -2020,6 +2105,34 @@ impl WasmRuntime {
                 let mut state = host(&caller);
                 if let Some(val) = state.pop_val() {
                     state.set_var(name, val)?;
+                }
+                Ok(())
+            },
+        )?;
+
+        // load_local(ptr: i32, len: i32)
+        linker.func_wrap(
+            "env",
+            "load_local",
+            |mut caller: Caller<'_, StoreData>, ptr: i32, len: i32| -> Result<()> {
+                charge_fuel(&mut caller, HOST_CALL_FUEL)?;
+                let name = read_guest_string(&mut caller, ptr, len)?;
+                let mut state = host(&caller);
+                let val = state.get_local(&name)?;
+                state.push_val(val)
+            },
+        )?;
+
+        // store_local(ptr: i32, len: i32)
+        linker.func_wrap(
+            "env",
+            "store_local",
+            |mut caller: Caller<'_, StoreData>, ptr: i32, len: i32| -> Result<()> {
+                charge_fuel(&mut caller, HOST_CALL_FUEL)?;
+                let name = read_guest_string(&mut caller, ptr, len)?;
+                let mut state = host(&caller);
+                if let Some(val) = state.pop_val() {
+                    state.set_local(name, val)?;
                 }
                 Ok(())
             },
@@ -4510,5 +4623,213 @@ mod tests {
         assert_eq!(result.elements[1].tag, "text");
         assert_eq!(result.elements[1].attributes["content"], "hi");
         assert_eq!(result.elements[1].parent_id, Some(1));
+    }
+
+    // ---- function-local variables ------------------------------------------
+
+    /// `fn f() { k = 99; return k }`, `fn g(k) { f(); return k }`, `text g(3)`:
+    /// `f` and `g` both have a local named `k`. The call to `f` gets a frame
+    /// of its own, so `g` still has its `k` when `f` returns.
+    #[test]
+    fn test_each_call_has_its_own_locals() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![
+            Instruction::Jump(12),
+            // 1: fn f()
+            num(99.0),
+            var(Instruction::StoreLocal, "k"),
+            var(Instruction::LoadLocal, "k"),
+            Instruction::Return,
+            Instruction::Pop, // 5: unused
+            // 6: fn g(k)
+            var(Instruction::StoreLocal, "k"),
+            Instruction::CallTarget(1),
+            Instruction::Pop,
+            var(Instruction::LoadLocal, "k"),
+            Instruction::Return,
+            Instruction::Pop, // 11: unused
+            num(3.0),
+            Instruction::CallTarget(6),
+            Instruction::DefineTextFromStack,
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(text_numbers(&result), [3.0]);
+    }
+
+    /// A local is gone when its call returns: it is not a global, and a
+    /// global of the same name is untouched by it.
+    #[test]
+    fn test_a_local_does_not_outlive_its_call_and_leaves_the_global_alone() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![
+            Instruction::Jump(4),
+            // 1: fn f() { let x = 7 }
+            num(7.0),
+            var(Instruction::StoreLocal, "x"),
+            Instruction::Return,
+            // top level: x = 1 (global), f(), text x
+            num(1.0),
+            var(Instruction::Store, "x"),
+            Instruction::CallTarget(1),
+            var(Instruction::Load, "x"),
+            Instruction::DefineTextFromStack,
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(text_numbers(&result), [1.0]);
+    }
+
+    /// A local read before it is assigned is null, and a fresh call does not
+    /// see what an earlier call left.
+    #[test]
+    fn test_an_unassigned_local_is_null_in_every_call() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![
+            Instruction::Jump(7),
+            // 1: fn f() { text x; x = 1 }  (text of null is the string "null")
+            var(Instruction::LoadLocal, "x"),
+            Instruction::DefineTextFromStack,
+            num(1.0),
+            var(Instruction::StoreLocal, "x"),
+            Instruction::Push(serde_json::Value::Null),
+            Instruction::Return,
+            // top level: f(); f()
+            Instruction::CallTarget(1),
+            Instruction::Pop,
+            Instruction::CallTarget(1),
+            Instruction::Pop,
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        let texts: Vec<&str> = result
+            .elements
+            .iter()
+            .filter(|e| e.tag == "text")
+            .map(|e| e.attributes["content"].as_str())
+            .collect();
+        assert_eq!(texts, ["null", "null"]);
+    }
+
+    /// `render` is run as a call: it has a frame of its own.
+    #[test]
+    fn test_render_runs_with_a_frame_of_locals() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = render_binary(
+            vec![
+                Instruction::Jump(7),
+                // fn render() { let v = 5; text v }
+                num(5.0),
+                var(Instruction::StoreLocal, "v"),
+                var(Instruction::LoadLocal, "v"),
+                Instruction::DefineTextFromStack,
+                Instruction::Push(serde_json::Value::Null),
+                Instruction::Return,
+                event("top"),
+            ],
+            1,
+        );
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(text_numbers(&result), [5.0]);
+    }
+
+    /// With no call active there is no frame: a local instruction is a clean
+    /// run-time error, not a global access.
+    #[test]
+    fn test_a_local_instruction_outside_a_call_is_an_error() {
+        let runtime = WasmRuntime::new().unwrap();
+        for first in [
+            var(Instruction::LoadLocal, "x"),
+            var(Instruction::StoreLocal, "x"),
+        ] {
+            let binary = empty_binary(vec![num(1.0), first]);
+            let msg = err_text(runtime.execute(&binary));
+            assert!(msg.contains("outside a function call"), "got: {msg}");
+        }
+    }
+
+    /// A frame is pushed by the call and popped by the return, and the bytes
+    /// the locals were charged are released with it.
+    #[test]
+    fn test_frames_are_pushed_and_popped_and_their_bytes_released() {
+        let mut state = HostState::default();
+        assert!(state
+            .set_local("a".to_string(), serde_json::json!(1))
+            .is_err());
+        assert!(state.get_local("a").is_err());
+
+        state.push_return(10).unwrap();
+        assert_eq!(state.local_frames.len(), 1);
+        state
+            .set_local("a".to_string(), serde_json::json!("hello"))
+            .unwrap();
+        assert!(state.live_bytes > 0);
+        let one_frame = state.live_bytes;
+
+        state.push_return(20).unwrap();
+        assert_eq!(state.local_frames.len(), 2);
+        assert_eq!(state.get_local("a").unwrap(), serde_json::Value::Null);
+        state
+            .set_local("a".to_string(), serde_json::json!("hello"))
+            .unwrap();
+        assert_eq!(state.live_bytes, 2 * one_frame);
+        // Assigning again replaces the old value's bytes.
+        state
+            .set_local("a".to_string(), serde_json::json!("hello"))
+            .unwrap();
+        assert_eq!(state.live_bytes, 2 * one_frame);
+
+        assert_eq!(state.pop_return(), 20);
+        assert_eq!(state.local_frames.len(), 1);
+        assert_eq!(state.live_bytes, one_frame);
+        assert_eq!(state.get_local("a").unwrap(), serde_json::json!("hello"));
+
+        assert_eq!(state.pop_return(), 10);
+        assert!(state.local_frames.is_empty());
+        assert_eq!(state.live_bytes, 0);
+
+        // No caller: -1, and nothing to release.
+        assert_eq!(state.pop_return(), -1);
+        assert_eq!(state.live_bytes, 0);
+    }
+
+    /// Globals are untouched by locals of the same name, and `variables`
+    /// holds the globals only.
+    #[test]
+    fn test_locals_are_not_in_the_globals() {
+        let mut state = HostState::default();
+        state
+            .set_var("x".to_string(), serde_json::json!(1))
+            .unwrap();
+        state.push_return(0).unwrap();
+        state
+            .set_local("x".to_string(), serde_json::json!(2))
+            .unwrap();
+        assert_eq!(state.variables["x"], serde_json::json!(1));
+        assert_eq!(state.variables.len(), 1);
+        assert_eq!(state.get_local("x").unwrap(), serde_json::json!(2));
+    }
+
+    /// The frames are bounded by the call depth, as the return addresses are.
+    #[test]
+    fn test_frames_are_bounded_by_the_call_depth() {
+        let mut state = HostState::default();
+        for _ in 0..MAX_CALL_DEPTH {
+            state.push_return(0).unwrap();
+        }
+        assert!(state.push_return(0).is_err());
+        assert_eq!(state.local_frames.len(), MAX_CALL_DEPTH);
+    }
+
+    /// The generated text has the local host calls, and a local name is
+    /// registered as string data like any other.
+    #[test]
+    fn test_compile_load_store_local() {
+        let binary = empty_binary(vec![
+            Instruction::Push(serde_json::json!(1)),
+            var(Instruction::StoreLocal, "only_local"),
+            var(Instruction::LoadLocal, "only_local"),
+        ]);
+        let wat = HlbToWatCompiler::compile(&binary).unwrap();
+        assert!(wat.contains("call $store_local"));
+        assert!(wat.contains("call $load_local"));
+        assert!(wat.contains("only_local"));
     }
 }

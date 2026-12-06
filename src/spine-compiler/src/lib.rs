@@ -14,7 +14,7 @@ use spine_protocol::{
     Instruction, ProtocolBinOp, ProtocolUnaryOp, SpineBinary, MAX_PROGRAM_INSTRUCTIONS,
 };
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 // =============================================================================
 // SOURCE LOCATION TRACKING
@@ -240,6 +240,12 @@ pub struct CompilerContext {
     /// How many function bodies enclose the statement being compiled; 0 at
     /// the top level, where `return` ends the program.
     pub fn_depth: u32,
+    /// The names that are local to the function being compiled: its
+    /// parameters, every `let` and every `for` variable of its body (see
+    /// [`Compiler::collect_locals`]). Empty at the top level, where every
+    /// variable is global. A function nested in another gets its own set:
+    /// there are no closures.
+    pub locals: HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -527,6 +533,48 @@ impl Compiler {
         }
     }
 
+    /// The local names of a function: its parameters, every `let` and every
+    /// `for` variable in its body, found through `if`, `while`, `for` and
+    /// element bodies but not into a nested `fn` (which has its own).
+    fn collect_locals(params: &[(String, HlsType)], body: &[HlsStatement]) -> HashSet<String> {
+        fn walk(statements: &[HlsStatement], names: &mut HashSet<String>) {
+            for stmt in statements {
+                match stmt {
+                    HlsStatement::Let { name, .. } => {
+                        names.insert(name.clone());
+                    }
+                    HlsStatement::For { item, body, .. } => {
+                        names.insert(item.clone());
+                        walk(body, names);
+                    }
+                    HlsStatement::While { body, .. } => walk(body, names),
+                    HlsStatement::If {
+                        then_branch,
+                        else_branch,
+                        ..
+                    } => {
+                        walk(then_branch, names);
+                        if let Some(else_stmts) = else_branch {
+                            walk(else_stmts, names);
+                        }
+                    }
+                    HlsStatement::Element {
+                        children, events, ..
+                    } => {
+                        walk(children, names);
+                        for event in events {
+                            walk(&event.handler, names);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut names: HashSet<String> = params.iter().map(|(p, _)| p.clone()).collect();
+        walk(body, &mut names);
+        names
+    }
+
     /// Compile a call.
     ///
     /// A call to a user function pushes its arguments in order, then
@@ -684,7 +732,12 @@ impl Compiler {
             },
             HlsStatement::Let { name, value, .. } => {
                 Self::compile_expr(ctx, value)?;
-                ctx.instructions.push(Instruction::Store(name.clone()));
+                let store = if ctx.locals.contains(name) {
+                    Instruction::StoreLocal(name.clone())
+                } else {
+                    Instruction::Store(name.clone())
+                };
+                ctx.instructions.push(store);
             }
 
             HlsStatement::State { name, initial, .. } => {
@@ -693,9 +746,10 @@ impl Compiler {
                     .push(Instruction::DeclareStateFromStack { name: name.clone() });
             }
 
-            // A function is `Jump(end); Store(last param) .. Store(first
-            // param); body; [Push(null);] Return`, and `exported_functions`
-            // records the first `Store` (or the body, with no parameters).
+            // A function is `Jump(end); StoreLocal(last param) ..
+            // StoreLocal(first param); body; [Push(null);] Return`, and
+            // `exported_functions` records the first `StoreLocal` (or the
+            // body, with no parameters).
             //
             // Calling convention: the caller pushes the arguments in order;
             // the callee pops them into its parameters, so the stores run in
@@ -703,14 +757,13 @@ impl Compiler {
             // pushes `EXPR`, and a function that ends without a `return` (or
             // `return` with no expression) pushes null before its `Return`.
             //
-            // LIMIT: variables are global in the backend and there are no
-            // scopes. A parameter is an ordinary variable of the program, so
-            // it is visible after the call, and a recursive call overwrites
-            // the parameters of the call that made it (`fn f(k) { f(k - 1)
-            // log = k }` reads the innermost `k` once the inner call has
-            // returned). A call the optimiser inlines has no such effect, as
-            // it substitutes the argument for the parameter; only a function
-            // too big to inline, or a recursive one, shows the difference.
+            // Scopes: the parameters, every `let` and every `for` variable of
+            // the body are local to one call (`StoreLocal` / `LoadLocal`; the
+            // backend gives each call a fresh frame). Any other name in the
+            // body is global (`Store` / `Load`, `UpdateStateFromStack`). The
+            // scope is the whole function, not a block, and a local shadows a
+            // global of the same name throughout the body. A nested function
+            // sees only its own locals and the globals.
             HlsStatement::FnDef {
                 name, params, body, ..
             } => {
@@ -723,8 +776,12 @@ impl Compiler {
                 let func_start = ctx.instructions.len();
                 ctx.exported_functions.insert(name.clone(), func_start);
 
+                let fn_locals = Self::collect_locals(params, body);
+                let outer_locals = std::mem::replace(&mut ctx.locals, fn_locals);
+
                 for (param, _) in params.iter().rev() {
-                    ctx.instructions.push(Instruction::Store(param.clone()));
+                    ctx.instructions
+                        .push(Instruction::StoreLocal(param.clone()));
                 }
 
                 // Compile body
@@ -733,6 +790,7 @@ impl Compiler {
                     Self::compile_statement(ctx, stmt)?;
                 }
                 ctx.fn_depth -= 1;
+                ctx.locals = outer_locals;
                 // A body that ends in `return` has pushed its value already.
                 // and its own `Return`.
                 if !matches!(body.last(), Some(HlsStatement::Return(_))) {
@@ -854,8 +912,14 @@ impl Compiler {
 
             HlsStatement::Assign { name, value } => {
                 Self::compile_expr(ctx, value)?;
-                ctx.instructions
-                    .push(Instruction::UpdateStateFromStack { name: name.clone() });
+                // A local of the running function is assigned in its frame;
+                // any other name is a global.
+                let update = if ctx.locals.contains(name) {
+                    Instruction::StoreLocal(name.clone())
+                } else {
+                    Instruction::UpdateStateFromStack { name: name.clone() }
+                };
+                ctx.instructions.push(update);
             }
 
             HlsStatement::Call { name, args } => {
@@ -902,7 +966,12 @@ impl Compiler {
                     .push(Instruction::Push(serde_json::Value::Bool(*b)));
             }
             HlsExpr::Var(name) => {
-                ctx.instructions.push(Instruction::Load(name.clone()));
+                let load = if ctx.locals.contains(name) {
+                    Instruction::LoadLocal(name.clone())
+                } else {
+                    Instruction::Load(name.clone())
+                };
+                ctx.instructions.push(load);
             }
             HlsExpr::BinOp { left, op, right } => {
                 Self::compile_expr(ctx, left)?;
@@ -1742,6 +1811,7 @@ impl Compiler {
         let mut st = OptState {
             depth: 0,
             budget: MAX_PROGRAM_INSTRUCTIONS,
+            fn_depth: 0,
         };
         let mut functions = HashMap::new();
         // First pass: collect and optimize functions for inlining
@@ -1819,12 +1889,17 @@ impl Compiler {
                 params,
                 body,
                 return_type,
-            } => vec![HlsStatement::FnDef {
-                name,
-                params,
-                body: Self::optimize_internal(body, functions, st),
-                return_type,
-            }],
+            } => {
+                st.fn_depth += 1;
+                let body = Self::optimize_internal(body, functions, st);
+                st.fn_depth -= 1;
+                vec![HlsStatement::FnDef {
+                    name,
+                    params,
+                    body,
+                    return_type,
+                }]
+            }
             HlsStatement::Let {
                 name,
                 value,
@@ -1909,9 +1984,13 @@ impl Compiler {
                 // calling: the right number of arguments (otherwise the call
                 // stays, and the compiler refuses it), and a body that has no
                 // `return` (an inlined one would end the program or leave a
-                // value) and does not write to a parameter, which inlined is
-                // no variable.
-                if let Some(func) = functions.get(&name) {
+                // value), does not write to a parameter (which inlined is no
+                // variable), and declares no local (`let` or `for`: inlined,
+                // it would land in the caller's scope). It is inlined only at
+                // the top level (`OptState::fn_depth`), where every name the
+                // body reads or assigns that is not a parameter is a global
+                // in the callee and in the caller alike.
+                if let Some(func) = functions.get(&name).filter(|_| st.fn_depth == 0) {
                     if func.body.len() <= 3
                         && func.params.len() == args.len()
                         && !Self::blocks_inlining(&func.body, &func.params)
@@ -1981,13 +2060,14 @@ impl Compiler {
     }
 
     /// True when a call statement to a function with this `body` must stay a
-    /// call: the body has a `return` or a nested function definition, or
-    /// writes to one of its `params` (`let`, assignment or loop variable).
+    /// call: the body has a `return` or a nested function definition, declares
+    /// a local (any `let` or `for`), or assigns one of its `params`.
     fn blocks_inlining(body: &[HlsStatement], params: &[(String, HlsType)]) -> bool {
         let is_param = |name: &String| params.iter().any(|(p, _)| p == name);
         body.iter().any(|stmt| match stmt {
             HlsStatement::Return(_) | HlsStatement::FnDef { .. } => true,
-            HlsStatement::Let { name, .. } | HlsStatement::Assign { name, .. } => is_param(name),
+            HlsStatement::Let { .. } | HlsStatement::For { .. } => true,
+            HlsStatement::Assign { name, .. } => is_param(name),
             HlsStatement::If {
                 then_branch,
                 else_branch,
@@ -1997,9 +2077,6 @@ impl Compiler {
                     || else_branch
                         .as_ref()
                         .is_some_and(|b| Self::blocks_inlining(b, params))
-            }
-            HlsStatement::For { item, body, .. } => {
-                is_param(item) || Self::blocks_inlining(body, params)
             }
             HlsStatement::While { body, .. } => Self::blocks_inlining(body, params),
             HlsStatement::Element {
@@ -2034,7 +2111,7 @@ impl Compiler {
         match expr {
             HlsExpr::Call { name, args } => {
                 // Inlining check for expressions
-                if let Some(func) = functions.get(&name) {
+                if let Some(func) = functions.get(&name).filter(|_| st.fn_depth == 0) {
                     if func.body.len() == 1 && func.params.len() == args.len() {
                         if let HlsStatement::Return(Some(ret_expr)) = &func.body[0] {
                             let (body_size, body_depth) = expr_metrics(ret_expr);
@@ -2386,6 +2463,11 @@ struct OptState {
     depth: usize,
     /// Remaining AST nodes the optimiser may add by inlining.
     budget: usize,
+    /// How many function bodies enclose the code being optimised. A call is
+    /// inlined only at the top level (0): inlined into a function, the
+    /// callee's names would resolve against the caller's locals, so a global
+    /// the callee reads could be captured by a local of the same name.
+    fn_depth: usize,
 }
 
 fn metrics_add(acc: &mut (usize, usize), m: (usize, usize)) {
@@ -4259,6 +4341,14 @@ mod tests {
         Instruction::Load(name.to_string())
     }
 
+    fn store_local(name: &str) -> Instruction {
+        Instruction::StoreLocal(name.to_string())
+    }
+
+    fn load_local(name: &str) -> Instruction {
+        Instruction::LoadLocal(name.to_string())
+    }
+
     /// The call is inlined: `add(1, 2)` is folded to 3 before any code is
     /// generated, and the function is only defined.
     #[test]
@@ -4268,10 +4358,10 @@ mod tests {
             binary.instructions,
             vec![
                 Instruction::Jump(7),
-                store("b"),
-                store("a"),
-                load("a"),
-                load("b"),
+                store_local("b"),
+                store_local("a"),
+                load_local("a"),
+                load_local("b"),
                 Instruction::BinOp(ProtocolBinOp::Add),
                 Instruction::Return,
                 num(3.0),
@@ -4291,13 +4381,13 @@ mod tests {
             binary.instructions,
             vec![
                 Instruction::Jump(9),
-                store("b"),
-                store("a"),
-                load("a"),
-                load("b"),
+                store_local("b"),
+                store_local("a"),
+                load_local("a"),
+                load_local("b"),
                 Instruction::BinOp(ProtocolBinOp::Add),
-                store("s"),
-                load("s"),
+                store_local("s"),
+                load_local("s"),
                 Instruction::Return,
                 num(1.0),
                 num(2.0),
@@ -4317,7 +4407,7 @@ mod tests {
             binary.instructions[0],
             Instruction::Jump(binary.instructions.len() - 3)
         );
-        assert_eq!(binary.instructions[1], store("n"));
+        assert_eq!(binary.instructions[1], store_local("n"));
         let calls = binary
             .instructions
             .iter()
@@ -4336,7 +4426,7 @@ mod tests {
         let binary = Compiler::compile(source).unwrap();
         assert_eq!(
             binary.instructions[1..4],
-            [store("c"), store("b"), store("a")]
+            [store_local("c"), store_local("b"), store_local("a")]
         );
     }
 
@@ -4363,7 +4453,7 @@ mod tests {
             vec![
                 Instruction::Jump(5),
                 num(1.0),
-                store("a"),
+                store_local("a"),
                 null(),
                 Instruction::Return,
                 Instruction::CallTarget(1),
@@ -4448,7 +4538,80 @@ mod tests {
         let binary = Compiler::compile(source).unwrap();
         let target = *binary.exported_functions.get("later").unwrap();
         assert_eq!(binary.instructions[1], Instruction::CallTarget(target));
-        assert_eq!(binary.instructions[target], store("a"));
+        assert_eq!(binary.instructions[target], store_local("a"));
+    }
+
+    /// A parameter, a `let` and a `for` variable are local: each is stored and
+    /// loaded with the local instructions, and a name the function does not
+    /// declare stays global (`Load`, and `UpdateStateFromStack` for an
+    /// assignment). `state` and top-level `let` stay global.
+    #[test]
+    fn test_locals_use_local_instructions_and_other_names_stay_global() {
+        let source =
+            "state g = 1\nlet top = 2\nfn f(p) {\n  let l = p\n  g = l\n  text top\n}\nf(5)";
+        let binary = Compiler::compile(source).unwrap();
+        let ins = &binary.instructions;
+        assert!(ins.contains(&store_local("p")));
+        assert!(ins.contains(&load_local("p")));
+        assert!(ins.contains(&store_local("l")));
+        assert!(ins.contains(&load_local("l")));
+        // The assignment to the global is not a local store.
+        assert!(ins.contains(&Instruction::UpdateStateFromStack {
+            name: "g".to_string()
+        }));
+        assert!(!ins.contains(&store_local("g")));
+        assert!(ins.contains(&load("top")));
+        assert!(!ins.contains(&load_local("top")));
+        assert!(ins.contains(&store("top")));
+        assert!(ins.contains(&Instruction::DeclareStateFromStack {
+            name: "g".to_string()
+        }));
+    }
+
+    /// An assignment to a name the function declared (here by `let`, after the
+    /// assignment in source order) is a local store; a local shadows a global
+    /// of the same name for the whole body.
+    #[test]
+    fn test_a_local_shadows_a_global_of_the_same_name() {
+        let source = "let x = 1\nfn f() {\n  x = 2\n  let x = 3\n  return x\n}\nlet r = f()";
+        let binary = Compiler::compile(source).unwrap();
+        let ins = &binary.instructions;
+        // `let x = 1` at the top is the only global store of `x`.
+        assert_eq!(ins.iter().filter(|i| **i == store("x")).count(), 1);
+        assert_eq!(ins.iter().filter(|i| **i == store_local("x")).count(), 2);
+        assert!(ins.contains(&load_local("x")));
+        assert!(!ins.contains(&load("x")));
+    }
+
+    /// A nested function does not see the locals of the one around it.
+    #[test]
+    fn test_a_nested_function_does_not_see_the_locals_of_its_enclosing_function() {
+        let source = "fn outer() {\n  let v = 1\n  fn inner() {\n    return v\n  }\n  return 2\n}";
+        let binary = Compiler::compile(source).unwrap();
+        // `v` is a local of `outer` only: `inner` reads the global `v`.
+        assert!(binary.instructions.contains(&store_local("v")));
+        assert!(binary.instructions.contains(&load("v")));
+        assert!(!binary.instructions.contains(&load_local("v")));
+    }
+
+    /// A call to a function with a `let` stays a call, and so does any call
+    /// made inside a function.
+    #[test]
+    fn test_a_function_with_a_local_is_not_inlined_and_nothing_is_inlined_in_a_function() {
+        let binary = Compiler::compile("fn f() { let a = 1 }\nf()").unwrap();
+        assert!(binary
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::CallTarget(_))));
+        let source =
+            "state n = 0\nfn inc(by) { n = n + by }\nfn h() {\n  inc(1)\n  return 0\n}\nh()";
+        let binary = Compiler::compile(source).unwrap();
+        let calls = binary
+            .instructions
+            .iter()
+            .filter(|i| matches!(i, Instruction::CallTarget(_)))
+            .count();
+        assert_eq!(calls, 2, "h() from the top level and inc(1) from h");
     }
 
     #[test]

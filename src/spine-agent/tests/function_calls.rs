@@ -222,15 +222,14 @@ fn render() {
     assert_eq!(numbers(&result), [5.0, 0.0]);
 }
 
-/// Variables are global and a parameter is a variable: a recursive call
-/// overwrites the parameter of the call that made it. `f` has four
-/// statements, so it is not inlined (an inlined call substitutes the
-/// argument, which does not show this). With scopes the last `seen = k` would
-/// be the outermost call's, `seen = 2`; here every `k` read after a call
-/// returns is the innermost one, 0. This test records the limit; it is not a
-/// promise. If parameters ever get scopes, the right answer is 2.
+/// The parameter of a call is local to it: a recursive call does not
+/// overwrite the parameter of the call that made it. `f` has four
+/// statements, so it is not inlined. Each `k` read after a call returns is
+/// the caller's own, so the last `seen = k` is the outermost call's, 2. (When
+/// variables were all global this test pinned the limit and the answer was
+/// 0, the innermost `k`.)
 #[test]
-fn recursion_overwrites_the_parameters_of_the_caller() {
+fn recursion_keeps_the_parameters_of_the_caller() {
     let result = run("state seen = 99
 fn f(k) {
   if k > 0 {
@@ -247,7 +246,198 @@ fn render() {
   }
 }
 ");
-    assert_eq!(numbers(&result), [0.0]);
+    assert_eq!(numbers(&result), [2.0]);
+}
+
+/// A recursive function with a return value: the multiplication reads its own
+/// `n` after the recursive call has come back.
+#[test]
+fn a_recursive_factorial_gives_the_right_number() {
+    let result = run("fn fact(n) {
+  if n <= 1 {
+    return 1
+  }
+  return n * fact(n - 1)
+}
+fn render() {
+  element Root {
+    text fact(5)
+  }
+}
+");
+    assert_eq!(numbers(&result), [120.0]);
+}
+
+#[test]
+fn a_doubly_recursive_fibonacci_gives_the_right_number() {
+    let result = run("fn fib(n) {
+  if n < 2 {
+    return n
+  }
+  return fib(n - 1) + fib(n - 2)
+}
+fn render() {
+  element Root {
+    text fib(8)
+  }
+}
+");
+    assert_eq!(numbers(&result), [21.0]);
+}
+
+/// A `let` in a function is local: it does not change a global of the same
+/// name, and an assignment to it afterwards stays in the function too.
+#[test]
+fn a_let_in_a_function_does_not_change_a_global_of_the_same_name() {
+    let result = run("let x = 1
+fn f() {
+  let x = 5
+  x = x + 1
+}
+f()
+fn render() {
+  element Root {
+    text x
+  }
+}
+");
+    assert_eq!(numbers(&result), [1.0]);
+}
+
+/// An assignment to a name the function does not declare is the global's.
+#[test]
+fn an_assignment_to_a_name_that_is_not_local_changes_the_global() {
+    let result = run("state count = 0
+fn bump() {
+  let step = 1
+  count = count + step
+}
+bump()
+bump()
+fn render() {
+  element Root {
+    text count
+  }
+}
+");
+    assert_eq!(numbers(&result), [2.0]);
+}
+
+/// A parameter shadows a global of the same name, and writing it does not
+/// write the global.
+#[test]
+fn a_parameter_shadows_a_global() {
+    let result = run("let v = 10
+fn bump(v) {
+  v = v + 1
+  return v
+}
+let r = bump(1)
+fn render() {
+  element Root {
+    text v
+    text r
+  }
+}
+");
+    assert_eq!(numbers(&result), [10.0, 2.0]);
+}
+
+/// A `for` variable inside a function does not leak into the global of the
+/// same name.
+#[test]
+fn a_for_variable_in_a_function_does_not_leak() {
+    let result = run("let i = 100
+fn f() {
+  for i in [1, 2] {
+    let seen = i
+  }
+}
+f()
+fn render() {
+  element Root {
+    text i
+  }
+}
+");
+    assert_eq!(numbers(&result), [100.0]);
+}
+
+/// A local that was never assigned is null, not an error: the `let` is in a
+/// branch that does not run.
+#[test]
+fn a_local_read_before_it_is_assigned_is_null() {
+    let result = run("fn f(flag) {
+  if flag {
+    let m = 1
+  }
+  return m
+}
+let r = f(false)
+fn render() {
+  element Root {
+    text r
+  }
+}
+");
+    assert_eq!(texts(&result), ["null"]);
+}
+
+/// Two functions with a local of the same name do not see each other's, even
+/// when one calls the other.
+#[test]
+fn two_functions_with_the_same_local_name_do_not_interfere() {
+    let result = run("fn a() {
+  let t = 1
+  return t
+}
+fn b() {
+  let t = 2
+  let u = a()
+  return t * 10 + u
+}
+let r = b()
+fn render() {
+  element Root {
+    text r
+  }
+}
+");
+    assert_eq!(numbers(&result), [21.0]);
+}
+
+/// A function nested in another sees only its own locals and the globals.
+#[test]
+fn a_nested_function_does_not_see_the_locals_of_the_function_around_it() {
+    let result = run("let v = 7
+fn outer() {
+  let v = 1
+  fn inner() {
+    return v
+  }
+  return inner()
+}
+let r = outer()
+fn render() {
+  element Root {
+    text r
+  }
+}
+");
+    assert_eq!(numbers(&result), [7.0]);
+}
+
+/// `render` has locals of its own, which are not globals.
+#[test]
+fn render_with_a_let() {
+    let result = run("fn render() {
+  let label = \"hi\"
+  element Root {
+    text label
+  }
+}
+");
+    assert_eq!(texts(&result), ["hi"]);
 }
 
 /// Every program in `examples/hls` that is not kept invalid on purpose

@@ -319,6 +319,15 @@ pub enum Instruction {
     StoreKnowledgeFromStack { tags: Vec<String> },
     #[serde(rename = "query_knowledge_from_stack")]
     QueryKnowledgeFromStack { tags: Vec<String>, limit: usize },
+
+    // --- Function-local variables (added last so earlier encodings do not change) ---
+    /// Push the value of a variable local to the running function call; null
+    /// when it has not been assigned. A run-time error with no call active.
+    #[serde(rename = "load_local")]
+    LoadLocal(String),
+    /// Pop a value into a variable local to the running function call.
+    #[serde(rename = "store_local")]
+    StoreLocal(String),
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]

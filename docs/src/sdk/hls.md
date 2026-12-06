@@ -13,9 +13,8 @@ println!("Result: {:?}", result);
 
 Statements follow one another with nothing between them: there is no `;`. A
 program is refused if anything is left after the last statement that parses.
-A string literal ends at the next `"` and has no escape syntax. Variables are
-global: there are no scopes, and a function parameter is an ordinary variable
-of the program.
+A string literal ends at the next `"` and has no escape syntax. A variable is
+global or local to one function call; see "Scope" below.
 
 ### Variables
 
@@ -24,6 +23,32 @@ let x = 42
 let name = "SPINE"
 let flag = true
 state count = 0
+```
+
+### Scope
+
+- `state NAME = ...` and any `let` at the top level of the program are global.
+  Top-level code has no frame: every variable there is global.
+- Inside a function body (`render` too), the function's parameters, every
+  `let NAME` and every `for` variable are local to that one call. They are
+  created fresh by each call and are gone when it returns, so a recursive call
+  does not overwrite the parameters of the call that made it.
+- Inside a function, `NAME = EXPR` and a read of `NAME` mean the local if the
+  function declares a local of that name (a parameter, a `let` anywhere in the
+  body, or a `for` variable), and the global otherwise. The scope is the whole
+  function body, not a block, so a local shadows a global of the same name from
+  the first statement to the last.
+- A local read before it is assigned is null, as an unset global is.
+- There are no closures: a function defined inside another sees only its own
+  locals and the globals, not the locals of the function around it.
+
+```
+let total = 0
+fn add(total) {      // `total` here is the parameter, not the global
+    total = total + 1
+    return total
+}
+let r = add(5)       // 6; the global `total` is still 0
 ```
 
 ### Expressions
