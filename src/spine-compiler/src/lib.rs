@@ -221,6 +221,15 @@ pub struct CompilerContext {
     /// compile. It was a process-wide counter that each compile reset, so
     /// two compiles at once gave each other repeated and skipped ids.
     pub last_element_id: u32,
+    /// Parameter count of every user function the program defines (found
+    /// before code is generated, so a call may come before its definition).
+    pub fn_arity: HashMap<String, usize>,
+    /// Calls to a user function whose body is not generated yet: the index of
+    /// the `CallTarget` placeholder and the callee, patched at the end.
+    pub pending_calls: Vec<(usize, String)>,
+    /// How many function bodies enclose the statement being compiled; 0 at
+    /// the top level, where `return` ends the program.
+    pub fn_depth: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -415,9 +424,21 @@ impl Compiler {
         // Optimization pass
         let optimized_statements = Self::optimize(statements);
 
+        // Every user function is known before any code is generated, so a
+        // call may come before its definition and still be checked.
+        Self::collect_fn_arity(&optimized_statements, &mut ctx.fn_arity);
+
         // Compilation pass
         for stmt in optimized_statements {
             Self::compile_statement(&mut ctx, &stmt)?;
+        }
+
+        // Calls made before their callee was compiled get their target now.
+        for (index, name) in std::mem::take(&mut ctx.pending_calls) {
+            let target = *ctx.exported_functions.get(&name).ok_or_else(|| {
+                anyhow::anyhow!("Function '{}' is called but never compiled", name)
+            })?;
+            ctx.instructions[index] = Instruction::CallTarget(target);
         }
 
         // Set render_start to 'render' function if it exists, otherwise 0
@@ -455,6 +476,96 @@ impl Compiler {
                 "Program too large: more than {} instructions",
                 MAX_PROGRAM_INSTRUCTIONS
             ));
+        }
+        Ok(())
+    }
+
+    /// Record the parameter count of every function defined in `statements`,
+    /// at any depth.
+    fn collect_fn_arity(statements: &[HlsStatement], arity: &mut HashMap<String, usize>) {
+        for stmt in statements {
+            match stmt {
+                HlsStatement::FnDef {
+                    name, params, body, ..
+                } => {
+                    arity.insert(name.clone(), params.len());
+                    Self::collect_fn_arity(body, arity);
+                }
+                HlsStatement::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    Self::collect_fn_arity(then_branch, arity);
+                    if let Some(else_stmts) = else_branch {
+                        Self::collect_fn_arity(else_stmts, arity);
+                    }
+                }
+                HlsStatement::For { body, .. } | HlsStatement::While { body, .. } => {
+                    Self::collect_fn_arity(body, arity);
+                }
+                HlsStatement::Element {
+                    children, events, ..
+                } => {
+                    Self::collect_fn_arity(children, arity);
+                    for event in events {
+                        Self::collect_fn_arity(&event.handler, arity);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Compile a call.
+    ///
+    /// A call to a user function pushes its arguments in order, then
+    /// `CallTarget`. The callee pops them into its parameters and leaves one
+    /// value (see the `FnDef` arm), which a call used as an expression keeps
+    /// and a call used as a statement (`discard`) pops, so a statement leaves
+    /// the value stack as it found it. A callee defined further on gets a
+    /// placeholder target, patched when compilation ends. The number of
+    /// arguments is checked here against the definition.
+    ///
+    /// Any other name is a host built-in (`Instruction::Call`), whose stack
+    /// effect is the host's own and is not changed here.
+    fn compile_call(
+        ctx: &mut CompilerContext,
+        name: &str,
+        args: &[HlsExpr],
+        discard: bool,
+    ) -> anyhow::Result<()> {
+        let arity = ctx.fn_arity.get(name).copied();
+        if let Some(expected) = arity {
+            if expected != args.len() {
+                return Err(anyhow::anyhow!(
+                    "Function '{}' expected {} arguments, found {}",
+                    name,
+                    expected,
+                    args.len()
+                ));
+            }
+        }
+        for arg in args {
+            Self::compile_expr(ctx, arg)?;
+        }
+        if arity.is_none() {
+            ctx.instructions.push(Instruction::Call {
+                name: name.to_string(),
+                num_args: args.len(),
+            });
+            return Ok(());
+        }
+        match ctx.exported_functions.get(name) {
+            Some(&target) => ctx.instructions.push(Instruction::CallTarget(target)),
+            None => {
+                ctx.pending_calls
+                    .push((ctx.instructions.len(), name.to_string()));
+                ctx.instructions.push(Instruction::CallTarget(0));
+            }
+        }
+        if discard {
+            ctx.instructions.push(Instruction::Pop);
         }
         Ok(())
     }
@@ -544,21 +655,50 @@ impl Compiler {
                     .push(Instruction::DeclareStateFromStack { name: name.clone() });
             }
 
+            // A function is `Jump(end); Store(last param) .. Store(first
+            // param); body; [Push(null);] Return`, and `exported_functions`
+            // records the first `Store` (or the body, with no parameters).
+            //
+            // Calling convention: the caller pushes the arguments in order;
+            // the callee pops them into its parameters, so the stores run in
+            // reverse. Every call leaves exactly one value: `return EXPR`
+            // pushes `EXPR`, and a function that ends without a `return` (or
+            // `return` with no expression) pushes null before its `Return`.
+            //
+            // LIMIT: variables are global in the backend and there are no
+            // scopes. A parameter is an ordinary variable of the program, so
+            // it is visible after the call, and a recursive call overwrites
+            // the parameters of the call that made it (`fn f(k) { f(k - 1)
+            // log = k }` reads the innermost `k` once the inner call has
+            // returned). A call the optimiser inlines has no such effect, as
+            // it substitutes the argument for the parameter; only a function
+            // too big to inline, or a recursive one, shows the difference.
             HlsStatement::FnDef {
-                name,
-                params: _,
-                body,
-                ..
+                name, params, body, ..
             } => {
+                if name == "render" && !params.is_empty() {
+                    return Err(anyhow::anyhow!("render takes no parameters"));
+                }
                 let jump_over_idx = ctx.instructions.len();
                 ctx.instructions.push(Instruction::Jump(0)); // Placeholder
 
                 let func_start = ctx.instructions.len();
                 ctx.exported_functions.insert(name.clone(), func_start);
 
+                for (param, _) in params.iter().rev() {
+                    ctx.instructions.push(Instruction::Store(param.clone()));
+                }
+
                 // Compile body
+                ctx.fn_depth += 1;
                 for stmt in body {
                     Self::compile_statement(ctx, stmt)?;
+                }
+                ctx.fn_depth -= 1;
+                // A body that ends in `return` has pushed its value already.
+                if !matches!(body.last(), Some(HlsStatement::Return(_))) {
+                    ctx.instructions
+                        .push(Instruction::Push(serde_json::Value::Null));
                 }
                 ctx.instructions.push(Instruction::Return);
 
@@ -675,23 +815,19 @@ impl Compiler {
             }
 
             HlsStatement::Call { name, args } => {
-                for arg in args {
-                    Self::compile_expr(ctx, arg)?;
-                }
-                // Check if it's a local function
-                if let Some(&target) = ctx.exported_functions.get(name) {
-                    ctx.instructions.push(Instruction::CallTarget(target));
-                } else {
-                    ctx.instructions.push(Instruction::Call {
-                        name: name.clone(),
-                        num_args: args.len(),
-                    });
-                }
+                Self::compile_call(ctx, name, args, true)?;
             }
 
+            // Inside a function a `return` leaves one value (null for a bare
+            // `return`). At the top level it ends the program: the backend
+            // ends it when `Return` finds no caller, whatever is on the stack.
             HlsStatement::Return(expr) => {
-                if let Some(e) = expr {
-                    Self::compile_expr(ctx, e)?;
+                match expr {
+                    Some(e) => Self::compile_expr(ctx, e)?,
+                    None if ctx.fn_depth > 0 => ctx
+                        .instructions
+                        .push(Instruction::Push(serde_json::Value::Null)),
+                    None => {}
                 }
                 ctx.instructions.push(Instruction::Return);
             }
@@ -734,13 +870,7 @@ impl Compiler {
                 ctx.instructions.push(Instruction::UnaryOp(*op));
             }
             HlsExpr::Call { name, args } => {
-                for arg in args {
-                    Self::compile_expr(ctx, arg)?;
-                }
-                ctx.instructions.push(Instruction::Call {
-                    name: name.clone(),
-                    num_args: args.len(),
-                });
+                Self::compile_call(ctx, name, args, false)?;
             }
             HlsExpr::List(items) => {
                 for item in items {
@@ -1697,12 +1827,16 @@ impl Compiler {
             }
             HlsStatement::Call { name, args } => {
                 // Inlining check
+                // A call statement is inlined only where that is the same as
+                // calling: the right number of arguments (otherwise the call
+                // stays, and the compiler refuses it), and a body that has no
+                // `return` (an inlined one would end the program or leave a
+                // value) and does not write to a parameter, which inlined is
+                // no variable.
                 if let Some(func) = functions.get(&name) {
                     if func.body.len() <= 3
-                        && !func
-                            .body
-                            .iter()
-                            .any(|s| matches!(s, HlsStatement::FnDef { .. }))
+                        && func.params.len() == args.len()
+                        && !Self::blocks_inlining(&func.body, &func.params)
                     {
                         let mut body_size = 0usize;
                         let mut body_depth = 0usize;
@@ -1768,6 +1902,40 @@ impl Compiler {
         }
     }
 
+    /// True when a call statement to a function with this `body` must stay a
+    /// call: the body has a `return` or a nested function definition, or
+    /// writes to one of its `params` (`let`, assignment or loop variable).
+    fn blocks_inlining(body: &[HlsStatement], params: &[(String, HlsType)]) -> bool {
+        let is_param = |name: &String| params.iter().any(|(p, _)| p == name);
+        body.iter().any(|stmt| match stmt {
+            HlsStatement::Return(_) | HlsStatement::FnDef { .. } => true,
+            HlsStatement::Let { name, .. } | HlsStatement::Assign { name, .. } => is_param(name),
+            HlsStatement::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::blocks_inlining(then_branch, params)
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|b| Self::blocks_inlining(b, params))
+            }
+            HlsStatement::For { item, body, .. } => {
+                is_param(item) || Self::blocks_inlining(body, params)
+            }
+            HlsStatement::While { body, .. } => Self::blocks_inlining(body, params),
+            HlsStatement::Element {
+                children, events, ..
+            } => {
+                Self::blocks_inlining(children, params)
+                    || events
+                        .iter()
+                        .any(|e| Self::blocks_inlining(&e.handler, params))
+            }
+            _ => false,
+        })
+    }
+
     fn optimize_internal(
         statements: Vec<HlsStatement>,
         functions: &HashMap<String, HlsFunction>,
@@ -1789,7 +1957,7 @@ impl Compiler {
             HlsExpr::Call { name, args } => {
                 // Inlining check for expressions
                 if let Some(func) = functions.get(&name) {
-                    if func.body.len() == 1 {
+                    if func.body.len() == 1 && func.params.len() == args.len() {
                         if let HlsStatement::Return(Some(ret_expr)) = &func.body[0] {
                             let (body_size, body_depth) = expr_metrics(ret_expr);
                             if Self::try_charge_inline(st, body_size, body_depth, &args) {
@@ -3644,5 +3812,271 @@ mod tests {
             .instructions
             .iter()
             .any(|i| matches!(i, Instruction::Call { .. })));
+    }
+
+    // ---- parameters, return values, calls --------------------------------
+
+    fn num(n: f64) -> Instruction {
+        Instruction::Push(serde_json::json!(n))
+    }
+
+    fn null() -> Instruction {
+        Instruction::Push(serde_json::Value::Null)
+    }
+
+    fn store(name: &str) -> Instruction {
+        Instruction::Store(name.to_string())
+    }
+
+    fn load(name: &str) -> Instruction {
+        Instruction::Load(name.to_string())
+    }
+
+    /// The call is inlined: `add(1, 2)` is folded to 3 before any code is
+    /// generated, and the function is only defined.
+    #[test]
+    fn test_inlined_call_expression_gives_its_value_and_defines_the_function() {
+        let binary = Compiler::compile("fn add(a, b) { return a + b }\nlet x = add(1, 2)").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                Instruction::Jump(7),
+                store("b"),
+                store("a"),
+                load("a"),
+                load("b"),
+                Instruction::BinOp(ProtocolBinOp::Add),
+                Instruction::Return,
+                num(3.0),
+                store("x"),
+            ]
+        );
+        assert_eq!(binary.exported_functions.get("add"), Some(&1));
+    }
+
+    /// The same call, kept a call because the body is two statements: the
+    /// arguments are pushed in order and popped into the parameters in reverse.
+    #[test]
+    fn test_call_expression_that_is_not_inlined_pushes_arguments_and_keeps_the_result() {
+        let source = "fn add(a, b) {\n  let s = a + b\n  return s\n}\nlet x = add(1, 2)";
+        let binary = Compiler::compile(source).unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                Instruction::Jump(9),
+                store("b"),
+                store("a"),
+                load("a"),
+                load("b"),
+                Instruction::BinOp(ProtocolBinOp::Add),
+                store("s"),
+                load("s"),
+                Instruction::Return,
+                num(1.0),
+                num(2.0),
+                Instruction::CallTarget(1),
+                store("x"),
+            ]
+        );
+    }
+
+    /// A recursive function is a real call, to itself and from the caller.
+    #[test]
+    fn test_recursive_function_is_a_call_with_stores_at_its_start() {
+        let source = "fn fact(n) {\n  if n <= 1 {\n    return 1\n  }\n  return n * fact(n - 1)\n}\nlet r = fact(3)";
+        let binary = Compiler::compile(source).unwrap();
+        // After the function: `Push 3`, `CallTarget`, `Store r`.
+        assert_eq!(
+            binary.instructions[0],
+            Instruction::Jump(binary.instructions.len() - 3)
+        );
+        assert_eq!(binary.instructions[1], store("n"));
+        let calls = binary
+            .instructions
+            .iter()
+            .filter(|i| matches!(i, Instruction::CallTarget(1)))
+            .count();
+        assert_eq!(calls, 2, "one call inside the body, one from the caller");
+        assert!(!binary
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::Call { .. })));
+    }
+
+    #[test]
+    fn test_parameters_are_stored_in_reverse_order() {
+        let source = "fn f(a, b, c) {\n  let s = a\n  let t = b\n  return c\n}\nlet x = f(1, 2, 3)";
+        let binary = Compiler::compile(source).unwrap();
+        assert_eq!(
+            binary.instructions[1..4],
+            [store("c"), store("b"), store("a")]
+        );
+    }
+
+    #[test]
+    fn test_call_statement_pops_the_value_the_call_leaves() {
+        let binary = Compiler::compile("fn f() { return 1 }\nf()").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                Instruction::Jump(3),
+                num(1.0),
+                Instruction::Return,
+                Instruction::CallTarget(1),
+                Instruction::Pop,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_function_without_return_pushes_null() {
+        let binary = Compiler::compile("fn g() { let a = 1 }\nlet v = g()").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                Instruction::Jump(5),
+                num(1.0),
+                store("a"),
+                null(),
+                Instruction::Return,
+                Instruction::CallTarget(1),
+                store("v"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_bare_return_in_a_function_pushes_null() {
+        let binary = Compiler::compile("fn h() { return }\nlet v = h()").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                Instruction::Jump(3),
+                null(),
+                Instruction::Return,
+                Instruction::CallTarget(1),
+                store("v"),
+            ]
+        );
+    }
+
+    /// At the top level `return` is unchanged: it ends the program, and the
+    /// backend ends it when there is no caller.
+    #[test]
+    fn test_top_level_return_is_unchanged() {
+        let binary = Compiler::compile("let a = 1\nreturn").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![num(1.0), store("a"), Instruction::Return]
+        );
+    }
+
+    /// A call statement that is inlined leaves nothing: no call, no `Pop`.
+    #[test]
+    fn test_inlined_call_statement_leaves_no_value() {
+        let binary = Compiler::compile("state n = 0\nfn inc(by) { n = n + by }\ninc(2)").unwrap();
+        assert!(!binary
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::CallTarget(_) | Instruction::Pop)));
+        assert!(binary
+            .instructions
+            .contains(&Instruction::UpdateStateFromStack {
+                name: "n".to_string()
+            }));
+    }
+
+    #[test]
+    fn test_call_with_too_few_arguments_is_an_error() {
+        let err = Compiler::compile("fn add(a, b) { return a + b }\nlet x = add(1)")
+            .expect_err("wrong arity");
+        let msg = err.to_string();
+        assert!(msg.contains("'add'"), "{msg}");
+        assert!(msg.contains("expected 2 arguments, found 1"), "{msg}");
+    }
+
+    #[test]
+    fn test_call_statement_with_too_many_arguments_is_an_error() {
+        let err = Compiler::compile("fn f(a) { return a }\nf(1, 2)").expect_err("wrong arity");
+        let msg = err.to_string();
+        assert!(msg.contains("'f'"), "{msg}");
+        assert!(msg.contains("expected 1 arguments, found 2"), "{msg}");
+    }
+
+    /// The count is checked for a function defined after the call too.
+    #[test]
+    fn test_forward_call_with_the_wrong_arity_is_an_error() {
+        let err =
+            Compiler::compile("let x = later(1, 2)\nfn later(a) {\n  let t = a\n  return t\n}")
+                .expect_err("wrong arity");
+        assert!(
+            err.to_string().contains("expected 1 arguments, found 2"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_forward_call_gets_the_target_of_its_function() {
+        let source = "let x = later(1)\nfn later(a) {\n  let t = a\n  return t\n}";
+        let binary = Compiler::compile(source).unwrap();
+        let target = *binary.exported_functions.get("later").unwrap();
+        assert_eq!(binary.instructions[1], Instruction::CallTarget(target));
+        assert_eq!(binary.instructions[target], store("a"));
+    }
+
+    #[test]
+    fn test_mutually_recursive_functions_get_their_targets() {
+        let source = "fn a() {\n  b()\n  return 1\n}\nfn b() {\n  a()\n  return 2\n}\na()";
+        let binary = Compiler::compile(source).unwrap();
+        let a = binary.exported_functions["a"];
+        let b = binary.exported_functions["b"];
+        assert!(binary.instructions.contains(&Instruction::CallTarget(a)));
+        assert!(binary.instructions.contains(&Instruction::CallTarget(b)));
+        assert!(!binary.instructions.contains(&Instruction::CallTarget(0)));
+    }
+
+    /// A name that is not a user function is a host built-in, as before.
+    #[test]
+    fn test_other_names_are_host_calls() {
+        let binary = Compiler::compile("print(1)").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                num(1.0),
+                Instruction::Call {
+                    name: "print".to_string(),
+                    num_args: 1
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_render_with_parameters_is_an_error() {
+        let err = Compiler::compile("fn render(x) {\n  element Root {}\n}").expect_err("params");
+        assert!(
+            err.to_string().contains("render takes no parameters"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_render_is_exported() {
+        let binary = Compiler::compile("fn render() {\n  element Root {}\n}").unwrap();
+        assert_eq!(binary.exported_functions.get("render"), Some(&1));
+    }
+
+    /// An inlined body that `return`s would end the program or leave a value,
+    /// and one that writes to a parameter would write a variable the real
+    /// call does not: both stay calls.
+    #[test]
+    fn test_calls_are_not_inlined_where_that_would_differ() {
+        let ret = Compiler::compile("fn f() { return 1 }\nf()").unwrap();
+        assert!(ret.instructions.contains(&Instruction::CallTarget(1)));
+        let write = Compiler::compile("state a = 0\nfn g(a) { a = 2 }\ng(1)").unwrap();
+        assert!(write
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::CallTarget(_))));
     }
 }

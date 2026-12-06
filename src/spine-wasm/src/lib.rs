@@ -610,9 +610,19 @@ fn read_guest_string(caller: &mut Caller<'_, StoreData>, ptr: i32, len: i32) -> 
 /// call target, and every instruction after a jump, a conditional jump, a
 /// `CallTarget` or a `Return`. A target equal to the number of instructions is
 /// the end of the program, not a block.
+///
+/// A program that exports `render` gets one block more than it has leaders, at
+/// the end: the run of `render` (see `ControlPlan::render`). The end of the
+/// program (falling off it, a jump or call to its end, or a `Return` with no
+/// caller) goes there instead of leaving.
 struct ControlPlan {
     /// Number of instructions of the program.
     len: usize,
+    /// The block of the `render` export, which runs once after the top level
+    /// finishes: the last block is a launcher that pushes "exit" as the return
+    /// address and goes to this block. A `$rendered` flag keeps it to one run
+    /// whatever `render` does. `None` for a program without the export.
+    render: Option<usize>,
     /// `leader[i]`: instruction `i` starts a block (`len + 1` entries).
     leader: Vec<bool>,
     /// `block_of[i]`: number of the block that instruction `i` is in, or for
@@ -624,12 +634,27 @@ struct ControlPlan {
 
 impl ControlPlan {
     /// The plan for `instructions`, or `None` for a program with no jump,
-    /// call or return. Refuses a target past the end of the program and a
-    /// program of more than [`MAX_BASIC_BLOCKS`] blocks.
-    fn new(instructions: &[Instruction]) -> Result<Option<Self>> {
+    /// call or return and no `render` entry. Refuses a target (a `render`
+    /// entry too) past the end of the program and a program of more than
+    /// [`MAX_BASIC_BLOCKS`] blocks. The `render` entry starts a block, so it
+    /// is a leader whatever the instruction before it is.
+    fn new(instructions: &[Instruction], render: Option<usize>) -> Result<Option<Self>> {
         let len = instructions.len();
         let mut leader = vec![false; len + 1];
         let mut has_control = false;
+        if let Some(entry) = render {
+            // The entry is a number the sender chose, like a jump target; the
+            // end of the program is not a function.
+            if entry >= len {
+                anyhow::bail!(
+                    "render entry {} is past the end of the program ({} instructions)",
+                    entry,
+                    len
+                );
+            }
+            leader[entry] = true;
+            has_control = true;
+        }
         for (index, instruction) in instructions.iter().enumerate() {
             match instruction {
                 Instruction::Jump(target)
@@ -671,24 +696,31 @@ impl ControlPlan {
             block_of[index] = blocks - 1;
         }
         block_of[len] = blocks;
-        if blocks > MAX_BASIC_BLOCKS {
+        // The launcher of `render` is a block too.
+        let total = blocks + usize::from(render.is_some());
+        if total > MAX_BASIC_BLOCKS {
             anyhow::bail!(
                 "program has {} basic blocks, exceeds MAX_BASIC_BLOCKS ({})",
-                blocks,
+                total,
                 MAX_BASIC_BLOCKS
             );
         }
         Ok(Some(Self {
             len,
+            render: render.map(|entry| block_of[entry]),
             leader,
             block_of,
             blocks,
         }))
     }
 
-    /// WAT that continues at instruction `target` (at most `len`).
+    /// WAT that continues at instruction `target` (at most `len`). The end of
+    /// the program is the `render` launcher, which is block number `blocks`,
+    /// or the exit when there is no `render`.
     fn goto(&self, target: usize) -> String {
-        if target >= self.len {
+        if target >= self.len && self.render.is_some() {
+            format!("(local.set $pc (i32.const {})) (br $dispatch)", self.blocks)
+        } else if target >= self.len {
             "(br $exit)".to_string()
         } else {
             format!(
@@ -704,17 +736,24 @@ impl ControlPlan {
     /// The code of block `k` is written after the `end` of `$blk{k}`, so a
     /// `br` to `$blk{k}` lands on the start of block `k`, and a block that
     /// does not branch falls through into the next. A `$pc` past the last
-    /// block (the number of blocks) takes the default label and leaves.
+    /// block takes the default label and leaves: that is the number of blocks
+    /// without `render`, and one more with it (the launcher is the last
+    /// block, and that `$pc` is the return address that makes `render` end the
+    /// program).
     fn write_prologue(&self, wat: &mut String) {
+        let labels = self.blocks + usize::from(self.render.is_some());
         wat.push_str("    (local $pc i32)\n");
+        if self.render.is_some() {
+            wat.push_str("    (local $rendered i32)\n");
+        }
         wat.push_str("    block $exit\n");
         wat.push_str("    loop $dispatch\n");
-        for block in (0..self.blocks).rev() {
+        for block in (0..labels).rev() {
             wat.push_str(&format!("    block $blk{}\n", block));
         }
         wat.push_str("    local.get $pc\n");
         wat.push_str("    br_table");
-        for block in 0..self.blocks {
+        for block in 0..labels {
             wat.push_str(&format!(" $blk{}", block));
         }
         wat.push_str(" $exit\n");
@@ -736,6 +775,14 @@ impl HlbToWatCompiler {
     /// is compiled to a `$dispatch` loop over its basic blocks (see
     /// `ControlPlan`); a target equal to the number of instructions ends the
     /// program. `Call` (a built-in by name) is a host call, not control flow.
+    ///
+    /// When `exported_functions` has `render`, the program runs `render` once
+    /// when the top level ends (it falls off the end, jumps there, or runs a
+    /// `Return` with no caller): as a call, so its `Return` ends the program.
+    /// The entry must be an instruction of the program; one past the end is
+    /// refused like a jump target. `render_start` is not read. A `render` that
+    /// takes parameters is refused by the HLS compiler, not here: a hand-built
+    /// one gets no arguments.
     ///
     /// No string of the program is written into the text outside a data
     /// segment, where `escape_wat_string` escapes it. A comment that carried
@@ -1003,7 +1050,11 @@ impl HlbToWatCompiler {
 
         // A program with a jump, a call or a return is run by a program-counter
         // dispatch loop; one without is the straight-line body it always was.
-        let plan = ControlPlan::new(&binary.instructions)?;
+        // `exported_functions["render"]` is the signal for running `render`,
+        // not `render_start`: the compiler also sets that for an `App`
+        // function and leaves it 0 with neither, so 0 cannot say "none".
+        let render = binary.exported_functions.get("render").copied();
+        let plan = ControlPlan::new(&binary.instructions, render)?;
         if let Some(plan) = &plan {
             plan.write_prologue(&mut wat);
         }
@@ -1213,12 +1264,21 @@ impl HlbToWatCompiler {
                     wat.push_str(&format!("    {}\n", plan.goto(*target)));
                 }
                 Instruction::Return => {
-                    // To the caller; with no caller, the end of the program.
+                    // To the caller; with no caller, the end of the program,
+                    // which is the `render` launcher when there is a `render`.
+                    // Whatever is on the value stack stays there.
+                    let no_caller = match plan.as_ref() {
+                        Some(p) if p.render.is_some() => {
+                            format!("(local.set $pc (i32.const {}))", p.blocks)
+                        }
+                        _ => "(br $exit)".to_string(),
+                    };
                     wat.push_str("    ;; Return\n");
                     wat.push_str("    (local.set $pc (call $pop_return))\n");
-                    wat.push_str(
-                        "    (if (i32.lt_s (local.get $pc) (i32.const 0)) (then (br $exit)))\n",
-                    );
+                    wat.push_str(&format!(
+                        "    (if (i32.lt_s (local.get $pc) (i32.const 0)) (then {}))\n",
+                        no_caller
+                    ));
                     wat.push_str("    (br $dispatch)\n");
                 }
 
@@ -1318,6 +1378,25 @@ impl HlbToWatCompiler {
                     wat.push_str(&format!("    (call $query_knowledge_from_stack (i32.const {}) (i32.const {}) (i32.const {}))\n", offset, len, limit));
                 }
             }
+        }
+
+        let launcher = plan
+            .as_ref()
+            .and_then(|p| p.render.map(|entry| (entry, p.blocks)));
+        if let Some((entry, blocks)) = launcher {
+            // The launcher block, after the last instruction. It runs
+            // `render` as a call whose return address is the exit (one past
+            // the last block), once.
+            wat.push_str("    end\n");
+            wat.push_str("    ;; run render once, then exit\n");
+            wat.push_str("    (if (local.get $rendered) (then (br $exit)))\n");
+            wat.push_str("    (local.set $rendered (i32.const 1))\n");
+            wat.push_str(&format!(
+                "    (call $push_return (i32.const {}))\n",
+                blocks + 1
+            ));
+            wat.push_str(&format!("    (local.set $pc (i32.const {}))\n", entry));
+            wat.push_str("    (br $dispatch)\n");
         }
 
         if plan.is_some() {
@@ -3493,5 +3572,240 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    // --- Calls that carry values, and `render` ---------------------------
+
+    fn num(n: f64) -> Instruction {
+        Instruction::Push(serde_json::json!(n))
+    }
+
+    fn var(op: fn(String) -> Instruction, name: &str) -> Instruction {
+        op(name.to_string())
+    }
+
+    /// The numbers shown by the `text` elements of a run, in order.
+    fn text_numbers(result: &WasmExecutionResult) -> Vec<f64> {
+        result
+            .elements
+            .iter()
+            .filter(|e| e.tag == "text")
+            .map(|e| e.attributes["content"].parse::<f64>().unwrap())
+            .collect()
+    }
+
+    /// `fn sub(a, b) { return a - b }`, `let r = sub(10, 4)`, `text r`, laid
+    /// out as the HLS compiler does: the parameters are stored in reverse
+    /// order, and the result is left on the stack for the caller.
+    #[test]
+    fn test_arguments_reach_the_parameters_and_the_result_reaches_the_caller() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![
+            Instruction::Jump(7),
+            var(Instruction::Store, "b"),
+            var(Instruction::Store, "a"),
+            var(Instruction::Load, "a"),
+            var(Instruction::Load, "b"),
+            Instruction::BinOp(spine_protocol::ProtocolBinOp::Sub),
+            Instruction::Return,
+            num(10.0),
+            num(4.0),
+            Instruction::CallTarget(1),
+            var(Instruction::Store, "r"),
+            var(Instruction::Load, "r"),
+            Instruction::DefineTextFromStack,
+            // The parameters are ordinary variables: they outlive the call.
+            var(Instruction::Load, "a"),
+            Instruction::DefineTextFromStack,
+            var(Instruction::Load, "b"),
+            Instruction::DefineTextFromStack,
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(text_numbers(&result), [6.0, 10.0, 4.0]);
+    }
+
+    /// `for 2,000 i { f(i) }` with `f` as a call statement: the call leaves a
+    /// value and the `Pop` after it takes it, so the value stack does not
+    /// grow. `pop` false replaces the `Pop` by a jump to the next
+    /// instruction.
+    fn call_statement_loop(pop: bool) -> SpineBinary {
+        empty_binary(vec![
+            // fn f(x) { return x + 1 }
+            Instruction::Jump(6),
+            var(Instruction::Store, "x"),
+            var(Instruction::Load, "x"),
+            num(1.0),
+            Instruction::BinOp(spine_protocol::ProtocolBinOp::Add),
+            Instruction::Return,
+            // i = 0
+            num(0.0),
+            var(Instruction::Store, "i"),
+            // while i < 2000 {
+            var(Instruction::Load, "i"),
+            num(2000.0),
+            Instruction::BinOp(spine_protocol::ProtocolBinOp::Lt),
+            Instruction::JumpIfNot(20),
+            //   f(i)
+            var(Instruction::Load, "i"),
+            Instruction::CallTarget(1),
+            if pop {
+                Instruction::Pop
+            } else {
+                Instruction::Jump(15)
+            },
+            //   i = i + 1
+            var(Instruction::Load, "i"),
+            num(1.0),
+            Instruction::BinOp(spine_protocol::ProtocolBinOp::Add),
+            var(Instruction::Store, "i"),
+            Instruction::Jump(8),
+            // }
+            event("done"),
+        ])
+    }
+
+    #[test]
+    fn test_a_call_statement_leaves_the_stack_as_it_found_it() {
+        let runtime = WasmRuntime::new().unwrap();
+        let result = runtime.execute(&call_statement_loop(true)).unwrap();
+        assert_eq!(event_names(&result), ["done"]);
+    }
+
+    /// The same loop without the `Pop` is what the cap is for.
+    #[test]
+    fn test_without_the_pop_the_same_loop_hits_the_stack_cap() {
+        let runtime = WasmRuntime::new().unwrap();
+        let msg = err_text(runtime.execute(&call_statement_loop(false)));
+        assert!(msg.contains("MAX_STACK_DEPTH"), "got: {msg}");
+    }
+
+    /// `fn render() { "rendered" }` after a top level that says "top": the
+    /// export runs once, after the top level, as a call.
+    fn render_binary(instructions: Vec<Instruction>, entry: usize) -> SpineBinary {
+        let mut binary = empty_binary(instructions);
+        binary
+            .exported_functions
+            .insert("render".to_string(), entry);
+        binary
+    }
+
+    #[test]
+    fn test_render_runs_once_after_the_top_level() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = render_binary(
+            vec![
+                Instruction::Jump(7),
+                // fn render() { element Root { text 7 } }
+                Instruction::DefineElement {
+                    id: 1,
+                    tag: "Root".to_string(),
+                },
+                event("rendered"),
+                num(7.0),
+                Instruction::DefineTextFromStack,
+                Instruction::Push(serde_json::Value::Null),
+                Instruction::Return,
+                event("top"),
+            ],
+            1,
+        );
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(event_names(&result), ["top", "rendered"]);
+        let tags: Vec<&str> = result.elements.iter().map(|e| e.tag.as_str()).collect();
+        assert_eq!(tags, ["Root", "text"]);
+        assert_eq!(text_numbers(&result), [7.0]);
+    }
+
+    /// A top-level `Return` with a value on the stack ends the top level
+    /// and nothing else: `render` still runs.
+    #[test]
+    fn test_a_top_level_return_with_a_value_is_harmless_and_render_still_runs() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = render_binary(
+            vec![
+                Instruction::Jump(3),
+                event("rendered"),
+                Instruction::Return,
+                num(1.0),
+                Instruction::Return,
+                event("never"),
+            ],
+            1,
+        );
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(event_names(&result), ["rendered"]);
+    }
+
+    #[test]
+    fn test_a_top_level_return_with_a_value_and_no_render_ends_the_program() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![
+            event("a"),
+            num(1.0),
+            Instruction::Return,
+            event("never"),
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(event_names(&result), ["a"]);
+    }
+
+    /// A `render` that jumps to the end of the program does not run again.
+    #[test]
+    fn test_render_is_run_only_once_whatever_it_does() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = render_binary(
+            vec![
+                Instruction::Jump(3),
+                event("rendered"),
+                Instruction::Jump(4),
+                event("top"),
+            ],
+            1,
+        );
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(event_names(&result), ["top", "rendered"]);
+    }
+
+    /// A program that exports `render` but has nothing else to branch on
+    /// still gets a dispatch loop; one without the export does not.
+    #[test]
+    fn test_render_gives_a_straight_line_program_a_dispatch_loop() {
+        let with = HlbToWatCompiler::compile(&render_binary(
+            vec![event("a"), event("b"), Instruction::Return],
+            1,
+        ))
+        .unwrap();
+        assert!(with.contains("loop $dispatch"), "{with}");
+        let without =
+            HlbToWatCompiler::compile(&empty_binary(vec![event("a"), event("b")])).unwrap();
+        assert!(!without.contains("$dispatch"), "{without}");
+    }
+
+    #[test]
+    fn test_a_render_export_out_of_range_is_refused() {
+        for entry in [2, 3, 1_000_000] {
+            let binary = render_binary(vec![event("a"), event("b")], entry);
+            let err = HlbToWatCompiler::compile(&binary).expect_err("entry past the end");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("render entry"), "got: {msg}");
+            assert!(msg.contains("past the end"), "got: {msg}");
+            assert!(WasmRuntime::new().unwrap().execute(&binary).is_err());
+        }
+    }
+
+    /// `render_start` is not the signal: a binary with only that field set
+    /// runs as it always did.
+    #[test]
+    fn test_render_start_alone_runs_nothing_extra() {
+        let runtime = WasmRuntime::new().unwrap();
+        let mut binary = empty_binary(vec![
+            Instruction::Jump(3),
+            event("body"),
+            Instruction::Return,
+            event("top"),
+        ]);
+        binary.render_start = 1;
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(event_names(&result), ["top"]);
     }
 }
