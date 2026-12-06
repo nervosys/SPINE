@@ -706,6 +706,18 @@ impl SpineConfig {
             "server.host is not loopback: every native client has full control of this node, \
              so enable tls.mutual_tls or set server.allow_unauthenticated_remote = true"
         );
+        // A `research` build opens a second listener on `server.host`: the
+        // cluster port. It has no TLS and no authentication, so mutual TLS on
+        // the native listener does not cover it; only the explicit override
+        // lets it bind an address that is not loopback.
+        anyhow::ensure!(
+            !cfg!(feature = "research")
+                || is_loopback_host(&self.server.host)
+                || self.server.allow_unauthenticated_remote,
+            "server.host is not loopback and this is a `research` build: its cluster listener \
+             binds the same host with no authentication, which tls.mutual_tls does not cover; \
+             use a loopback host or set server.allow_unauthenticated_remote = true"
+        );
         for offset in [
             self.server.ws_port_offset,
             self.server.quic_port_offset,
@@ -1036,6 +1048,21 @@ seeds = ["spine://host:seed.example.org:9440/", "10.0.0.7:9440"]
             config.server.host = host.into();
             assert!(config.validate().is_err(), "{host}");
         }
+
+        config.server.allow_unauthenticated_remote = true;
+        assert!(config.validate().is_ok(), "explicit override is accepted");
+    }
+
+    /// Mutual TLS covers the native listener, not the cluster listener a
+    /// `research` build binds on the same host.
+    #[test]
+    fn mutual_tls_admits_a_remote_host_except_in_a_research_build() {
+        let mut config = SpineConfig::default();
+        config.server.host = "192.0.2.10".into();
+        config.tls.enabled = true;
+        config.tls.mutual_tls = true;
+        config.tls.ca_path = "ca.pem".into();
+        assert_eq!(config.validate().is_ok(), !cfg!(feature = "research"));
 
         config.server.allow_unauthenticated_remote = true;
         assert!(config.validate().is_ok(), "explicit override is accepted");
