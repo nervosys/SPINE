@@ -696,11 +696,12 @@ impl Compiler {
                 }
                 ctx.fn_depth -= 1;
                 // A body that ends in `return` has pushed its value already.
+                // and its own `Return`.
                 if !matches!(body.last(), Some(HlsStatement::Return(_))) {
                     ctx.instructions
                         .push(Instruction::Push(serde_json::Value::Null));
+                    ctx.instructions.push(Instruction::Return);
                 }
-                ctx.instructions.push(Instruction::Return);
 
                 let end_idx = ctx.instructions.len();
                 ctx.instructions[jump_over_idx] = Instruction::Jump(end_idx);
