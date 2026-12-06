@@ -13,6 +13,9 @@ mod agentic_sse;
 mod auth;
 mod bounded_json;
 mod credentials;
+// The end-to-end test needs a daemon in mode `required`; a `research` daemon refuses it.
+#[cfg(all(test, not(feature = "research")))]
+mod e2e_required;
 mod gateway_route;
 mod model;
 mod names;
