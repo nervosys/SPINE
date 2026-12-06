@@ -521,3 +521,10 @@ while i < 40 {
         .expect_err("the loop must not run to the end");
     assert!(format!("{err:#}").contains("MAX_VALUE_BYTES"), "{err:#}");
 }
+
+#[test]
+fn a_sum_of_two_untyped_parameters_is_a_string_when_they_are() {
+    // `join` has a `return`, so it is a real call and not inlined.
+    let result = run("fn join(a, b) {\n  let t = a\n  return t + b\n}\nstate s = join(\"x\", \"y\") + \"z\"\nfn render() {\n  element Root {\n    text s\n  }\n}\n");
+    assert_eq!(texts(&result), ["xyz"]);
+}

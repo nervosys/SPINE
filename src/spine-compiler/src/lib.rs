@@ -1199,8 +1199,10 @@ impl Compiler {
                     // both are numbers. A string with a number is an error:
                     // the host gives null for it, so the program is told to
                     // convert with `str(x)`. An operand of unknown (`Any`)
-                    // type is accepted as before; two of them stay a number,
-                    // as before, one of them takes the type of the other.
+                    // type is accepted as before; one of them takes the type
+                    // of the other, and two of them give an unknown type (they
+                    // may be two strings at run time, and the next operator
+                    // accepts `Any` wherever it accepts a number).
                     ProtocolBinOp::Add => match (&lt, &rt) {
                         (HlsType::String, HlsType::String)
                         | (HlsType::String, HlsType::Any)
@@ -1210,9 +1212,10 @@ impl Compiler {
                                 "`+` cannot add a string and a number; convert the number with str(x)"
                             ))
                         }
-                        (HlsType::Number | HlsType::Any, HlsType::Number | HlsType::Any) => {
-                            Ok(HlsType::Number)
-                        }
+                        (HlsType::Any, HlsType::Any) => Ok(HlsType::Any),
+                        (HlsType::Number, HlsType::Number)
+                        | (HlsType::Number, HlsType::Any)
+                        | (HlsType::Any, HlsType::Number) => Ok(HlsType::Number),
                         _ => Err(anyhow::anyhow!("Arithmetic operators require numbers")),
                     },
                     ProtocolBinOp::Sub
@@ -1242,7 +1245,7 @@ impl Compiler {
                 match op {
                     ProtocolUnaryOp::Not => Ok(HlsType::Boolean),
                     ProtocolUnaryOp::Neg => {
-                        if t == HlsType::Number {
+                        if t == HlsType::Number || t == HlsType::Any {
                             Ok(HlsType::Number)
                         } else {
                             Err(anyhow::anyhow!("Negation requires a number"))
@@ -2605,52 +2608,13 @@ fn parse_statement(input: &str) -> IResult<&str, HlsStatement> {
         parse_assign_stmt,
         parse_call_stmt,
         parse_text_stmt,
-        parse_emit_stmt,
         parse_navigate_stmt,
         parse_search_stmt,
-        parse_remember_stmt,
-        parse_query_memory_stmt,
         parse_return_stmt,
         parse_comment,
         parse_capability_stmt,
     ))
     .parse(input)
-}
-
-fn parse_remember_stmt(input: &str) -> IResult<&str, HlsStatement> {
-    let (input, _) = multispace0(input)?;
-    let (input, _) = tag("remember").parse(input)?;
-    let (input, _) = multispace0(input)?;
-    let (input, _) = nom_char('(').parse(input)?;
-    let (input, key) = parse_expr(input)?;
-    let (input, _) = (multispace0, nom_char(','), multispace0).parse(input)?;
-    let (input, value) = parse_expr(input)?;
-    let (input, _) = nom_char(')').parse(input)?;
-    Ok((
-        input,
-        HlsStatement::Remember {
-            key,
-            value,
-            tags: vec!["hls".to_string()],
-        },
-    ))
-}
-
-fn parse_query_memory_stmt(input: &str) -> IResult<&str, HlsStatement> {
-    let (input, _) = multispace0(input)?;
-    let (input, _) = tag("query_memory").parse(input)?;
-    let (input, _) = multispace0(input)?;
-    let (input, _) = nom_char('(').parse(input)?;
-    let (input, query) = parse_expr(input)?;
-    let (input, _) = nom_char(')').parse(input)?;
-    Ok((
-        input,
-        HlsStatement::QueryMemory {
-            query,
-            tags: vec![],
-            limit: 5,
-        },
-    ))
 }
 
 fn parse_capability_stmt(input: &str) -> IResult<&str, HlsStatement> {
@@ -2763,8 +2727,10 @@ fn parse_call_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let (input, _) = multispace0(input)?;
     let (input, _) = nom_char('(').parse(input)?;
     let _guard = DepthGuard::enter(input)?;
+    let (input, _) = multispace0(input)?;
     let (input, args) =
         separated_list0((multispace0, nom_char(','), multispace0), parse_expr).parse(input)?;
+    let (input, _) = multispace0(input)?;
     let (input, _) = nom_char(')').parse(input)?;
     Ok((
         input,
@@ -3045,27 +3011,6 @@ fn parse_text_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let (input, expr) = parse_expr(input)?;
 
     Ok((input, HlsStatement::Text(expr)))
-}
-
-fn parse_emit_stmt(input: &str) -> IResult<&str, HlsStatement> {
-    let (input, _) = multispace0(input)?;
-    let (input, _) = tag("emit").parse(input)?;
-    let (input, _) = multispace0(input)?;
-    let (input, _) = nom_char('(').parse(input)?;
-    let (input, _) = multispace0(input)?;
-    let (input, event) = parse_string_lit(input)?;
-    let (input, _) = multispace0(input)?;
-    let (input, payload) = opt(preceded((nom_char(','), multispace0), parse_expr)).parse(input)?;
-    let (input, _) = multispace0(input)?;
-    let (input, _) = nom_char(')').parse(input)?;
-
-    Ok((
-        input,
-        HlsStatement::Emit {
-            event: event.to_string(),
-            payload: payload.unwrap_or(HlsExpr::Object(Vec::new())),
-        },
-    ))
 }
 
 fn parse_comment(input: &str) -> IResult<&str, HlsStatement> {
@@ -3432,8 +3377,8 @@ mod tests {
                 Instruction::Pop,
             ]
         );
-        // remember and emit are routed to the call statement by the grammar
-        // (a call is tried before the dedicated statements).
+        // remember and emit are ordinary host calls: the grammar has no
+        // dedicated statement for them.
         let binary = Compiler::compile("remember(\"k\", 1)\nemit(\"e\")").unwrap();
         assert_eq!(
             binary.instructions,
@@ -3453,6 +3398,94 @@ mod tests {
                 Instruction::Pop,
             ]
         );
+    }
+
+    #[test]
+    fn test_whitespace_inside_call_parentheses_changes_nothing() {
+        let user = "fn f(a, b) {\n  return a\n}\n";
+        for (prelude, name) in [(user, "f"), ("", "print")] {
+            for form in ["{c}", "let x = {c}"] {
+                let compile = |call: &str| {
+                    let src = format!("{prelude}{}", form.replace("{c}", call));
+                    Compiler::compile(&src)
+                        .unwrap_or_else(|e| panic!("{src:?} does not compile: {e}"))
+                        .instructions
+                };
+                let tight = compile(&format!("{name}(1,2)"));
+                assert_eq!(tight, compile(&format!("{name}( 1, 2 )")), "{name} {form}");
+                assert_eq!(tight, compile(&format!("{name}(1 , 2)")), "{name} {form}");
+                assert_eq!(
+                    tight,
+                    compile(&format!("{name}(\n  1,\n  2\n)")),
+                    "{name} {form}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_call_with_no_arguments_may_hold_whitespace() {
+        let tight = Compiler::compile("print()").unwrap().instructions;
+        assert_eq!(
+            tight,
+            vec![
+                Instruction::Call {
+                    name: "print".to_string(),
+                    num_args: 0
+                },
+                Instruction::Pop,
+            ]
+        );
+        assert_eq!(Compiler::compile("print( )").unwrap().instructions, tight);
+        assert_eq!(Compiler::compile("print(\n)").unwrap().instructions, tight);
+        let expr = Compiler::compile("let x = len()").unwrap().instructions;
+        assert_eq!(
+            Compiler::compile("let x = len( )").unwrap().instructions,
+            expr
+        );
+    }
+
+    #[test]
+    fn test_emit_with_and_without_spaces_is_the_same_call() {
+        let want = vec![
+            push_str("x"),
+            Instruction::Call {
+                name: "emit".to_string(),
+                num_args: 1,
+            },
+            Instruction::Pop,
+        ];
+        assert_eq!(Compiler::compile("emit(\"x\")").unwrap().instructions, want);
+        assert_eq!(
+            Compiler::compile("emit( \"x\" )").unwrap().instructions,
+            want
+        );
+    }
+
+    #[test]
+    fn test_plus_of_two_unknown_operands_is_unknown() {
+        for src in [
+            "fn join(a, b) {\n  return a + b\n}\nlet s = join(\"x\", \"y\") + \"z\"",
+            "fn f(a, b) {\n  let c = a + b\n  return c + \"x\"\n}\nlet s = f(\"x\", \"y\")",
+            "fn f(a, b) {\n  let c = a + b\n  return c + 1\n}\nlet s = f(1, 2)",
+            "fn f(a, b) {\n  return -(a + b)\n}\nlet s = f(1, 2)",
+        ] {
+            Compiler::type_check(src).unwrap_or_else(|e| panic!("{src:?}: {e:?}"));
+            Compiler::compile(src).unwrap_or_else(|e| panic!("{src:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn test_a_parameter_sum_is_still_usable_in_arithmetic() {
+        let src = "fn f(a, b) {\n  return (a + b) * 2\n}\nlet n = f(1, 2)";
+        Compiler::type_check(src).unwrap();
+        Compiler::compile(src).unwrap();
+    }
+
+    #[test]
+    fn test_a_string_plus_a_number_is_still_refused() {
+        let err = Compiler::compile("let x = \"a\" + 1").expect_err("string + number");
+        assert!(err.to_string().contains("str(x)"), "{err}");
     }
 
     #[test]
