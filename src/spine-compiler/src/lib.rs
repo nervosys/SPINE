@@ -7,7 +7,7 @@ use nom::{
     character::complete::{char as nom_char, digit1, multispace0, multispace1},
     combinator::{map, opt, recognize, value},
     multi::{many0, separated_list0},
-    sequence::{preceded, terminated},
+    sequence::preceded,
     IResult, Parser,
 };
 use spine_protocol::{
