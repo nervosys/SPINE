@@ -4470,7 +4470,7 @@ mod tests {
     /// take a nesting level each.
     #[test]
     fn test_a_long_else_if_chain_compiles() {
-        assert!(40 > MAX_PARSE_NESTING);
+        const { assert!(40 > MAX_PARSE_NESTING) };
         let binary = Compiler::compile(&else_if_chain(40)).unwrap();
         // The first `if`, 40 links and the last `else`.
         assert_eq!(print_calls(&binary), 42);
