@@ -12,6 +12,7 @@
 mod agentic_sse;
 mod auth;
 mod bounded_json;
+mod credentials;
 mod gateway_route;
 mod model;
 mod names;
@@ -158,6 +159,13 @@ struct AppState {
     /// Idle time after which a session is reaped. `SPINE_GATEWAY_SESSION_IDLE_SECS`,
     /// read once at startup in `main`.
     session_idle_secs: u64,
+    /// The gateway's own authority credentials for its calls to the backend,
+    /// from `SPINE_GATEWAY_AUTH_CHAIN`, `_KEY` and `_NODE_KEY` (see
+    /// `credentials.rs`), read once at startup in `main`. `None` (the default):
+    /// no credentials are attached and nothing changes. `Some`: every command
+    /// the gateway sends to the backend is signed with them, so anyone holding
+    /// the gateway's bearer token can do what the chain grants.
+    credentials: Option<spine_agent::authority::Credentials>,
 }
 
 /// Concurrent requests the gateway will take on the large-JSON routes.
@@ -203,6 +211,7 @@ impl AppState {
             session_insert_lock: std::sync::Mutex::new(()),
             json_permits: Arc::new(Semaphore::new(JSON_BODY_PERMITS)),
             session_idle_secs: SESSION_IDLE_TIMEOUT.as_secs(),
+            credentials: None,
         }
     }
 }
@@ -445,6 +454,51 @@ fn select_backend_addr<'a>(
     }
 }
 
+/// What a caller is told when it asks for another backend and overrides are off.
+const OVERRIDE_REFUSED: &str = "backend_addr override is not permitted";
+/// What a caller is told when it asks for another backend while the gateway
+/// holds authority credentials.
+const CREDENTIALS_PIN_REFUSED: &str = "backend_addr override is not permitted while the gateway \
+     holds authority credentials: they are bound to the configured node";
+
+/// [`select_backend_addr`] with the credentials taken into account. The
+/// gateway's credentials name one node's key, so with them configured a session
+/// may use only the configured address, whatever `allow_override` says: an
+/// invocation signed for one node must not be addressed to another, and signed
+/// invocations must not be sent to an address a caller chose. Both refusals are
+/// 403.
+fn select_backend_addr_for<'a>(
+    requested: Option<&'a str>,
+    configured: &'a str,
+    allow_override: bool,
+    credentials_on: bool,
+) -> Result<&'a str, &'static str> {
+    if credentials_on {
+        return match requested {
+            None => Ok(configured),
+            Some(a) if a == configured => Ok(a),
+            Some(_) => Err(CREDENTIALS_PIN_REFUSED),
+        };
+    }
+    select_backend_addr(requested, configured, allow_override).ok_or(OVERRIDE_REFUSED)
+}
+
+/// The HTTP answer for a failed call to the backend.
+///
+/// With credentials configured, the node's refusal for lack of authority
+/// (`authority_step_N`: the gateway's chain does not cover the command, has
+/// expired or was revoked) is 403 and is never retried. Every other failure,
+/// and every failure without credentials, is 502: a connection that failed, a
+/// node that is not in mode `required` (the client refuses before it signs), a
+/// receipt that does not verify, a command that failed for its own reasons.
+fn backend_error(credentials_on: bool, error: &anyhow::Error) -> ApiError {
+    if credentials_on && credentials::is_authority_refusal(error) {
+        err(StatusCode::FORBIDDEN, error)
+    } else {
+        err(StatusCode::BAD_GATEWAY, error)
+    }
+}
+
 /// Refuse an oversized input with 413 (checked before any permit is taken).
 fn check_size(len: usize, max: usize, what: &str) -> Result<(), ApiError> {
     if len > max {
@@ -493,19 +547,20 @@ where
 }
 
 /// Await one call to the origin with the gateway-side deadline: 502 with the
-/// backend's error, or 504 when `BACKEND_CALL_TIMEOUT` passes.
+/// backend's error (403 for an authority refusal when credentials are
+/// configured, see `backend_error`), or 504 when `BACKEND_CALL_TIMEOUT` passes.
 ///
 /// A call abandoned at the deadline leaves its request on the connection and
 /// its reply unread, so the client is no longer in step with the origin. The
 /// session is removed; the connection closes when the caller lets go of it.
-async fn backend_call<T, E: std::fmt::Display>(
+async fn backend_call<T>(
     state: &AppState,
     id: Uuid,
-    fut: impl std::future::Future<Output = Result<T, E>>,
+    fut: impl std::future::Future<Output = anyhow::Result<T>>,
 ) -> Result<T, ApiError> {
     match tokio::time::timeout(BACKEND_CALL_TIMEOUT, fut).await {
         Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(err(StatusCode::BAD_GATEWAY, e)),
+        Ok(Err(e)) => Err(backend_error(state.credentials.is_some(), &e)),
         Err(_) => {
             state.sessions.remove(&id);
             Err(err(
@@ -527,7 +582,7 @@ async fn backend_call<T, E: std::fmt::Display>(
     request_body = CreateSessionReq,
     responses(
         (status = 201, description = "Session created", body = SessionInfo),
-        (status = 403, description = "backend_addr override not permitted", body = ErrorResponse),
+        (status = 403, description = "backend_addr override not permitted (always, while the gateway holds authority credentials)", body = ErrorResponse),
         (status = 502, description = "Backend connection failed", body = ErrorResponse),
         (status = 503, description = "Capacity exceeded", body = ErrorResponse),
     )
@@ -537,16 +592,17 @@ async fn create_session(
     Json(req): Json<CreateSessionReq>,
 ) -> Result<(StatusCode, Json<SessionInfo>), (StatusCode, Json<ErrorResponse>)> {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
-    let Some(addr) = select_backend_addr(
+    let addr = match select_backend_addr_for(
         req.backend_addr.as_deref(),
         &state.backend_addr,
         state.allow_backend_override,
-    ) else {
-        state.errors_total.fetch_add(1, Ordering::Relaxed);
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            "backend_addr override is not permitted",
-        ));
+        state.credentials.is_some(),
+    ) {
+        Ok(addr) => addr,
+        Err(message) => {
+            state.errors_total.fetch_add(1, Ordering::Relaxed);
+            return Err(err(StatusCode::FORBIDDEN, message));
+        }
     };
     if state.sessions.len() >= state.max_sessions {
         state.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -556,7 +612,7 @@ async fn create_session(
     // unresolved are not distinguishable from outside.
     let client = match tokio::time::timeout(BACKEND_CALL_TIMEOUT, AgentClient::connect(addr)).await
     {
-        Ok(Ok(c)) => c,
+        Ok(Ok(c)) => credentials::attach(state.credentials.as_ref(), c),
         Ok(Err(e)) => {
             tracing::warn!(backend = %addr, "backend connect failed: {e}");
             state.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -1022,6 +1078,28 @@ async fn main() -> anyhow::Result<()> {
     }
     state.session_idle_secs =
         parse_session_idle_secs(std::env::var(SESSION_IDLE_ENV).ok().as_deref())?;
+    // Opt-in authority credentials. A bad or partial setting is an error here,
+    // before anything listens: the gateway never falls back to calling the
+    // backend without the credentials it was told to use.
+    state.credentials = credentials::credentials_from_env()?;
+    if let Some(credentials) = &state.credentials {
+        tracing::warn!(
+            node = %spine_core::authority_files::to_hex(&credentials.node()),
+            "Authority credentials ENABLED ({}, {}, {}): the gateway signs every command it \
+             sends to the backend. Anyone who holds the gateway's bearer token can now do \
+             everything the gateway's chain grants. Keep the chain narrow and short-lived; \
+             per-caller authority is not implemented.",
+            credentials::CHAIN_ENV,
+            credentials::KEY_ENV,
+            credentials::NODE_KEY_ENV,
+        );
+        if state.allow_backend_override {
+            tracing::warn!(
+                "SPINE_GATEWAY_ALLOW_BACKEND_OVERRIDE=1 is ignored while authority credentials \
+                 are configured: sessions use the configured backend only"
+            );
+        }
+    }
     let state = Arc::new(state);
     tokio::spawn(session_reaper(Arc::clone(&state)));
 
@@ -1256,6 +1334,149 @@ mod tests {
             select_backend_addr(Some("10.0.0.1:22"), cfg, true),
             Some("10.0.0.1:22")
         );
+    }
+
+    #[test]
+    fn test_select_backend_addr_for_without_credentials_is_unchanged() {
+        let cfg = "127.0.0.1:9000";
+        assert_eq!(select_backend_addr_for(None, cfg, false, false), Ok(cfg));
+        assert_eq!(
+            select_backend_addr_for(Some("10.0.0.1:22"), cfg, false, false),
+            Err(OVERRIDE_REFUSED)
+        );
+        assert_eq!(
+            select_backend_addr_for(Some("10.0.0.1:22"), cfg, true, false),
+            Ok("10.0.0.1:22")
+        );
+    }
+
+    #[test]
+    fn test_select_backend_addr_for_with_credentials_pins_the_node() {
+        let cfg = "127.0.0.1:9000";
+        for allow_override in [false, true] {
+            assert_eq!(
+                select_backend_addr_for(None, cfg, allow_override, true),
+                Ok(cfg)
+            );
+            assert_eq!(
+                select_backend_addr_for(Some(cfg), cfg, allow_override, true),
+                Ok(cfg)
+            );
+            let refused = select_backend_addr_for(Some("10.0.0.1:22"), cfg, allow_override, true);
+            assert_eq!(refused, Err(CREDENTIALS_PIN_REFUSED));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_session_refuses_another_backend_with_credentials() {
+        // The refusal comes before any connection is tried, so this needs no
+        // backend. The credentials are built from files by the tests in
+        // `credentials.rs`; here only the state's choice matters.
+        let mut state = AppState::new(&SpineConfig::default());
+        state.allow_backend_override = true;
+        state.credentials = Some(test_credentials());
+        let state = Arc::new(state);
+        let result = create_session(
+            State(Arc::clone(&state)),
+            Json(CreateSessionReq {
+                backend_addr: Some("10.0.0.1:22".to_string()),
+            }),
+        )
+        .await;
+        let (status, body) = result.err().expect("the override must be refused");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            body.0.error.contains("authority credentials"),
+            "{:?}",
+            body.0
+        );
+        assert_eq!(state.errors_total.load(Ordering::Relaxed), 1);
+        assert!(state.sessions.is_empty());
+    }
+
+    /// Credentials for a state that never connects: a one-grant chain made in
+    /// memory with the same functions the CLI uses.
+    fn test_credentials() -> spine_agent::authority::Credentials {
+        use spine_agent::authority::{Action, Effect};
+        use spine_core::authority_files as files;
+        let node = spine_protocol::identify::SigningKey::from_bytes(&[9; 32]);
+        let gateway = spine_protocol::identify::SigningKey::from_bytes(&[3; 32]);
+        let request = files::GrantRequest {
+            audience: gateway.verifying_key().to_bytes(),
+            role: "service".to_string(),
+            areas: vec!["names".to_string()],
+            actions: vec![Action::Invoke],
+            effect: Effect::Reversible,
+            delegable: 0,
+            limits: files::limits(None, None, None, None),
+            now: files::unix_now(),
+            ttl_secs: 3_600,
+            nonce: [1; 16],
+        };
+        let grant = files::issue_root(&node, &request).unwrap();
+        spine_agent::authority::Credentials::new(
+            gateway,
+            vec![grant.encode().unwrap()],
+            node.verifying_key().to_bytes(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_backend_error_maps_an_authority_refusal_to_403() {
+        use spine_protocol::native::NativeError;
+        let refusal = anyhow::Error::from(NativeError::Remote {
+            code: "authority_step_10".to_string(),
+            message: "refused".to_string(),
+            details: None,
+        });
+        let (status, body) = backend_error(true, &refusal);
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.0.error.contains("authority_step_10"), "{:?}", body.0);
+
+        // Without credentials the answer is what it always was.
+        let (status, _) = backend_error(false, &refusal);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+        // Anything else is 502, with or without credentials: a refusal of the
+        // client to sign for a node that does not enforce, a receipt that does
+        // not verify, a command's own error.
+        for other in [
+            anyhow::anyhow!("the node's authority mode is Audit, and these credentials require a node that enforces"),
+            anyhow::anyhow!("unexpected message: the receipt: bad signature"),
+            anyhow::Error::from(NativeError::Remote {
+                code: "invalid_request".to_string(),
+                message: "bad".to_string(),
+                details: None,
+            }),
+        ] {
+            let (status, body) = backend_error(true, &other);
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert!(!body.0.error.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_backend_call_maps_an_authority_refusal() {
+        use spine_protocol::native::NativeError;
+        let mut state = AppState::new(&SpineConfig::default());
+        state.credentials = Some(test_credentials());
+        let refused = || async {
+            Err::<(), anyhow::Error>(anyhow::Error::from(NativeError::Remote {
+                code: "authority_step_7".to_string(),
+                message: "refused".to_string(),
+                details: None,
+            }))
+        };
+        let (status, _) = backend_call(&state, Uuid::new_v4(), refused())
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        state.credentials = None;
+        let (status, _) = backend_call(&state, Uuid::new_v4(), refused())
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
     }
 
     #[test]

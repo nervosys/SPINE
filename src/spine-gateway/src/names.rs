@@ -121,7 +121,7 @@ pub async fn upload_resource(
         Box::pin(async move { client.publish_resource(&record, &content_type, data).await })
     })
     .await
-    .map_err(upstream)?;
+    .map_err(|e| upstream(&state, e))?;
     Ok((StatusCode::CREATED, Json(value)))
 }
 
@@ -189,7 +189,7 @@ pub async fn download_resource(
     .await;
     match result {
         Ok(response) => response,
-        Err(error) => upstream(error).into_response(),
+        Err(error) => upstream(&state, error).into_response(),
     }
 }
 
@@ -338,24 +338,35 @@ where
     F: for<'a> FnMut(&'a mut AgentClient<TcpStream>) -> OriginFut<'a, T>,
 {
     if let Some(mut client) = state.origin_pool.take() {
-        if let Ok(value) = op(&mut client).await {
-            state.origin_pool.put(client);
-            return Ok(value);
+        match op(&mut client).await {
+            Ok(value) => {
+                state.origin_pool.put(client);
+                return Ok(value);
+            }
+            // The node answered and refused for lack of authority: a fresh
+            // connection would be refused the same way, so it is not tried.
+            Err(error) if crate::credentials::is_authority_refusal(&error) => return Err(error),
+            // Otherwise fall through and try once on a connection we know is fresh.
+            Err(_) => {}
         }
-        // Fall through and try once on a connection we know is fresh.
     }
 
-    let mut client = AgentClient::connect(&state.backend_addr)
-        .await
-        .map_err(|e| anyhow::anyhow!("origin unreachable: {e}"))?;
+    let mut client = crate::credentials::attach(
+        state.credentials.as_ref(),
+        AgentClient::connect(&state.backend_addr)
+            .await
+            .map_err(|e| anyhow::anyhow!("origin unreachable: {e}"))?,
+    );
     let value = op(&mut client).await?;
     state.origin_pool.put(client);
     Ok(value)
 }
 
-/// Map an origin failure to a gateway response.
-fn upstream(e: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
-    err(StatusCode::BAD_GATEWAY, e)
+/// Map an origin failure to a gateway response: 502, or 403 when the gateway
+/// holds credentials and the node refused the command for lack of authority
+/// (`crate::backend_error`).
+fn upstream(state: &AppState, e: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
+    crate::backend_error(state.credentials.is_some(), &e)
 }
 
 /// Decode a hex content hash from `if_none_match`.
@@ -519,7 +530,7 @@ pub async fn resolve_name(
         Box::pin(async move { c.resolve_name(&name, if_none_match).await })
     })
     .await
-    .map_err(upstream)?;
+    .map_err(|e| upstream(&state, e))?;
     Ok(into_response(resolution))
 }
 
@@ -543,7 +554,7 @@ pub async fn resolve_names(
         Box::pin(async move { c.resolve_names(&names).await })
     })
     .await
-    .map_err(upstream)?;
+    .map_err(|e| upstream(&state, e))?;
     // The batch itself always succeeds; per-name outcomes travel in the body,
     // because one unresolvable name in a dozen is not a failed request.
     Ok(Json(ResolveBatchResponse {
@@ -572,7 +583,7 @@ pub async fn find_providers(
         Box::pin(async move { c.find_providers(&capability, limit).await })
     })
     .await
-    .map_err(upstream)?;
+    .map_err(|e| upstream(&state, e))?;
     Ok(Json(body))
 }
 
@@ -600,7 +611,15 @@ pub async fn publish_name(
         Box::pin(async move { c.publish_name(record).await })
     })
     .await
-    .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    .map_err(|e| {
+        // The node's refusal for lack of authority is the gateway chain's
+        // limit, not a bad record: 403, as everywhere else.
+        if state.credentials.is_some() && crate::credentials::is_authority_refusal(&e) {
+            upstream(&state, e)
+        } else {
+            err(StatusCode::BAD_REQUEST, e)
+        }
+    })?;
     Ok((StatusCode::CREATED, Json(body)))
 }
 
@@ -629,7 +648,7 @@ pub async fn fetch_name(
         Box::pin(async move { c.fetch_name(&name, if_none_match).await })
     })
     .await
-    .map_err(upstream)?;
+    .map_err(|e| upstream(&state, e))?;
     Ok(Json(body))
 }
 
@@ -654,7 +673,7 @@ pub async fn crawl_names(
         Box::pin(async move { c.crawl_names(&seed, max_depth, max_visits).await })
     })
     .await
-    .map_err(upstream)?;
+    .map_err(|e| upstream(&state, e))?;
     Ok(Json(body))
 }
 
