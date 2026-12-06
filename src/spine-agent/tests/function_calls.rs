@@ -452,7 +452,7 @@ fn the_example_programs_execute() {
         .filter(|path| !path.to_string_lossy().ends_with("_invalid.hls"))
         .collect();
     names.sort();
-    assert!(names.len() >= 11, "found {names:?}");
+    assert!(names.len() >= 12, "found {names:?}");
     let runtime = WasmRuntime::new().expect("runtime");
     for path in names {
         let source = std::fs::read_to_string(&path).expect("read");
@@ -597,16 +597,190 @@ fn a_for_over_a_list_that_is_not_a_literal_does_not_compile() {
 }
 
 #[test]
-fn ternary_property_and_index_do_not_parse() {
-    // The grammar has no syntax for them, so they never reach the compiler
-    // (which also refuses them if built by hand: a unit test there).
+fn the_ternary_and_assignment_to_an_access_do_not_parse() {
+    // The grammar has no syntax for a ternary, so it never reaches the
+    // compiler (which also refuses it if built by hand: a unit test there).
+    // Values are immutable: an access cannot be assigned to.
     for source in [
         "let x = true ? 1 : 2",
-        "let xs = [1]\nlet y = xs[0]",
-        "let o = object(\"p\", 1)\nlet y = o.p",
+        "let o = {a: 1}\no.a = 2",
+        "let xs = [1]\nxs[0] = 2",
     ] {
         compile_error(source);
     }
+}
+
+#[test]
+fn an_object_literal_property_is_read_and_rendered_as_text() {
+    let setup = "let user = {name: \"Ada\", \"home town\": \"London\", age: 36}";
+    assert_eq!(texts(&show(setup, "user.name")), ["Ada"]);
+    assert_eq!(texts(&show(setup, "user[\"home town\"]")), ["London"]);
+    assert_eq!(numbers(&show(setup, "user.age")), [36.0]);
+    assert_eq!(texts(&show(setup, "str(user.age)")), ["36"]);
+    assert_eq!(texts(&show(setup, "user.name + \"!\"")), ["Ada!"]);
+    assert_eq!(
+        texts(&show(setup, "str({a: 1, b: \"x\"})")),
+        ["{\"a\":1.0,\"b\":\"x\"}"]
+    );
+    // The empty object, a trailing comma, a newline inside, a repeated key.
+    assert_eq!(texts(&show("", "str({})")), ["{}"]);
+    assert_eq!(
+        numbers(&show("let o = {\n  a: 1,\n  a: 2,\n}", "o.a")),
+        [2.0]
+    );
+}
+
+#[test]
+fn nested_objects_and_access_chains() {
+    let setup = "let c = {a: {b: {c: \"deep\"}}, l: [10, 20, {k: \"in list\"}]}";
+    assert_eq!(texts(&show(setup, "c.a.b.c")), ["deep"]);
+    assert_eq!(texts(&show(setup, "c.l[2].k")), ["in list"]);
+    assert_eq!(numbers(&show(setup, "c.l[1]")), [20.0]);
+    assert_eq!(texts(&show("", "{a: {b: \"x\"}}.a.b")), ["x"]);
+    assert_eq!(numbers(&show("", "[1, 2][0]")), [1.0]);
+    assert_eq!(numbers(&show("let i = 1", "[10, 20][i]")), [20.0]);
+}
+
+#[test]
+fn a_list_with_values_that_are_not_constants_runs() {
+    let setup = "let n = 3\nlet xs = [n, n + 1, str(n)]";
+    assert_eq!(numbers(&show(setup, "xs[1]")), [4.0]);
+    assert_eq!(texts(&show(setup, "xs[2]")), ["3"]);
+    assert_eq!(numbers(&show(setup, "len(xs)")), [3.0]);
+}
+
+#[test]
+fn a_list_of_objects_is_indexed_then_read() {
+    let setup = "let rows = [{name: \"x\", n: 1}, {name: \"y\", n: 2}]";
+    assert_eq!(texts(&show(setup, "rows[1].name")), ["y"]);
+    assert_eq!(numbers(&show(setup, "rows[0].n + rows[1].n")), [3.0]);
+}
+
+#[test]
+fn a_missing_key_or_a_bad_index_is_null_and_does_not_crash() {
+    let setup = "let o = {a: 1}\nlet xs = [1, 2]";
+    for expr in [
+        "o.zz",
+        "o.zz.yy",
+        "o[0]",
+        "xs[5]",
+        "xs[-1]",
+        "xs[0.5]",
+        "xs[\"a\"]",
+        "xs.a",
+        "o.a.b",
+        "o.a[0]",
+        "\"abc\"[3]",
+        "\"abc\"[-1]",
+        "\"abc\".len",
+        "[][0]",
+        "{}.a",
+    ] {
+        assert_eq!(texts(&show(setup, expr)), ["null"], "{expr}");
+    }
+}
+
+#[test]
+fn a_string_is_indexed_by_character() {
+    let setup = "let s = \"h\u{e9}llo\"";
+    assert_eq!(texts(&show(setup, "s[0]")), ["h"]);
+    assert_eq!(texts(&show(setup, "s[1]")), ["\u{e9}"]);
+    assert_eq!(texts(&show(setup, "s[4]")), ["o"]);
+    assert_eq!(texts(&show(setup, "s[5]")), ["null"]);
+}
+
+#[test]
+fn a_function_returns_an_object_and_the_caller_reads_a_property() {
+    // `make` has two statements, so it is a real call; `mk` is one return and
+    // is inlined, with its parameter replaced inside the literal.
+    let setup = "fn make(n) {
+  let o = {id: n, label: \"item\"}
+  return o
+}
+fn mk(n) {
+  return {id: n, twice: n * 2}
+}
+let r = make(7)";
+    assert_eq!(numbers(&show(setup, "r.id")), [7.0]);
+    assert_eq!(texts(&show(setup, "r.label")), ["item"]);
+    assert_eq!(numbers(&show(setup, "make(8).id")), [8.0]);
+    assert_eq!(numbers(&show(setup, "mk(9).id")), [9.0]);
+    assert_eq!(numbers(&show(setup, "mk(9).twice")), [18.0]);
+}
+
+#[test]
+fn an_object_literal_in_a_function_can_hold_a_local_and_a_parameter() {
+    let setup = "fn build(p) {
+  let l = p + 1
+  for i in [10, 20] {
+    l = l + i
+  }
+  return {param: p, local: l, sum: p + l, again: {p: p}.p}
+}
+let r = build(4)";
+    assert_eq!(numbers(&show(setup, "r.param")), [4.0]);
+    assert_eq!(numbers(&show(setup, "r.local")), [35.0]);
+    assert_eq!(numbers(&show(setup, "r.sum")), [39.0]);
+    assert_eq!(numbers(&show(setup, "r.again")), [4.0]);
+    // A recursive call keeps its own parameter inside the object.
+    let setup = "fn depth(n) {
+  if n <= 0 {
+    return {n: 0}
+  }
+  let inner = depth(n - 1)
+  return {n: n, below: inner}
+}
+let d = depth(3)";
+    assert_eq!(numbers(&show(setup, "d.n")), [3.0]);
+    assert_eq!(numbers(&show(setup, "d.below.below.n")), [1.0]);
+    assert_eq!(numbers(&show(setup, "d.below.below.below.n")), [0.0]);
+}
+
+#[test]
+fn a_user_function_named_get_or_object_does_not_change_literals_or_access() {
+    let setup = "fn get(a, b) {
+  let z = 0
+  return z
+}
+fn object(a) {
+  let z = 0
+  return z
+}
+let o = {a: 5}";
+    assert_eq!(numbers(&show(setup, "o.a")), [5.0]);
+    assert_eq!(numbers(&show(setup, "[6][0]")), [6.0]);
+}
+
+#[test]
+fn an_access_is_a_condition_and_a_loop_bound_in_statements() {
+    let result = run("let o = {a: 1, list: [1, 2]}
+if o.a == 1 {
+  element Yes {}
+}
+if o.list[1] == 3 {
+  element No {}
+}
+state i = 0
+while i < o.list[1] {
+  element Tick {}
+  i = i + 1
+}
+");
+    assert_eq!(tags(&result), ["Yes", "Tick", "Tick"]);
+}
+
+#[test]
+fn an_object_literal_of_the_most_pairs_runs_and_one_more_does_not_compile() {
+    let pairs = |n: usize| -> String {
+        (0..n)
+            .map(|i| format!("k{i}: {i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let setup = format!("let o = {{{}}}", pairs(16));
+    assert_eq!(numbers(&show(&setup, "o.k15")), [15.0]);
+    let msg = compile_error(&format!("let o = {{{}}}", pairs(17)));
+    assert!(msg.contains("exceeds limit"), "{msg}");
 }
 
 /// `render` of the autonomous-search example reads `step`, which the top

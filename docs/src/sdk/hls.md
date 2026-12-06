@@ -60,8 +60,7 @@ let neg = -5
 let rest = 7 % 3         // 1
 ```
 
-`/` and `%` give null for a zero divisor. There is no conditional expression,
-property access or indexing.
+`/` and `%` give null for a zero divisor. There is no conditional expression.
 
 `+` joins two strings and adds two numbers. A string with a number is a type
 error: convert the number with `str(x)`.
@@ -73,6 +72,55 @@ state label = "items: " + str(3)    // items: 3
 A join that would pass the host's string size limit (64 KiB) stops the run
 with a `MAX_VALUE_BYTES` error, so doubling a string in a loop ends in that
 error rather than in memory.
+
+### Lists, objects and access
+
+```
+let user = {
+    name: "Ada",
+    "home town": "London",
+    langs: ["en", "fr"],
+}
+let rows = [{title: "a", n: 1}, {title: "b", n: 2}]
+let first = rows[0].title    // "a"
+let fr = user.langs[1]       // "fr"
+let city = user["home town"] // "London"
+let c = "héllo"[1]           // "é"
+let missing = user.age       // null
+```
+
+A key is an identifier or a string literal, and a trailing comma is allowed.
+There are no comments inside a literal. Grammar (expression position only):
+
+```
+object  = "{" [ pair { "," pair } [ "," ] ] "}"
+pair    = ( identifier | string ) ":" expr
+access  = primary { "." identifier | "[" expr "]" }
+```
+
+- `[a, b, ...]` is a list of any expressions, not only constants; it is the
+  `list` built-in.
+- An object literal is the `object` built-in. A repeated key keeps the last
+  value. A literal has at most 16 pairs (a longer one is a parse error), a
+  list at most 32 items at run time, and both count against the nesting limit.
+- `a.b` and `a[i]` are the `get` built-in: `a.b` is `get(a, "b")`. An object
+  with a string key gives the value; a list with a non-negative whole number
+  in range gives the item; a string with such a number gives the one-character
+  string (by Unicode scalar value, not byte). A missing key, a fractional,
+  negative or out-of-range index, or any other combination gives null; an
+  access never stops the run.
+- An access applies to any primary: `a.b.c`, `a[0].name`, `f(x).y`,
+  `{a: 1}.a`, `[1, 2][0]`, `(a + b).c`. A `.` or `[` must follow with no space
+  or newline before it, so `x` on one line and `[1]` on the next are not
+  joined, and `1.5` is a number. A property name starts with a letter or `_`.
+  A chain has at most 16 links.
+- Values are immutable. Assignment to a property or an index (`a.b = 1`,
+  `a[0] = 1`) is a parse error: build a new object instead.
+- An object literal type-checks as an object, and an access as an unknown
+  (`any`) type; every value and index expression is checked.
+- A block's `{` is never an object: an object literal starts only where an
+  expression starts, and `if x { .. }`, `while c { .. }`, `for i in [1, 2] { .. }`
+  and `fn f() { .. }` put the block after a complete expression.
 
 ### Conditionals
 
@@ -144,6 +192,7 @@ order and leaves one result; a wrong number of arguments gives null.
 | `num(x)`               | a number unchanged; a string that parses as a number; null otherwise                                    |
 | `list(a, b, ...)`      | the list of its arguments                                                                               |
 | `object(k1, v1, ...)`  | the object of its pairs; null for an odd count or a key that is not a string                            |
+| `get(c, k)`            | `c[k]`: the value of a string key in an object, the item at a whole-number index of a list, the character at an index of a string; null otherwise (`a.b` and `a[i]` compile to it) |
 | `print(x)`             | null; logs `x` at debug level                                                                           |
 | `emit(name, payload)`  | null; emits an event (the payload is optional)                                                          |
 | `reason(query)`        | null; asks for a reasoning step                                                                         |

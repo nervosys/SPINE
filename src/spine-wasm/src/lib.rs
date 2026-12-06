@@ -635,6 +635,7 @@ impl HostState {
     /// | `print(x)`          | 1                   | null                                     | logged at debug level |
     /// | `list(a, b, ...)`   | any number          | the list of its arguments                | none |
     /// | `object(k1, v1, ...)` | an even number    | the object of its pairs (a later pair with the same key wins); null if a key is not a string or the count is odd | none |
+    /// | `get(c, k)`         | 2                   | `c[k]`: an object with a string key gives the value; a list with a non-negative whole number in range gives the item; a string with such a number gives the one character (by Unicode scalar value); null for a missing key, a bad or out-of-range index, or any other combination | none |
     /// | `emit(name)`, `emit(name, payload)` | 1 or 2 | null                              | an event; `name` must be a string, and the payload is null when absent |
     /// | `reason(query)`     | 1                   | null                                     | a `Reason` action; `query` must be a string |
     /// | `remember(key, value)` | 2                | null                                     | a `StoreKnowledge` action tagged `hls`; `key` must be a string |
@@ -672,6 +673,7 @@ impl HostState {
             _ => {}
         }
         let res = match (name, args.as_slice()) {
+            ("get", [container, key]) => get_member(container, key),
             ("len", [v]) => match v {
                 Value::String(s) => serde_json::json!(s.chars().count() as f64),
                 Value::Array(a) => serde_json::json!(a.len() as f64),
@@ -731,6 +733,32 @@ impl HostState {
             _ => Value::Null,
         };
         Ok(res)
+    }
+}
+
+/// `container[key]` for the `get` built-in. Never fails: anything that is not
+/// a lookup it knows gives null.
+fn get_member(container: &serde_json::Value, key: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    // A non-negative whole number as an index.
+    let index = |key: &Value| -> Option<usize> {
+        let f = key.as_f64()?;
+        if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < 9_007_199_254_740_992.0 {
+            Some(f as usize)
+        } else {
+            None
+        }
+    };
+    match (container, key) {
+        (Value::Object(m), Value::String(k)) => m.get(k).cloned().unwrap_or(Value::Null),
+        (Value::Array(a), Value::Number(_)) => index(key)
+            .and_then(|i| a.get(i))
+            .cloned()
+            .unwrap_or(Value::Null),
+        (Value::String(s), Value::Number(_)) => index(key)
+            .and_then(|i| s.chars().nth(i))
+            .map_or(Value::Null, |c| Value::String(c.to_string())),
+        _ => Value::Null,
     }
 }
 
@@ -4408,6 +4436,37 @@ mod tests {
             builtin("object", vec![serde_json::json!(1), serde_json::json!(2)]),
             "null"
         );
+    }
+
+    #[test]
+    fn test_get() {
+        let g = |c: serde_json::Value, k: serde_json::Value| builtin("get", vec![c, k]);
+        let obj = serde_json::json!({"a": 1, "b": {"c": "x"}});
+        assert_eq!(g(obj.clone(), serde_json::json!("a")), "1");
+        assert_eq!(g(obj.clone(), serde_json::json!("b")), "{\"c\":\"x\"}");
+        assert_eq!(g(obj.clone(), serde_json::json!("zz")), "null");
+        assert_eq!(g(obj, serde_json::json!(0)), "null");
+        let list = serde_json::json!([10, "s", [1]]);
+        assert_eq!(g(list.clone(), serde_json::json!(0)), "10");
+        assert_eq!(g(list.clone(), serde_json::json!(1.0)), "s");
+        assert_eq!(g(list.clone(), serde_json::json!(2)), "[1]");
+        assert_eq!(g(list.clone(), serde_json::json!(3)), "null");
+        assert_eq!(g(list.clone(), serde_json::json!(-1)), "null");
+        assert_eq!(g(list.clone(), serde_json::json!(0.5)), "null");
+        assert_eq!(g(list.clone(), serde_json::json!(1e300)), "null");
+        assert_eq!(g(list, serde_json::json!("0")), "null");
+        // A string is indexed by Unicode scalar value, not by byte.
+        assert_eq!(g(serde_json::json!("héllo"), serde_json::json!(1)), "é");
+        assert_eq!(g(serde_json::json!("héllo"), serde_json::json!(4)), "o");
+        assert_eq!(g(serde_json::json!("héllo"), serde_json::json!(5)), "null");
+        assert_eq!(g(serde_json::json!("abc"), serde_json::json!(-1)), "null");
+        assert_eq!(g(serde_json::json!("abc"), serde_json::json!(0.5)), "null");
+        // Anything else is null, and so is a wrong number of arguments.
+        assert_eq!(g(serde_json::json!(5), serde_json::json!(0)), "null");
+        assert_eq!(g(serde_json::Value::Null, serde_json::json!("a")), "null");
+        assert_eq!(g(serde_json::json!(true), serde_json::json!("a")), "null");
+        assert_eq!(builtin("get", vec![serde_json::json!([1])]), "null");
+        assert_eq!(builtin("get", vec![]), "null");
     }
 
     #[test]

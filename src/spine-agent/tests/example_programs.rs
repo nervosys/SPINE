@@ -41,6 +41,7 @@ const VALID: &[(&str, &str)] = &[
         "llm_workflow_demo_report.hls",
         include_str!("../examples/hls/llm_workflow_demo_report.hls"),
     ),
+    ("objects.hls", include_str!("../examples/hls/objects.hls")),
     (
         "offline_demo_dashboard.hls",
         include_str!("../examples/hls/offline_demo_dashboard.hls"),

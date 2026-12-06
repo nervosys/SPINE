@@ -154,9 +154,10 @@ impl TypeErrors {
 pub const MAX_SOURCE_BYTES: usize = 262_144;
 
 /// Maximum nesting depth the parser accepts. One level is consumed by each of:
-/// a `!` or `-` prefix, a parenthesised expression, a list literal, the
-/// argument list of a call (including `reason(...)`), a `list<...>` type, and
-/// an `element`/`if`/`fn`/`for`/`while` block. Exceeding it is a parse failure.
+/// a `!` or `-` prefix, a parenthesised expression, a list literal, an object
+/// literal, the index of an `a[i]`, the argument list of a call (including
+/// `reason(...)`), a `list<...>` type, and an `element`/`if`/`fn`/`for`/`while`
+/// block. Exceeding it is a parse failure.
 ///
 /// Worst-case tree depth (see also [`MAX_CHAIN_OPERANDS`]). One expression
 /// "level" is a full pass through the precedence ladder
@@ -166,14 +167,28 @@ pub const MAX_SOURCE_BYTES: usize = 262_144;
 /// path runs through the first operand of every level. With `C = 20` that is
 /// `19` (or) + `19` (and) + `1` (comparison, which does not chain) + `19`
 /// (additive) + `19` (multiplicative) = `77` `BinOp` nodes per level, plus one
-/// wrapper node (`UnaryOp`, `List`, `Call` or `Reason`) for the construct that
-/// opened the next nesting level. The top-level expression plus at most
-/// `N = 16` nested levels gives at most `(N + 1) * 77 + N + 1 = 1326` nodes on
-/// any root-to-leaf path. Statement blocks share the same counter, so they
-/// only lower the number of expression levels available. Every pass (type
-/// inference, optimisation, code generation, `Drop`) therefore recurses at
-/// most about 1.3 thousand frames deep on parsed input.
+/// wrapper node (`UnaryOp`, `List`, `Object`, `Call` or `Reason`) for the
+/// construct that opened the next nesting level, plus up to
+/// [`MAX_POSTFIX_LINKS`] `Property` / `Index` nodes (a postfix chain is left
+/// deep too) on the primary at the end of each level. The top-level
+/// expression plus at most `N = 16` nested levels gives at most
+/// `(N + 1) * (77 + 16) + N + 1 = 1598` nodes on any root-to-leaf path.
+/// Statement blocks share the same counter, so they only lower the number of
+/// expression levels available. Every pass (type inference, optimisation,
+/// code generation, `Drop`) therefore recurses at most about 1.6 thousand
+/// frames deep on parsed input.
 pub const MAX_PARSE_NESTING: usize = 16;
+
+/// Maximum number of `.name` / `[index]` links after one primary expression
+/// (`a.b[0].c`). A longer chain is a parse failure, never silently truncated.
+/// See [`MAX_PARSE_NESTING`] for the depth this implies.
+pub const MAX_POSTFIX_LINKS: usize = 16;
+
+/// Maximum number of pairs in one object literal. An object literal compiles
+/// to a host call with two arguments per pair, and the host refuses a call
+/// with more than 32 arguments, so a larger literal is refused at parse time
+/// rather than failing at run time. A longer one is a parse failure.
+pub const MAX_OBJECT_PAIRS: usize = 16;
 
 /// Maximum number of operands in a single operator chain at one precedence
 /// level (`a || b || ...`, `a && b && ...`, `a + b - ...`, `a * b / ...`).
@@ -1012,17 +1027,34 @@ impl Compiler {
                     num_args: 1,
                 });
             }
-            // The parser never produces these three (nothing in the grammar
-            // parses to them); each used to emit nothing, leaving the value
-            // its parent expects missing from the stack.
+            // `a.b` and `a[i]` are the host built-in `get(container, key)`;
+            // like `list` and `object` above it is an `Instruction::Call`,
+            // which is always a host call, so a user function named `get`
+            // does not change what an access means.
+            HlsExpr::Property { object, property } => {
+                Self::compile_expr(ctx, object)?;
+                ctx.instructions
+                    .push(Instruction::Push(serde_json::Value::String(
+                        property.clone(),
+                    )));
+                ctx.instructions.push(Instruction::Call {
+                    name: "get".to_string(),
+                    num_args: 2,
+                });
+            }
+            HlsExpr::Index { object, index } => {
+                Self::compile_expr(ctx, object)?;
+                Self::compile_expr(ctx, index)?;
+                ctx.instructions.push(Instruction::Call {
+                    name: "get".to_string(),
+                    num_args: 2,
+                });
+            }
+            // The parser never produces this one (nothing in the grammar
+            // parses to it); it used to emit nothing, leaving the value its
+            // parent expects missing from the stack.
             HlsExpr::Ternary { .. } => {
                 return Err(anyhow::anyhow!("ternary expression is not supported"));
-            }
-            HlsExpr::Property { .. } => {
-                return Err(anyhow::anyhow!("property access is not supported"));
-            }
-            HlsExpr::Index { .. } => {
-                return Err(anyhow::anyhow!("index expression is not supported"));
             }
         }
         Ok(())
@@ -1330,7 +1362,12 @@ impl Compiler {
                     Ok(HlsType::List(Box::new(inner)))
                 }
             }
-            HlsExpr::Object(_) => Ok(HlsType::Object),
+            HlsExpr::Object(pairs) => {
+                for (_, v) in pairs {
+                    Self::infer_expr_type(ctx, v)?;
+                }
+                Ok(HlsType::Object)
+            }
             HlsExpr::Call { name, args: _ } => {
                 if let Some(func) = ctx.functions.get(name) {
                     Ok(func.return_type.clone())
@@ -1344,13 +1381,17 @@ impl Compiler {
                     }
                 }
             }
-            HlsExpr::Property { .. } => Ok(HlsType::Any),
-            HlsExpr::Index { object, .. } => {
-                let ot = Self::infer_expr_type(ctx, object)?;
-                match ot {
-                    HlsType::List(inner) => Ok(*inner),
-                    _ => Ok(HlsType::Any),
-                }
+            // An access yields `Any`: the item of a list literal is only
+            // known by its first element, and a missing key or a bad index
+            // is null at run time.
+            HlsExpr::Property { object, .. } => {
+                Self::infer_expr_type(ctx, object)?;
+                Ok(HlsType::Any)
+            }
+            HlsExpr::Index { object, index } => {
+                Self::infer_expr_type(ctx, object)?;
+                Self::infer_expr_type(ctx, index)?;
+                Ok(HlsType::Any)
             }
             HlsExpr::Ternary { then_expr, .. } => Self::infer_expr_type(ctx, then_expr),
             HlsExpr::Reason(expr) => Self::infer_expr_type(ctx, expr),
@@ -2257,6 +2298,14 @@ impl Compiler {
                     .map(|(k, v)| (k, Self::optimize_expr(v, functions, st)))
                     .collect(),
             ),
+            HlsExpr::Property { object, property } => HlsExpr::Property {
+                object: Box::new(Self::optimize_expr(*object, functions, st)),
+                property,
+            },
+            HlsExpr::Index { object, index } => HlsExpr::Index {
+                object: Box::new(Self::optimize_expr(*object, functions, st)),
+                index: Box::new(Self::optimize_expr(*index, functions, st)),
+            },
             HlsExpr::Reason(query) => {
                 HlsExpr::Reason(Box::new(Self::optimize_expr(*query, functions, st)))
             }
@@ -2420,6 +2469,14 @@ impl Compiler {
                     .map(|(k, v)| (k, Self::substitute_params_expr(v, param_map)))
                     .collect(),
             ),
+            HlsExpr::Property { object, property } => HlsExpr::Property {
+                object: Box::new(Self::substitute_params_expr(*object, param_map)),
+                property,
+            },
+            HlsExpr::Index { object, index } => HlsExpr::Index {
+                object: Box::new(Self::substitute_params_expr(*object, param_map)),
+                index: Box::new(Self::substitute_params_expr(*index, param_map)),
+            },
             HlsExpr::Reason(query) => {
                 HlsExpr::Reason(Box::new(Self::substitute_params_expr(*query, param_map)))
             }
@@ -2663,7 +2720,7 @@ fn parse_source(source: &str) -> Result<Vec<HlsStatement>, String> {
             let offset = source.len() - e.input.len();
             if e.code == nom::error::ErrorKind::TooLarge {
                 Err(format!(
-                    "Parse error at byte {}: nesting, operator chain or else-if chain exceeds limit",
+                    "Parse error at byte {}: nesting, operator chain, else-if chain, access chain or object literal exceeds limit",
                     offset
                 ))
             } else {
@@ -3237,19 +3294,141 @@ fn parse_neg_expr(input: &str) -> IResult<&str, HlsExpr> {
     ))
 }
 
-/// The alternatives start with distinct tokens (`"`, digit, `[`, identifier,
-/// `(`), so none of them re-parses another's input. `reason(...)` is handled
-/// inside [`parse_var_or_call_expr`] so its argument is parsed exactly once.
+/// One link after a primary: `.name` or `[index]`.
+enum PostfixLink {
+    Property(String),
+    Index(HlsExpr),
+}
+
+/// A primary expression and the property / index accesses on it:
+/// `a.b[0].c`, `f(x).y`, `{a: 1}.a`, `[1, 2][0]`, `"abc"[1]`.
+///
+/// A link must follow what it applies to with nothing between: a `.` or `[`
+/// after whitespace or a newline is not a link, so `x` newline `[1]` is not
+/// joined and `1.5` stays a number (the number parser takes the `.5`). The
+/// links are parsed in a loop and build a left-deep tree; at most
+/// [`MAX_POSTFIX_LINKS`] are accepted, a longer chain being a hard `Failure`.
+/// Assignment to an access (`a.b = 1`) is not part of the grammar.
 fn parse_primary_expr(input: &str) -> IResult<&str, HlsExpr> {
+    let (mut input, mut acc) = parse_atom_expr(input)?;
+    let mut links = 0usize;
+    loop {
+        match alt((parse_property_link, parse_index_link)).parse(input) {
+            Ok((rest, link)) => {
+                links += 1;
+                if links > MAX_POSTFIX_LINKS {
+                    return Err(nom::Err::Failure(nom::error::Error::new(
+                        input,
+                        nom::error::ErrorKind::TooLarge,
+                    )));
+                }
+                acc = match link {
+                    PostfixLink::Property(property) => HlsExpr::Property {
+                        object: Box::new(acc),
+                        property,
+                    },
+                    PostfixLink::Index(index) => HlsExpr::Index {
+                        object: Box::new(acc),
+                        index: Box::new(index),
+                    },
+                };
+                input = rest;
+            }
+            Err(nom::Err::Error(_)) => return Ok((input, acc)),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// `.name`: the name starts with a letter or `_`, so `x.5` is not a link.
+fn parse_property_link(input: &str) -> IResult<&str, PostfixLink> {
+    let (input, _) = nom_char('.').parse(input)?;
+    match input.chars().next() {
+        Some(c) if c.is_alphabetic() || c == '_' => {}
+        _ => {
+            return Err(nom::Err::Error(nom::error::Error::new(
+                input,
+                nom::error::ErrorKind::Alpha,
+            )))
+        }
+    }
+    let (input, name) = parse_identifier(input)?;
+    Ok((input, PostfixLink::Property(name.to_string())))
+}
+
+/// `[index]`. Takes a nesting level once `[` has matched.
+fn parse_index_link(input: &str) -> IResult<&str, PostfixLink> {
+    let (input, _) = nom_char('[').parse(input)?;
+    let _guard = DepthGuard::enter(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, index) = parse_expr(input)?;
+    let (input, _) = multispace0(input)?;
+    let (input, _) = nom_char(']').parse(input)?;
+    Ok((input, PostfixLink::Index(index)))
+}
+
+/// The alternatives start with distinct tokens (`"`, digit, `[`, `{`,
+/// identifier, `(`), so none of them re-parses another's input. `reason(...)`
+/// is handled inside [`parse_var_or_call_expr`] so its argument is parsed
+/// exactly once.
+///
+/// `{` starts an object literal only here, at the start of a primary. A block
+/// (`if c { .. }`, `while c { .. }`, `for x in l { .. }`, `fn f() { .. }`,
+/// `element e { .. }`) never starts where a primary does: it follows a
+/// complete expression (or a name or parameter list), and an expression ends
+/// before a `{` because no operator, call suffix or postfix link starts with
+/// one. So `if x { .. }` leaves the `{` to the block parser, and a statement
+/// cannot begin with `{`.
+fn parse_atom_expr(input: &str) -> IResult<&str, HlsExpr> {
     alt((
         parse_string_expr,
         parse_number_expr,
         parse_bool_expr,
         parse_list_expr,
+        parse_object_expr,
         parse_var_or_call_expr,
         parse_paren_expr,
     ))
     .parse(input)
+}
+
+/// `{ key: EXPR, "other key": EXPR }`: keys are identifiers or string
+/// literals, a trailing comma is allowed, `{}` is the empty object, and
+/// whitespace (newlines too) is allowed anywhere between tokens. At most
+/// [`MAX_OBJECT_PAIRS`] pairs.
+fn parse_object_expr(input: &str) -> IResult<&str, HlsExpr> {
+    let (input, _) = nom_char('{').parse(input)?;
+    let _guard = DepthGuard::enter(input)?;
+    let (mut rest, _) = multispace0(input)?;
+    let mut pairs: Vec<(String, HlsExpr)> = Vec::new();
+    loop {
+        if let Some(after) = rest.strip_prefix('}') {
+            return Ok((after, HlsExpr::Object(pairs)));
+        }
+        if pairs.len() >= MAX_OBJECT_PAIRS {
+            return Err(nom::Err::Failure(nom::error::Error::new(
+                rest,
+                nom::error::ErrorKind::TooLarge,
+            )));
+        }
+        let (r, key) = alt((parse_string_lit, parse_identifier)).parse(rest)?;
+        let (r, _) = multispace0(r)?;
+        let (r, _) = nom_char(':').parse(r)?;
+        let (r, _) = multispace0(r)?;
+        let (r, value) = parse_expr(r)?;
+        pairs.push((key.to_string(), value));
+        let (r, _) = multispace0(r)?;
+        match r.strip_prefix(',') {
+            Some(after) => {
+                let (after, _) = multispace0(after)?;
+                rest = after;
+            }
+            None => {
+                let (r, _) = nom_char('}').parse(r)?;
+                return Ok((r, HlsExpr::Object(pairs)));
+            }
+        }
+    }
 }
 
 fn parse_list_expr(input: &str) -> IResult<&str, HlsExpr> {
@@ -3686,46 +3865,257 @@ mod tests {
     #[test]
     fn test_expressions_the_parser_cannot_make_are_refused() {
         let lit = || Box::new(HlsExpr::NumberLit(1.0));
-        for (expr, want) in [
-            (
-                HlsExpr::Ternary {
-                    condition: Box::new(HlsExpr::BoolLit(true)),
-                    then_expr: lit(),
-                    else_expr: lit(),
-                },
-                "ternary expression is not supported",
-            ),
-            (
-                HlsExpr::Property {
-                    object: lit(),
-                    property: "p".to_string(),
-                },
-                "property access is not supported",
-            ),
-            (
-                HlsExpr::Index {
-                    object: lit(),
-                    index: lit(),
-                },
-                "index expression is not supported",
-            ),
-        ] {
-            let mut ctx = CompilerContext::default();
-            let err = Compiler::compile_expr(&mut ctx, &expr).expect_err("refused");
-            assert_eq!(err.to_string(), want);
-            // Wherever it sits, it is refused too.
-            let mut ctx = CompilerContext::default();
-            let stmt = HlsStatement::Let {
-                name: "v".to_string(),
-                value: HlsExpr::BinOp {
-                    left: lit(),
-                    op: ProtocolBinOp::Add,
-                    right: Box::new(expr),
-                },
-                type_annotation: None,
-            };
-            assert!(Compiler::compile_statement(&mut ctx, &stmt).is_err());
+        let expr = HlsExpr::Ternary {
+            condition: Box::new(HlsExpr::BoolLit(true)),
+            then_expr: lit(),
+            else_expr: lit(),
+        };
+        let mut ctx = CompilerContext::default();
+        let err = Compiler::compile_expr(&mut ctx, &expr).expect_err("refused");
+        assert_eq!(err.to_string(), "ternary expression is not supported");
+        // Wherever it sits, it is refused too.
+        let mut ctx = CompilerContext::default();
+        let stmt = HlsStatement::Let {
+            name: "v".to_string(),
+            value: HlsExpr::BinOp {
+                left: lit(),
+                op: ProtocolBinOp::Add,
+                right: Box::new(expr),
+            },
+            type_annotation: None,
+        };
+        assert!(Compiler::compile_statement(&mut ctx, &stmt).is_err());
+    }
+
+    /// The expression of `let v = SRC`.
+    fn parse_let_value(src: &str) -> HlsExpr {
+        let statements = parse_source(&format!("let v = {src}")).expect("parses");
+        match statements.into_iter().next() {
+            Some(HlsStatement::Let { value, .. }) => value,
+            _ => panic!("not a let statement"),
         }
+    }
+
+    #[test]
+    fn test_object_literal_parses() {
+        assert!(matches!(parse_let_value("{}"), HlsExpr::Object(p) if p.is_empty()));
+        assert!(matches!(parse_let_value("{ }"), HlsExpr::Object(p) if p.is_empty()));
+        match parse_let_value("{ a: 1, \"b c\": \"x\", }") {
+            HlsExpr::Object(p) => {
+                assert_eq!(p.len(), 2);
+                assert_eq!(p[0].0, "a");
+                assert_eq!(p[1].0, "b c");
+                assert!(matches!(p[1].1, HlsExpr::StringLit(_)));
+            }
+            _ => panic!("not an object"),
+        }
+        // Newlines anywhere between tokens.
+        match parse_let_value("{\n  a: 1,\n  b :\n 2\n,\n}") {
+            HlsExpr::Object(p) => assert_eq!(p.len(), 2),
+            _ => panic!("not an object"),
+        }
+        // Nested, with lists and calls inside.
+        match parse_let_value("{ a: { b: [1, { c: f(2) }] } }") {
+            HlsExpr::Object(p) => assert!(matches!(p[0].1, HlsExpr::Object(_))),
+            _ => panic!("not an object"),
+        }
+        // Two pairs with one key are kept in order (the host lets the last
+        // one win).
+        match parse_let_value("{ k: 1, k: 2 }") {
+            HlsExpr::Object(p) => assert_eq!(p.len(), 2),
+            _ => panic!("not an object"),
+        }
+        // Not an object: no colon, no value, a key that is an expression, a
+        // missing comma, no close.
+        for bad in [
+            "{ a }",
+            "{ a: }",
+            "{ 1 + 1: 2 }",
+            "{ a: 1",
+            "{ a: 1 b: 2 }",
+            "{,}",
+        ] {
+            assert!(parse_source(&format!("let v = {bad}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_blocks_after_an_expression_are_not_object_literals() {
+        let source = "let x = 1\n\
+                      if x == 1 {\n element e {}\n}\n\
+                      if x == 1{\n element e {}\n} else {\n element e {}\n}\n\
+                      while x < 1 {\n x = 2\n}\n\
+                      for i in [1, 2] {\n element e {}\n}\n\
+                      fn f() {\n return {}\n}\n\
+                      if {a: 1}.a == 1 {\n element e {}\n}";
+        let statements = parse_source(source).expect("parses");
+        assert_eq!(statements.len(), 7);
+        assert!(matches!(statements[1], HlsStatement::If { .. }));
+        assert!(matches!(statements[2], HlsStatement::If { .. }));
+        assert!(matches!(statements[3], HlsStatement::While { .. }));
+        assert!(matches!(statements[4], HlsStatement::For { .. }));
+        assert!(matches!(statements[5], HlsStatement::FnDef { .. }));
+        assert!(matches!(statements[6], HlsStatement::If { .. }));
+    }
+
+    #[test]
+    fn test_number_literals_keep_their_fraction() {
+        assert!(matches!(parse_let_value("1.5"), HlsExpr::NumberLit(n) if n == 1.5));
+        // A fraction is never read as a property.
+        assert!(parse_source("let v = a.5").is_err());
+    }
+
+    #[test]
+    fn test_property_and_index_chains_parse() {
+        match parse_let_value("a.b[0].c") {
+            HlsExpr::Property { object, property } => {
+                assert_eq!(property, "c");
+                match *object {
+                    HlsExpr::Index { object, index } => {
+                        assert!(matches!(*index, HlsExpr::NumberLit(_)));
+                        assert!(
+                            matches!(*object, HlsExpr::Property { ref property, .. } if property == "b")
+                        );
+                    }
+                    _ => panic!("not an index"),
+                }
+            }
+            _ => panic!("not a property"),
+        }
+        for ok in [
+            "f(x).y",
+            "{a: 1}.a",
+            "[1, 2][0]",
+            "\"abc\"[1]",
+            "(a).b",
+            "a[ i + 1 ]",
+            "a[b[0]]",
+            "-a.b",
+            "!a.b",
+            "a.b + c[1] * 2",
+        ] {
+            assert!(parse_source(&format!("let v = {ok}")).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn test_an_access_must_follow_with_nothing_between() {
+        // A `[` or `.` after a newline or a space starts nothing: the
+        // leftover is refused, not joined to the line above.
+        assert!(parse_source("let a = [1]\n[2]").is_err());
+        assert!(parse_source("let a = x\n.b").is_err());
+        assert!(parse_source("let a = x [0]").is_err());
+        assert!(parse_source("let a = x .b").is_err());
+    }
+
+    #[test]
+    fn test_assignment_to_an_access_is_refused() {
+        assert!(parse_source("let a = {}\na.b = 1").is_err());
+        assert!(parse_source("let a = [1]\na[0] = 2").is_err());
+    }
+
+    #[test]
+    fn test_access_chain_and_object_size_are_bounded() {
+        let chain = |n: usize| format!("let v = a{}", ".b".repeat(n));
+        assert!(parse_source(&chain(MAX_POSTFIX_LINKS)).is_ok());
+        let err = parse_source(&chain(MAX_POSTFIX_LINKS + 1)).expect_err("too long");
+        assert!(err.contains("exceeds limit"), "{err}");
+        let object = |n: usize| {
+            let pairs: Vec<String> = (0..n).map(|i| format!("k{i}: {i}")).collect();
+            format!("let v = {{{}}}", pairs.join(", "))
+        };
+        assert!(parse_source(&object(MAX_OBJECT_PAIRS)).is_ok());
+        let err = parse_source(&object(MAX_OBJECT_PAIRS + 1)).expect_err("too many");
+        assert!(err.contains("exceeds limit"), "{err}");
+    }
+
+    #[test]
+    fn test_deep_objects_and_indexes_rejected() {
+        let n = 30_000;
+        assert_limit_error(&format!("let x = {}1{}", "{a: ".repeat(n), "}".repeat(n)));
+        assert_limit_error(&format!("let x = a{}0{}", "[".repeat(n), "]".repeat(n)));
+    }
+
+    #[test]
+    fn test_object_literal_compiles_to_key_value_pairs_and_an_object_call() {
+        let binary = Compiler::compile("let o = {a: 1, \"b c\": \"x\"}").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                Instruction::Push(serde_json::json!("a")),
+                Instruction::Push(serde_json::json!(1.0)),
+                Instruction::Push(serde_json::json!("b c")),
+                Instruction::Push(serde_json::json!("x")),
+                Instruction::Call {
+                    name: "object".to_string(),
+                    num_args: 4
+                },
+                store("o"),
+            ]
+        );
+        let binary = Compiler::compile("let o = {}").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                Instruction::Call {
+                    name: "object".to_string(),
+                    num_args: 0
+                },
+                store("o"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_an_access_chain_compiles_to_get_calls() {
+        let get = Instruction::Call {
+            name: "get".to_string(),
+            num_args: 2,
+        };
+        let binary = Compiler::compile("let a = 1\nlet v = a.b[0]").unwrap();
+        let tail = vec![
+            load("a"),
+            Instruction::Push(serde_json::json!("b")),
+            get.clone(),
+            Instruction::Push(serde_json::json!(0.0)),
+            get,
+            store("v"),
+        ];
+        assert!(binary.instructions.ends_with(&tail));
+    }
+
+    #[test]
+    fn test_object_literal_values_see_locals_and_parameters() {
+        let source = "fn f(p) {\n  let l = 2\n  return {a: p, b: l}.b\n}\nlet r = f(1)";
+        let binary = Compiler::compile(source).unwrap();
+        let ins = &binary.instructions;
+        assert!(ins.contains(&load_local("p")));
+        assert!(ins.contains(&load_local("l")));
+        assert!(!ins.contains(&load("p")));
+        assert!(!ins.contains(&load("l")));
+    }
+
+    #[test]
+    fn test_parameters_are_substituted_inside_objects_and_accesses() {
+        // `f` is one return statement, so the call is inlined: the argument
+        // replaces the parameter in a value and in a list inside the object
+        // under an access, and the key `p` is left alone.
+        let source = "fn f(p) {\n  return {p: p, q: [p]}.q[0]\n}\nlet r = f(7)";
+        let binary = Compiler::compile(source).unwrap();
+        let ins = &binary.instructions;
+        assert!(ins.contains(&Instruction::Push(serde_json::json!("p"))));
+        assert!(ins.contains(&Instruction::Push(serde_json::json!(7.0))));
+    }
+
+    #[test]
+    fn test_object_and_access_types() {
+        assert!(Compiler::compile("let o: any = {a: 1}").is_ok());
+        assert!(Compiler::compile("let n: number = {a: 1}.a + 1").is_ok());
+        assert!(Compiler::compile("let n = [1, 2][0] + 1").is_ok());
+        // Values inside the literal are checked, and so are the parts of an
+        // access.
+        assert!(Compiler::compile("let o = {a: missing}").is_err());
+        assert!(Compiler::compile("let o = {a: 1}\nlet x = o.a[missing]").is_err());
     }
 
     #[test]
