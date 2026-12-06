@@ -490,6 +490,135 @@ impl HostState {
         self.actions.push(a);
         Ok(())
     }
+
+    /// Run the host built-in `name` on `args` (first argument first) and give
+    /// its one result; the caller pushes it. The arguments were popped by the
+    /// caller, so a built-in never touches the value stack itself.
+    ///
+    /// | name                | arguments           | result                                   | effect |
+    /// | ------------------- | ------------------- | ---------------------------------------- | ------ |
+    /// | `len(x)`            | 1                   | a string's length in characters, a list's length, an object's key count (a number); null for anything else | none |
+    /// | `str(x)`            | 1                   | a string unchanged; a number as text, an integral one without `.0` (`5`, not `5.0`); `true`, `false`, `null`; a list or object as JSON | none |
+    /// | `num(x)`            | 1                   | a number unchanged; a string that parses as a finite number (no trimming) as that number; null otherwise | none |
+    /// | `print(x)`          | 1                   | null                                     | logged at debug level |
+    /// | `list(a, b, ...)`   | any number          | the list of its arguments                | none |
+    /// | `object(k1, v1, ...)` | an even number    | the object of its pairs (a later pair with the same key wins); null if a key is not a string or the count is odd | none |
+    /// | `emit(name)`, `emit(name, payload)` | 1 or 2 | null                              | an event; `name` must be a string, and the payload is null when absent |
+    /// | `reason(query)`     | 1                   | null                                     | a `Reason` action; `query` must be a string |
+    /// | `remember(key, value)` | 2                | null                                     | a `StoreKnowledge` action tagged `hls`; `key` must be a string |
+    /// | `query_memory(query)` | 1                 | null                                     | a `QueryKnowledge` action (no tags, limit 5); `query` must be a string |
+    /// | any other name      | any                 | null                                     | none (the arguments are dropped) |
+    ///
+    /// A known name with another number of arguments, or an argument of the
+    /// wrong type where the table says it must be a string, gives null and no
+    /// effect; it is not a trap. Only a host budget (`MAX_EVENTS`,
+    /// `MAX_ACTIONS`, value size) ends the run.
+    fn call_builtin(
+        &mut self,
+        name: &str,
+        args: Vec<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        use serde_json::Value;
+        match name {
+            "list" => return Ok(Value::Array(args)),
+            "object" => {
+                if args.len() % 2 == 1 {
+                    return Ok(Value::Null);
+                }
+                let mut map = serde_json::Map::new();
+                let mut items = args.into_iter();
+                while let (Some(key), Some(val)) = (items.next(), items.next()) {
+                    match key {
+                        Value::String(k) => {
+                            map.insert(k, val);
+                        }
+                        _ => return Ok(Value::Null),
+                    }
+                }
+                return Ok(Value::Object(map));
+            }
+            _ => {}
+        }
+        let res = match (name, args.as_slice()) {
+            ("len", [v]) => match v {
+                Value::String(s) => serde_json::json!(s.chars().count() as f64),
+                Value::Array(a) => serde_json::json!(a.len() as f64),
+                Value::Object(m) => serde_json::json!(m.len() as f64),
+                _ => Value::Null,
+            },
+            ("str", [v]) => Value::String(value_text(v)),
+            ("num", [v]) => match v {
+                Value::Number(_) => v.clone(),
+                Value::String(s) => s
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .map_or(Value::Null, |n| serde_json::json!(n)),
+                _ => Value::Null,
+            },
+            ("print", [v]) => {
+                // Guest-controlled text goes to the log at debug level, not
+                // to the daemon's stdout.
+                log::debug!("[HLS PRINT] {}", v);
+                Value::Null
+            }
+            ("emit", [Value::String(event_name)]) => {
+                self.add_event(WasmEvent {
+                    name: event_name.clone(),
+                    payload: Value::Null,
+                })?;
+                Value::Null
+            }
+            ("emit", [Value::String(event_name), payload]) => {
+                self.add_event(WasmEvent {
+                    name: event_name.clone(),
+                    payload: payload.clone(),
+                })?;
+                Value::Null
+            }
+            ("reason", [Value::String(query)]) => {
+                self.add_action(WasmAction::Reason(query.clone()))?;
+                Value::Null
+            }
+            ("remember", [Value::String(key), value]) => {
+                self.add_action(WasmAction::StoreKnowledge {
+                    key: key.clone(),
+                    value: value.clone(),
+                    tags: vec!["hls".to_string()],
+                })?;
+                Value::Null
+            }
+            ("query_memory", [Value::String(query)]) => {
+                self.add_action(WasmAction::QueryKnowledge {
+                    query: query.clone(),
+                    tags: vec![],
+                    limit: 5,
+                })?;
+                Value::Null
+            }
+            _ => Value::Null,
+        };
+        Ok(res)
+    }
+}
+
+/// The text `str` gives for a value: a string as it is, a number the way
+/// Rust prints it (an integral `f64` without `.0`), anything else as JSON
+/// (`true`, `false`, `null`, a list, an object).
+fn value_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                i.to_string()
+            } else if let Some(u) = n.as_u64() {
+                u.to_string()
+            } else {
+                n.as_f64().map_or_else(|| n.to_string(), |f| f.to_string())
+            }
+        }
+        other => other.to_string(),
+    }
 }
 
 /// The wasmtime store's data: the host state the host functions work on,
@@ -1900,6 +2029,22 @@ impl WasmRuntime {
                             _ => serde_json::Value::Null,
                         }
                     }
+                    4 => {
+                        // Mod: Rust's `%` on f64, as the compiler's constant
+                        // folder does (the result has the sign of the left
+                        // operand). A zero divisor gives null, as for Div.
+                        match (left, right) {
+                            (serde_json::Value::Number(l), serde_json::Value::Number(r)) => {
+                                let r_val = r.as_f64().unwrap_or(0.0);
+                                if r_val != 0.0 {
+                                    serde_json::json!(l.as_f64().unwrap_or(0.0) % r_val)
+                                } else {
+                                    serde_json::Value::Null
+                                }
+                            }
+                            _ => serde_json::Value::Null,
+                        }
+                    }
                     // Lt, Le, Gt, Ge: numbers only; anything else is false.
                     7 => serde_json::Value::Bool(
                         number_order(&left, &right).is_some_and(|o| o.is_lt()),
@@ -1990,7 +2135,16 @@ impl WasmRuntime {
                 let scanned = host(&caller).elements.len() as u64;
                 charge_fuel(&mut caller, scanned)?;
                 let mut state = host(&caller);
-                let val = state.pop_val().map(|v| v.to_string()).unwrap_or_default();
+                // A string is the attribute as it is; `to_string` on a JSON
+                // string would wrap it in quotes (`"box"`). Anything else is
+                // its JSON text.
+                let val = state
+                    .pop_val()
+                    .map(|v| match v {
+                        serde_json::Value::String(s) => s,
+                        other => other.to_string(),
+                    })
+                    .unwrap_or_default();
                 state.set_element_attribute(id as u32, key, val)
             },
         )?;
@@ -2141,6 +2295,10 @@ impl WasmRuntime {
                 }
                 charge_fuel(&mut caller, num_args as u64)?;
 
+                // The arguments are popped once, here, into `args` in call
+                // order (first argument first); a missing one is null. The
+                // built-in then works from `args` alone and the call pushes
+                // exactly one result.
                 let mut state = host(&caller);
                 let mut args = Vec::with_capacity(num_args as usize);
                 for _ in 0..num_args {
@@ -2148,99 +2306,7 @@ impl WasmRuntime {
                 }
                 args.reverse();
 
-                // Built-in functions
-                let res = match name.as_str() {
-                    "len" => {
-                        let arg = state.pop_val().unwrap_or(serde_json::Value::Null);
-                        match arg {
-                            serde_json::Value::Array(a) => serde_json::json!(a.len()),
-                            serde_json::Value::String(s) => serde_json::json!(s.len()),
-                            serde_json::Value::Object(m) => serde_json::json!(m.len()),
-                            _ => serde_json::json!(0),
-                        }
-                    }
-                    "str" => {
-                        let arg = state.pop_val().unwrap_or(serde_json::Value::Null);
-                        match arg {
-                            serde_json::Value::String(s) => serde_json::Value::String(s),
-                            _ => serde_json::Value::String(arg.to_string()),
-                        }
-                    }
-                    "num" => {
-                        let arg = state.pop_val().unwrap_or(serde_json::Value::Null);
-                        let n = match arg {
-                            serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0),
-                            serde_json::Value::String(s) => s.parse().unwrap_or(0.0),
-                            serde_json::Value::Bool(b) if b => 1.0,
-                            _ => 0.0,
-                        };
-                        serde_json::json!(n)
-                    }
-                    "print" => {
-                        // Guest-controlled text goes to the log at debug
-                        // level, not to the daemon's stdout.
-                        let arg = state.pop_val().unwrap_or(serde_json::Value::Null);
-                        log::debug!("[HLS PRINT] {}", arg);
-                        serde_json::Value::Null
-                    }
-                    "list" => {
-                        let mut items = Vec::new();
-                        for _ in 0..num_args {
-                            if let Some(val) = state.pop_val() {
-                                items.push(val);
-                            }
-                        }
-                        items.reverse();
-                        serde_json::Value::Array(items)
-                    }
-                    "object" => {
-                        let mut map = serde_json::Map::new();
-                        for _ in 0..(num_args / 2) {
-                            let val = state.pop_val().unwrap_or(serde_json::Value::Null);
-                            let key = state.pop_str().unwrap_or_default();
-                            map.insert(key, val);
-                        }
-                        serde_json::Value::Object(map)
-                    }
-                    "emit" => {
-                        let payload = if num_args > 1 {
-                            state.pop_val().unwrap_or(serde_json::Value::Null)
-                        } else {
-                            serde_json::Value::Null
-                        };
-                        let event_name = state.pop_str().unwrap_or_default();
-                        state.add_event(WasmEvent {
-                            name: event_name,
-                            payload,
-                        })?;
-                        serde_json::Value::Null
-                    }
-                    "reason" => {
-                        let query = state.pop_str().unwrap_or_default();
-                        state.add_action(WasmAction::Reason(query))?;
-                        serde_json::Value::Null
-                    }
-                    "remember" => {
-                        let value = state.pop_val().unwrap_or(serde_json::Value::Null);
-                        let key = state.pop_str().unwrap_or_default();
-                        state.add_action(WasmAction::StoreKnowledge {
-                            key,
-                            value,
-                            tags: vec!["hls".to_string()],
-                        })?;
-                        serde_json::Value::Null
-                    }
-                    "query_memory" => {
-                        let query = state.pop_str().unwrap_or_default();
-                        state.add_action(WasmAction::QueryKnowledge {
-                            query,
-                            tags: vec![],
-                            limit: 5,
-                        })?;
-                        serde_json::Value::Null
-                    }
-                    _ => serde_json::Value::Null,
-                };
+                let res = state.call_builtin(&name, args)?;
                 state.push_val(res)
             },
         )?;
@@ -3807,5 +3873,388 @@ mod tests {
         binary.render_start = 1;
         let result = runtime.execute(&binary).unwrap();
         assert_eq!(event_names(&result), ["top"]);
+    }
+
+    // --- Host built-ins: `Instruction::Call` ------------------------------
+
+    fn call(name: &str, num_args: usize) -> Instruction {
+        Instruction::Call {
+            name: name.to_string(),
+            num_args,
+        }
+    }
+
+    fn push(v: serde_json::Value) -> Instruction {
+        Instruction::Push(v)
+    }
+
+    /// Run `instructions` and give the `content` of each `text` element.
+    fn run_texts(instructions: Vec<Instruction>) -> Vec<String> {
+        let result = WasmRuntime::new()
+            .unwrap()
+            .execute(&empty_binary(instructions))
+            .unwrap();
+        result
+            .elements
+            .iter()
+            .filter(|e| e.tag == "text")
+            .map(|e| e.attributes["content"].clone())
+            .collect()
+    }
+
+    /// The text of the one value `name` leaves for `args`.
+    fn builtin(name: &str, args: Vec<serde_json::Value>) -> String {
+        let n = args.len();
+        let mut instructions: Vec<Instruction> = args.into_iter().map(push).collect();
+        instructions.push(call(name, n));
+        instructions.push(Instruction::DefineTextFromStack);
+        let mut texts = run_texts(instructions);
+        assert_eq!(texts.len(), 1);
+        texts.remove(0)
+    }
+
+    #[test]
+    fn test_a_builtin_takes_its_arguments_once_and_leaves_one_value() {
+        // An older value below the arguments is not touched, and the result
+        // is the only thing the call adds.
+        let texts = run_texts(vec![
+            push(serde_json::json!("below")),
+            push(serde_json::json!("abc")),
+            call("len", 1),
+            Instruction::DefineTextFromStack,
+            Instruction::DefineTextFromStack,
+        ]);
+        assert_eq!(texts, ["3.0", "below"]);
+        // A call with the wrong number of arguments still takes what it was
+        // told to and leaves one value.
+        let texts = run_texts(vec![
+            push(serde_json::json!("below")),
+            push(serde_json::json!("a")),
+            push(serde_json::json!("b")),
+            call("len", 2),
+            Instruction::DefineTextFromStack,
+            Instruction::DefineTextFromStack,
+        ]);
+        assert_eq!(texts, ["null", "below"]);
+    }
+
+    #[test]
+    fn test_len() {
+        assert_eq!(builtin("len", vec![serde_json::json!("héllo")]), "5.0");
+        assert_eq!(builtin("len", vec![serde_json::json!("")]), "0.0");
+        assert_eq!(builtin("len", vec![serde_json::json!([1, 2, 3])]), "3.0");
+        assert_eq!(
+            builtin("len", vec![serde_json::json!({"a": 1, "b": 2})]),
+            "2.0"
+        );
+        assert_eq!(builtin("len", vec![serde_json::json!(7)]), "null");
+        assert_eq!(builtin("len", vec![serde_json::json!(true)]), "null");
+        assert_eq!(builtin("len", vec![serde_json::Value::Null]), "null");
+        assert_eq!(builtin("len", vec![]), "null");
+        assert_eq!(
+            builtin("len", vec![serde_json::json!("a"), serde_json::json!("b")]),
+            "null"
+        );
+    }
+
+    #[test]
+    fn test_str() {
+        let s = |v: serde_json::Value| builtin("str", vec![v]);
+        assert_eq!(s(serde_json::json!("abc")), "abc");
+        assert_eq!(s(serde_json::json!(5.0)), "5");
+        assert_eq!(s(serde_json::json!(5)), "5");
+        assert_eq!(s(serde_json::json!(-3.0)), "-3");
+        assert_eq!(s(serde_json::json!(2.5)), "2.5");
+        assert_eq!(s(serde_json::json!(true)), "true");
+        assert_eq!(s(serde_json::json!(false)), "false");
+        assert_eq!(s(serde_json::Value::Null), "null");
+        assert_eq!(s(serde_json::json!([1, "a"])), "[1,\"a\"]");
+        assert_eq!(s(serde_json::json!({"k": true})), "{\"k\":true}");
+        assert_eq!(builtin("str", vec![]), "null");
+        assert_eq!(
+            builtin("str", vec![serde_json::json!(1), serde_json::json!(2)]),
+            "null"
+        );
+    }
+
+    #[test]
+    fn test_num() {
+        let n = |v: serde_json::Value| builtin("num", vec![v]);
+        assert_eq!(n(serde_json::json!(7.5)), "7.5");
+        assert_eq!(n(serde_json::json!("42")), "42.0");
+        assert_eq!(n(serde_json::json!("-1.5")), "-1.5");
+        assert_eq!(n(serde_json::json!("abc")), "null");
+        assert_eq!(n(serde_json::json!("")), "null");
+        assert_eq!(n(serde_json::json!("inf")), "null");
+        assert_eq!(n(serde_json::json!("NaN")), "null");
+        assert_eq!(n(serde_json::json!(true)), "null");
+        assert_eq!(n(serde_json::Value::Null), "null");
+        assert_eq!(n(serde_json::json!([1])), "null");
+        assert_eq!(builtin("num", vec![]), "null");
+    }
+
+    #[test]
+    fn test_list_takes_its_arguments_in_call_order() {
+        assert_eq!(
+            builtin(
+                "list",
+                vec![
+                    serde_json::json!(1),
+                    serde_json::json!("a"),
+                    serde_json::json!(true)
+                ]
+            ),
+            "[1,\"a\",true]"
+        );
+        assert_eq!(builtin("list", vec![]), "[]");
+        assert_eq!(builtin("list", vec![serde_json::json!([1])]), "[[1]]");
+    }
+
+    #[test]
+    fn test_object_takes_pairs_in_call_order() {
+        let parsed = |args: Vec<serde_json::Value>| -> serde_json::Value {
+            serde_json::from_str(&builtin("object", args)).unwrap()
+        };
+        assert_eq!(
+            parsed(vec![
+                serde_json::json!("k1"),
+                serde_json::json!(1),
+                serde_json::json!("k2"),
+                serde_json::json!("v")
+            ]),
+            serde_json::json!({"k1": 1, "k2": "v"})
+        );
+        assert_eq!(parsed(vec![]), serde_json::json!({}));
+        // The later of two pairs with one key wins.
+        assert_eq!(
+            parsed(vec![
+                serde_json::json!("k"),
+                serde_json::json!(1),
+                serde_json::json!("k"),
+                serde_json::json!(2)
+            ]),
+            serde_json::json!({"k": 2})
+        );
+        // An odd count, or a key that is not a string, gives null.
+        assert_eq!(builtin("object", vec![serde_json::json!("k")]), "null");
+        assert_eq!(
+            builtin("object", vec![serde_json::json!(1), serde_json::json!(2)]),
+            "null"
+        );
+    }
+
+    #[test]
+    fn test_print_gives_null_and_wrong_counts_give_null() {
+        assert_eq!(builtin("print", vec![serde_json::json!("x")]), "null");
+        assert_eq!(builtin("print", vec![]), "null");
+        assert_eq!(
+            builtin("print", vec![serde_json::json!(1), serde_json::json!(2)]),
+            "null"
+        );
+    }
+
+    #[test]
+    fn test_an_unknown_builtin_gives_null_and_drops_its_arguments() {
+        let texts = run_texts(vec![
+            push(serde_json::json!(1)),
+            push(serde_json::json!(2)),
+            call("no_such_function", 2),
+            Instruction::DefineTextFromStack,
+            Instruction::DefineTextFromStack,
+        ]);
+        // The two arguments are gone; the second text has nothing to show.
+        assert_eq!(texts, ["null", ""]);
+    }
+
+    fn run_binary(instructions: Vec<Instruction>) -> WasmExecutionResult {
+        WasmRuntime::new()
+            .unwrap()
+            .execute(&empty_binary(instructions))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_emit_takes_name_then_payload() {
+        let result = run_binary(vec![
+            push(serde_json::json!("first")),
+            call("emit", 1),
+            Instruction::Pop,
+            push(serde_json::json!("second")),
+            push(serde_json::json!({"n": 1})),
+            call("emit", 2),
+            Instruction::Pop,
+        ]);
+        assert_eq!(event_names(&result), ["first", "second"]);
+        assert_eq!(result.events[0].payload, serde_json::Value::Null);
+        assert_eq!(result.events[1].payload, serde_json::json!({"n": 1}));
+    }
+
+    #[test]
+    fn test_emit_with_the_wrong_arguments_does_nothing() {
+        let result = run_binary(vec![
+            call("emit", 0),
+            Instruction::Pop,
+            push(serde_json::json!(1)),
+            push(serde_json::json!(2)),
+            push(serde_json::json!(3)),
+            call("emit", 3),
+            Instruction::Pop,
+            push(serde_json::json!(5)),
+            call("emit", 1),
+            Instruction::Pop,
+        ]);
+        assert!(result.events.is_empty());
+    }
+
+    #[test]
+    fn test_reason_remember_and_query_memory_make_their_actions() {
+        let result = run_binary(vec![
+            push(serde_json::json!("why")),
+            call("reason", 1),
+            Instruction::Pop,
+            push(serde_json::json!("key")),
+            push(serde_json::json!({"v": 1})),
+            call("remember", 2),
+            Instruction::Pop,
+            push(serde_json::json!("what")),
+            call("query_memory", 1),
+            Instruction::Pop,
+            // Wrong counts: no action.
+            push(serde_json::json!("only a key")),
+            call("remember", 1),
+            Instruction::Pop,
+            call("reason", 0),
+            Instruction::Pop,
+        ]);
+        assert_eq!(result.actions.len(), 3, "{:?}", result.actions);
+        assert!(matches!(&result.actions[0], WasmAction::Reason(q) if q == "why"));
+        assert!(matches!(
+            &result.actions[1],
+            WasmAction::StoreKnowledge { key, value, tags }
+                if key == "key" && *value == serde_json::json!({"v": 1}) && tags == &["hls"]
+        ));
+        assert!(matches!(
+            &result.actions[2],
+            WasmAction::QueryKnowledge { query, tags, limit: 5 }
+                if query == "what" && tags.is_empty()
+        ));
+    }
+
+    #[test]
+    fn test_a_loop_of_builtin_statements_stays_under_the_stack_cap() {
+        // `i = 0; while i < 2000 { print("x"); i = i + 1 }`
+        let result = run_binary(vec![
+            num(0.0),
+            var(Instruction::Store, "i"),
+            var(Instruction::Load, "i"),
+            num(2000.0),
+            Instruction::BinOp(spine_protocol::ProtocolBinOp::Lt),
+            Instruction::JumpIfNot(14),
+            push(serde_json::json!("x")),
+            call("print", 1),
+            Instruction::Pop,
+            var(Instruction::Load, "i"),
+            num(1.0),
+            Instruction::BinOp(spine_protocol::ProtocolBinOp::Add),
+            var(Instruction::Store, "i"),
+            Instruction::Jump(2),
+            event("done"),
+        ]);
+        assert_eq!(event_names(&result), ["done"]);
+    }
+
+    #[test]
+    fn test_mod() {
+        use spine_protocol::ProtocolBinOp::{Div, Mod};
+        let op = |l: serde_json::Value, op, r: serde_json::Value| {
+            let mut texts = run_texts(vec![
+                push(l),
+                push(r),
+                Instruction::BinOp(op),
+                Instruction::DefineTextFromStack,
+            ]);
+            texts.remove(0)
+        };
+        assert_eq!(
+            op(serde_json::json!(7.0), Mod, serde_json::json!(3.0)),
+            "1.0"
+        );
+        assert_eq!(op(serde_json::json!(7), Mod, serde_json::json!(3)), "1.0");
+        assert_eq!(
+            op(serde_json::json!(-7.0), Mod, serde_json::json!(3.0)),
+            "-1.0"
+        );
+        assert_eq!(
+            op(serde_json::json!(7.5), Mod, serde_json::json!(2.0)),
+            "1.5"
+        );
+        // A zero divisor is null for both, as the compiler's folder leaves it
+        // for the run time.
+        assert_eq!(
+            op(serde_json::json!(7.0), Mod, serde_json::json!(0.0)),
+            "null"
+        );
+        assert_eq!(
+            op(serde_json::json!(7.0), Div, serde_json::json!(0.0)),
+            "null"
+        );
+        assert_eq!(
+            op(serde_json::json!("a"), Mod, serde_json::json!(2.0)),
+            "null"
+        );
+    }
+
+    #[test]
+    fn test_a_string_attribute_from_the_stack_is_not_quoted() {
+        let result = run_binary(vec![
+            push(serde_json::json!("div")),
+            Instruction::DefineElementFromStack { id: 1 },
+            push(serde_json::json!("box")),
+            Instruction::SetAttributeFromStack {
+                id: 1,
+                key: "class".to_string(),
+            },
+            push(serde_json::json!(5)),
+            Instruction::SetAttributeFromStack {
+                id: 1,
+                key: "n".to_string(),
+            },
+            push(serde_json::json!(true)),
+            Instruction::SetAttributeFromStack {
+                id: 1,
+                key: "on".to_string(),
+            },
+        ]);
+        let attrs = &result.elements[0].attributes;
+        assert_eq!(attrs["class"], "box");
+        assert_eq!(attrs["n"], "5");
+        assert_eq!(attrs["on"], "true");
+    }
+
+    #[test]
+    fn test_a_text_element_built_from_the_stack_can_be_attached() {
+        // What the HLS compiler emits for `element Root { text "hi" }`.
+        let result = run_binary(vec![
+            Instruction::DefineElement {
+                id: 1,
+                tag: "Root".to_string(),
+            },
+            push(serde_json::json!("text")),
+            Instruction::DefineElementFromStack { id: 2 },
+            push(serde_json::json!("hi")),
+            Instruction::SetAttributeFromStack {
+                id: 2,
+                key: "content".to_string(),
+            },
+            Instruction::AddChild {
+                parent_id: 1,
+                child_id: 2,
+            },
+        ]);
+        assert_eq!(result.elements.len(), 2);
+        assert_eq!(result.elements[0].parent_id, None);
+        assert_eq!(result.elements[1].tag, "text");
+        assert_eq!(result.elements[1].attributes["content"], "hi");
+        assert_eq!(result.elements[1].parent_id, Some(1));
     }
 }

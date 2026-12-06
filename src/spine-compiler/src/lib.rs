@@ -527,8 +527,10 @@ impl Compiler {
     /// placeholder target, patched when compilation ends. The number of
     /// arguments is checked here against the definition.
     ///
-    /// Any other name is a host built-in (`Instruction::Call`), whose stack
-    /// effect is the host's own and is not changed here.
+    /// Any other name is a host built-in (`Instruction::Call`). The host takes
+    /// its `num_args` arguments off the stack and pushes exactly one result
+    /// (null for a built-in with none), so it is the same as a user call: an
+    /// expression keeps the result, a statement (`discard`) pops it.
     fn compile_call(
         ctx: &mut CompilerContext,
         name: &str,
@@ -554,6 +556,9 @@ impl Compiler {
                 name: name.to_string(),
                 num_args: args.len(),
             });
+            if discard {
+                ctx.instructions.push(Instruction::Pop);
+            }
             return Ok(());
         }
         match ctx.exported_functions.get(name) {
@@ -635,15 +640,38 @@ impl Compiler {
                 ctx.element_stack.pop();
             }
 
-            HlsStatement::Text(expr) => {
-                Self::compile_expr(ctx, expr)?;
-                ctx.instructions.push(Instruction::DefineTextFromStack);
-                if let Some(&_parent_id) = ctx.element_stack.last() {
-                    // Text nodes are children too
-                    // We need a way to refer to the text node ID, but for now let's assume
-                    // DefineTextFromStack handles the attachment or we need a new instruction
+            // A text node inside an element is made the way any child element
+            // is: it gets a compile-time id, is defined as a `text` element
+            // whose `content` attribute is the value, and is attached with
+            // `AddChild`. (`DefineTextFromStack` has the host choose the id,
+            // so the compiler could not name the node to attach it.) A text
+            // node outside every element has no parent and keeps
+            // `DefineTextFromStack`.
+            HlsStatement::Text(expr) => match ctx.element_stack.last().copied() {
+                Some(parent_id) => {
+                    ctx.last_element_id += 1;
+                    let id = ctx.last_element_id;
+                    ctx.instructions
+                        .push(Instruction::Push(serde_json::Value::String(
+                            "text".to_string(),
+                        )));
+                    ctx.instructions
+                        .push(Instruction::DefineElementFromStack { id });
+                    Self::compile_expr(ctx, expr)?;
+                    ctx.instructions.push(Instruction::SetAttributeFromStack {
+                        id,
+                        key: "content".to_string(),
+                    });
+                    ctx.instructions.push(Instruction::AddChild {
+                        parent_id,
+                        child_id: id,
+                    });
                 }
-            }
+                None => {
+                    Self::compile_expr(ctx, expr)?;
+                    ctx.instructions.push(Instruction::DefineTextFromStack);
+                }
+            },
             HlsStatement::Let { name, value, .. } => {
                 Self::compile_expr(ctx, value)?;
                 ctx.instructions.push(Instruction::Store(name.clone()));
@@ -755,8 +783,13 @@ impl Compiler {
                         }
                     }
                 } else {
-                    // For loops are complex to compile to bytecode without a proper iterator
-                    // For now, let's just support static evaluation if possible, or skip
+                    // There is no iterator in the bytecode: only a literal list
+                    // is unrolled. Anything else used to compile to nothing, so
+                    // the body silently never ran.
+                    return Err(anyhow::anyhow!(
+                        "for over a list that is not a literal is not supported (loop variable '{}')",
+                        item
+                    ));
                 }
             }
 
@@ -900,7 +933,18 @@ impl Compiler {
                     num_args: 1,
                 });
             }
-            _ => {}
+            // The parser never produces these three (nothing in the grammar
+            // parses to them); each used to emit nothing, leaving the value
+            // its parent expects missing from the stack.
+            HlsExpr::Ternary { .. } => {
+                return Err(anyhow::anyhow!("ternary expression is not supported"));
+            }
+            HlsExpr::Property { .. } => {
+                return Err(anyhow::anyhow!("property access is not supported"));
+            }
+            HlsExpr::Index { .. } => {
+                return Err(anyhow::anyhow!("index expression is not supported"));
+            }
         }
         Ok(())
     }
@@ -2002,10 +2046,18 @@ impl Compiler {
                     (HlsExpr::NumberLit(a), ProtocolBinOp::Mul, HlsExpr::NumberLit(b)) => {
                         HlsExpr::NumberLit(a * b)
                     }
-                    (HlsExpr::NumberLit(a), ProtocolBinOp::Div, HlsExpr::NumberLit(b)) => {
+                    // A zero divisor is not folded: the result is null at run
+                    // time, as in `eval_binop` and in the backend. A folded
+                    // `inf` or `NaN` would still take part in later folds
+                    // (`1 / 0 > 5` would become true).
+                    (HlsExpr::NumberLit(a), ProtocolBinOp::Div, HlsExpr::NumberLit(b))
+                        if b != 0.0 =>
+                    {
                         HlsExpr::NumberLit(a / b)
                     }
-                    (HlsExpr::NumberLit(a), ProtocolBinOp::Mod, HlsExpr::NumberLit(b)) => {
+                    (HlsExpr::NumberLit(a), ProtocolBinOp::Mod, HlsExpr::NumberLit(b))
+                        if b != 0.0 =>
+                    {
                         HlsExpr::NumberLit(a % b)
                     }
 
@@ -3210,14 +3262,195 @@ mod tests {
         "#;
         let binary = Compiler::compile(source).unwrap();
 
-        // Should push the string and then call DefineTextFromStack
-        assert!(binary.instructions.iter().any(|i| matches!(i,
-            Instruction::Push(val) if val.as_str() == Some("Hello World")
-        )));
-        assert!(binary
+        // Inside an element the text is a child element of its own, with an id
+        // the compiler knows, attached to the element around it.
+        assert_eq!(
+            binary.instructions,
+            vec![
+                def(1, "div"),
+                push_str("text"),
+                Instruction::DefineElementFromStack { id: 2 },
+                push_str("Hello World"),
+                set_attr(2, "content"),
+                Instruction::AddChild {
+                    parent_id: 1,
+                    child_id: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_top_level_text_has_no_parent() {
+        let binary = Compiler::compile(r#"text "free""#).unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![push_str("free"), Instruction::DefineTextFromStack]
+        );
+    }
+
+    #[test]
+    fn test_text_in_a_nested_element_is_attached_to_the_innermost() {
+        let binary =
+            Compiler::compile("element a {\n element b {\n text \"x\"\n }\n text \"y\"\n}")
+                .unwrap();
+        let attached: Vec<(u32, u32)> = binary
             .instructions
             .iter()
-            .any(|i| matches!(i, Instruction::DefineTextFromStack)));
+            .filter_map(|i| match i {
+                Instruction::AddChild {
+                    parent_id,
+                    child_id,
+                } => Some((*parent_id, *child_id)),
+                _ => None,
+            })
+            .collect();
+        // a = 1, b = 2, text x = 3 (in b), text y = 4 (in a).
+        assert_eq!(attached, vec![(1, 2), (2, 3), (1, 4)]);
+    }
+
+    #[test]
+    fn test_a_host_call_statement_is_followed_by_pop() {
+        let binary = Compiler::compile("print(\"x\")").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                push_str("x"),
+                Instruction::Call {
+                    name: "print".to_string(),
+                    num_args: 1
+                },
+                Instruction::Pop,
+            ]
+        );
+        // remember and emit are routed to the call statement by the grammar
+        // (a call is tried before the dedicated statements).
+        let binary = Compiler::compile("remember(\"k\", 1)\nemit(\"e\")").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                push_str("k"),
+                Instruction::Push(serde_json::json!(1.0)),
+                Instruction::Call {
+                    name: "remember".to_string(),
+                    num_args: 2
+                },
+                Instruction::Pop,
+                push_str("e"),
+                Instruction::Call {
+                    name: "emit".to_string(),
+                    num_args: 1
+                },
+                Instruction::Pop,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_a_host_call_expression_keeps_its_result() {
+        let binary = Compiler::compile("let n = len(\"ab\")").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                push_str("ab"),
+                Instruction::Call {
+                    name: "len".to_string(),
+                    num_args: 1
+                },
+                Instruction::Store("n".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_the_dedicated_statements_leave_nothing_on_the_stack() {
+        let binary = Compiler::compile("navigate \"https://example.com\"\nsearch \"q\"").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                push_str("https://example.com"),
+                Instruction::NavigateFromStack,
+                push_str("q"),
+                Instruction::SearchFromStack,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_a_zero_divisor_is_not_folded() {
+        for op in ["/", "%"] {
+            let binary = Compiler::compile(&format!("let x = 1 {op} 0")).unwrap();
+            assert_eq!(
+                binary.instructions.len(),
+                4,
+                "{op}: {:?}",
+                binary.instructions
+            );
+            assert!(matches!(binary.instructions[2], Instruction::BinOp(_)));
+        }
+        let binary = Compiler::compile("let x = 7 % 3").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                Instruction::Push(serde_json::json!(1.0)),
+                Instruction::Store("x".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn test_for_over_a_list_that_is_not_a_literal_is_refused() {
+        let err = Compiler::compile("let xs = [1, 2]\nfor x in xs {\n element e {}\n}")
+            .expect_err("for over a variable");
+        assert!(
+            err.to_string().contains("not a literal is not supported"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_expressions_the_parser_cannot_make_are_refused() {
+        let lit = || Box::new(HlsExpr::NumberLit(1.0));
+        for (expr, want) in [
+            (
+                HlsExpr::Ternary {
+                    condition: Box::new(HlsExpr::BoolLit(true)),
+                    then_expr: lit(),
+                    else_expr: lit(),
+                },
+                "ternary expression is not supported",
+            ),
+            (
+                HlsExpr::Property {
+                    object: lit(),
+                    property: "p".to_string(),
+                },
+                "property access is not supported",
+            ),
+            (
+                HlsExpr::Index {
+                    object: lit(),
+                    index: lit(),
+                },
+                "index expression is not supported",
+            ),
+        ] {
+            let mut ctx = CompilerContext::default();
+            let err = Compiler::compile_expr(&mut ctx, &expr).expect_err("refused");
+            assert_eq!(err.to_string(), want);
+            // Wherever it sits, it is refused too.
+            let mut ctx = CompilerContext::default();
+            let stmt = HlsStatement::Let {
+                name: "v".to_string(),
+                value: HlsExpr::BinOp {
+                    left: lit(),
+                    op: ProtocolBinOp::Add,
+                    right: Box::new(expr),
+                },
+                type_annotation: None,
+            };
+            assert!(Compiler::compile_statement(&mut ctx, &stmt).is_err());
+        }
     }
 
     #[test]
