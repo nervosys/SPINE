@@ -4281,6 +4281,8 @@ mod tests {
                     name: "print".to_string(),
                     num_args: 1
                 },
+                // A host call used as a statement discards its result.
+                Instruction::Pop,
             ]
         );
     }
