@@ -4,11 +4,11 @@
 [![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
 [![CI](https://github.com/nervosys/SPINE/actions/workflows/ci.yml/badge.svg)](https://github.com/nervosys/SPINE/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/nervosys/SPINE/branch/master/graph/badge.svg)](https://codecov.io/gh/nervosys/SPINE)
-[![Version](https://img.shields.io/badge/version-2.0.2-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-unreleased-lightgrey.svg)](CHANGELOG.md)
 
 **SPINE** (Synaptic Pathways INterconnecting Entities) is a Rust web stack for software agents. It provides semantic HTML parsing, native messages and tools, signed name discovery, resource transfer, authenticated durable read-only mesh tasks, and HTTP, MCP, and gRPC bridges. General agent orchestration and specialized hardware paths include experimental components.
 
-For the current local implementation, use the [agent-web quickstart](docs/AGENT_WEB_QUICKSTART.md), [native installation and operations](docs/NATIVE_OPERATIONS.md), [completion status](docs/COMPLETION_STATUS.md), and [completion checklist](COMPLETION_PLAN.md). The source version is 2.0.2 (`Cargo.toml`); the version badge is static and showed 2.0.1 until 2026-11-23. Latest CI figures read, Linux, root workspace: 63 suites, 1,593 passed, 0 failed, 3 ignored at `fce11b1` on 2026-11-23 (not re-run for later commits; the `research/` workspace is a separate job). **Authorization is not enforced on the native wire: any client that can connect has operator-level access to all 21 commands, including `navigate`, `execute_binary` and `mesh_call`; see [`THREAT_MODEL.md`](THREAT_MODEL.md).** Benchmark figures below are historical measurements, not results from the current validation run, and they predate the native wire becoming spine-wire v1 on 2026-11-21 (specification: [`docs/spec/00-wire.md`](docs/spec/00-wire.md)). The transport benchmarks drive `spine-transport`'s own framing, not the daemon's native wire.
+For the current local implementation, use the [agent-web quickstart](docs/AGENT_WEB_QUICKSTART.md), [native installation and operations](docs/NATIVE_OPERATIONS.md), [completion status](docs/COMPLETION_STATUS.md), [the handoff](HANDOFF.md) and [the completion plan](COMPLETION_PLAN.md). This branch (`completion/agent-web`, draft pull request #49) is unreleased. `Cargo.toml` says 2.0.2, which is the number of the last tag; that tag was cut from different code, and the plan records that this work cannot ship as 2.0.2. The version badge is static and says only that the branch is unreleased. Latest recorded CI figures, Linux, root workspace: 68 suites, 2,169 passed, 0 failed, 3 ignored at `b31b86d` on 2026-12-07, with macOS, Windows and every other job passing at that commit (the verification log at the end of `COMPLETION_PLAN.md` is the record; nothing here was re-run for this edit; the `research/` workspace is a separate job). **Authorization is enforced on the native wire only when `[authority] mode = "required"`; the default is `off`, and with `off` any client that can connect has operator-level access to all 21 commands, including `navigate`, `execute_binary` and `mesh_call`. `required` should not yet be relied on: the handshake has had no independent review and `HELLO_ACK` is unsigned. See [`THREAT_MODEL.md`](THREAT_MODEL.md).** Benchmark figures below are historical measurements, not results from the current validation run, and they predate the native wire becoming spine-wire v1 on 2026-11-21 (specification: [`docs/spec/00-wire.md`](docs/spec/00-wire.md)). The transport benchmarks drive `spine-transport`'s own framing, not the daemon's native wire.
 
 > *"A digital nervous system for AI agents — semantic-first parsing, agentic-first framing, swarm-first coordination, all with the option to fall back to plain HTTP whenever a human or legacy client needs to talk to it."*
 
@@ -105,7 +105,7 @@ head fused, because an agent resolving a name wants all of it before it can
 start work. Records converge by `seq` with no coordinator.
 
 Resolution is a **Kademlia iterative lookup** over a 256-bit XOR keyspace,
-carried by the existing agent mesh (`spine-agentic::naming`) and driven over a
+carried by the existing agent mesh (`spine-mesh::naming`, re-exported by `spine-agentic`) and driven over a
 live transport by `naming_mesh::MeshNameResolver` — envelope dispatch, request
 correlation, timeouts, and unreachable-peer fallback — over three transports:
 
@@ -115,7 +115,7 @@ correlation, timeouts, and unreachable-peer fallback — over three transports:
 | `mesh_ws` | same, over a WebSocket upgrade | traverses proxies and firewalls that drop bare TCP; the only transport a browser-resident agent can open |
 | `mesh_quic` | one connection per peer, **one stream per exchange** | concurrent lookups cannot head-of-line block one another |
 
-TCP and WebSocket share one stream-generic code path and differ only in how a
+The daemon itself builds only the TCP transport; the WebSocket and QUIC mesh transports are exercised by tests (`THREAT_MODEL.md`, N3). TCP and WebSocket share one stream-generic code path and differ only in how a
 connection is established. QUIC deliberately does not: modelling a QUIC
 connection as a single byte pipe would discard the multiplexing that is the
 whole reason to use it. Connections are symmetric in all three: a request is
@@ -327,8 +327,8 @@ SPINE is composed of 35 crates in two cargo workspaces (20 under `src/`, 15 unde
 - **`spine-agent`**: High-level SDK for building AI agents that can navigate, parse, and execute on the SPINE stack.
 - **`spine-name`**: The namespace — the `spine://` URI scheme, self-certifying `did:`/`blob:`/`cap:` authorities, signed name records, the 256-bit DHT keyspace, the resolver cache, and the typed link graph with its crawl frontier.
 - **`spine-authority`**: capability grants, part one of layer 3 (`docs/spec/03-authority.md`): signed grants, delegation chains that can only narrow, and the eleven-step verification, as a pure library (no I/O, no clock). `spine-core` has an enforcement module built on it (`spine_core::authority`) that the daemon calls for an `AUTH_REQUEST` in `[authority] mode = "audit"` (log and count the verdict, enforce nothing) and `mode = "required"` (refuse what the gate refuses). `spine-agent` signs the invocation and checks the receipt (`AgentClient::request_authorized`, `with_credentials`), and `spine authority` in `spine-cli` issues, delegates, inspects and revokes grants from key files. Not wired into the mesh; no external review.
-- **`spine-agentic`**: Advanced agentic AI framework with swarm intelligence, cognitive architectures, and adversarial capabilities. Re-exports the `spine-mesh` stack (`naming`, `naming_mesh`, `mesh_tcp`, `mesh_ws`, `mesh_quic`, `signed_frame`, `identity`, `mesh`).
-- **`spine-mesh`**: the production mesh stack — Ed25519 identities, signed mesh envelopes, signed name records with their mesh RPC, and the authenticated TCP, WebSocket and QUIC (stream-per-exchange) transports and the per-message signed frame. Depends on `spine-name`, `spine-session`, `spine-transport` and `spine-protocol` without its `research` feature, so no research crate is in its tree; `spine-agentic` re-exports it.
+- **`spine-agentic`**: Advanced agentic AI framework with swarm intelligence, cognitive architectures, and adversarial capabilities. Re-exports the `spine-mesh` stack (`naming`, `naming_mesh`, `mesh_tcp`, `mesh_ws`, `mesh_quic`, `identity`, `mesh`). Research code, not part of the stack.
+- **`spine-mesh`**: the mesh stack — Ed25519 identities, signed mesh envelopes, signed name records with their mesh RPC, and the authenticated TCP, WebSocket and QUIC (stream-per-exchange) transports. The per-message signed frame (`signed_frame`) was deleted in the spine-wire v1 cutover. Depends on `spine-name`, `spine-session`, `spine-transport` and `spine-protocol` without its `research` feature, so no research crate is in its tree; `spine-agentic` re-exports it.
 - **`spine-cbor`**: deterministic CBOR (RFC 8949 section 4.2, no tags, depth at most 32): the one canonical encoding for the native wire and for signed structures. Depends only on `ciborium`, `serde` and `thiserror`; `spine-protocol` re-exports it as `spine_protocol::cbor`.
 - **`spine-session`**: the `handshake` — the authenticated, forward-secret channel the mesh runs over (ML-KEM-768 + Ed25519). No dependency on any other workspace crate; `spine-crypto` re-exports it as `spine_crypto::handshake`.
 - **`spine-crypto`**: X3DH, RLWE lattice keys, and ML-KEM (FIPS 203) research primitives.
@@ -345,7 +345,7 @@ SPINE is composed of 35 crates in two cargo workspaces (20 under `src/`, 15 unde
 ### Application Layer
 
 - **`spine-browser`**: Cross-platform GUI browser application for human users, built with `egui`.
-- **`spine-cli`**: Command-line tool with init, connect (REPL), query, deploy, benchmark, and status commands.
+- **`spine-cli`**: the `spine` command: `init`, `connect` (REPL), `query`, `deploy`, `benchmark`, `status`, `cert`, `name`, `task`, `mcp` and `authority`.
 - **`spine-gateway`**: REST API gateway with OpenAPI/Swagger UI (axum + utoipa) plus an OpenAI-compatible `/v1/chat/completions` SSE bridge that translates SPINE `StreamToken` frames into `chat.completion.chunk` events.
 
 ### Bindings & Interop
@@ -552,15 +552,24 @@ HLS is a human-readable language designed to define web interfaces as executable
 ### Example HLS
 
 ```hls
+fn clicked(ev) {
+  emit("button_clicked")
+}
+
 element App {
   element Header {
     text "Welcome to SPINE"
   }
   element Content {
-    button "Click Me" -> emit("button_clicked")
+    element Button {
+      on click clicked
+      text "Click Me"
+    }
   }
 }
 ```
+
+The reference for the language as it is now (scopes, objects, the conditional `?:`, the program result, events) is [`docs/src/sdk/hls.md`](docs/src/sdk/hls.md). The examples below were checked against that reference by reading, not by running them.
 
 ### Advanced HLS Features
 
@@ -583,8 +592,8 @@ if counter > 0 {
     }
 }
 
-// Loops
-for item in items {
+// Loops (`for` needs a list literal; it is unrolled at compile time)
+for item in [1, 2, 3] {
     element ListItem {
         text "Item content"
     }
@@ -597,8 +606,6 @@ let valid = count > 0 && enabled
 
 // Built-in Functions
 print("Debug message")
-morph()              // Emit a MorphProtocol instruction (recorded by the VDOM runtime only; the wire framing is fixed)
-decoy()              // Emit a Decoy instruction (recorded by the VDOM runtime only; no traffic is sent)
 let size = len(items)
 
 // Memory Operations
@@ -640,7 +647,7 @@ SPINE features a deep intelligence layer that optimizes for both performance and
 The Chameleon key (`research/spine-protocol-research`) uses **Titans Neural Long-Term Memory** to obscure communication patterns. It is experimental and unreviewed; `spine-protocol` no longer contains it.
 
 - **Latent Morphing**: Messages are projected into a high-dimensional latent space using a Variational Autoencoder (VAE).
-- **Dynamic Evolution**: The transformation matrices evolve over time based on quantum-resistant seeds, ensuring that the "language" of the protocol is constantly changing.
+- **Dynamic Evolution**: The transformation matrices evolve over time based on seeds derived from the shared secret, ensuring that the "language" of the protocol is constantly changing.
 - **Keyed encoding, not a cipher**: the model weights and Titans memory state
   are derived from the shared secret, so the encoding is unreproducible without
   it. It provides no confidentiality; use TLS or the session layer.
@@ -658,7 +665,7 @@ Four documents, because they answer different questions:
 
 **Read these first.** They are the largest open risks and are easy to overstate.
 
-1. **Authority is enforced only when `[authority] mode = "required"`; the default is still `off`, where any client that can connect has operator-level access to all 21 commands**, including `navigate`, `execute_binary` and `mesh_call`. In `audit` the daemon checks an `AUTH_REQUEST` and only logs and counts the verdict. In `required` a command runs only with a grant chain and invocation the gate accepts, and the node refuses to start if it cannot honour the mode (a `research` build, `namespace.tasks_enabled`, no durable ledger, no node key file, no readable revocation source). Residual risks in `required`: whoever can read the node key file is the root of authority and can issue any grant; a revocation takes effect at the next reload of the local revocation files (at most `revocations_reload_secs`), and if reloads fail every command is refused only after `revocations_max_age_secs`; there is no network revocation feed; the metrics and health listener and the mesh name protocol are not mediated (the first runs no command, the second carries signed records); inbound mesh application calls and `execute_binary` programs that declare `network`, `storage` or `search` are refused rather than covered; without TLS a grant chain and invocation cross the wire in the clear; authorisation runs under one process-wide ledger lock, so it is serialised; a `research` build cannot run `required`; the gateway attaches no credentials and cannot be used against a `required` node; validity windows and invocation freshness depend on the node's clock; no external review of the authority crate or the gate. `required` enforces but should not yet be relied on: `HELLO_ACK` is unsigned, there is no channel binding between a grant and the transport, and an invocation's `cost` and `bytes` are declared by the invoker, not measured.
+1. **Authority is enforced only when `[authority] mode = "required"`; the default is still `off`, where any client that can connect has operator-level access to all 21 commands**, including `navigate`, `execute_binary` and `mesh_call`. In `audit` the daemon checks an `AUTH_REQUEST` and only logs and counts the verdict. In `required` a command runs only with a grant chain and invocation the gate accepts, and the node refuses to start if it cannot honour the mode (a `research` build, `namespace.tasks_enabled`, no durable ledger, no node key file, no readable revocation source). Residual risks in `required`: whoever can read the node key file is the root of authority and can issue any grant; a revocation takes effect at the next reload of the local revocation files (at most `revocations_reload_secs`), and if reloads fail every command is refused only after `revocations_max_age_secs`; there is no network revocation feed; the metrics and health listener and the mesh name protocol are not mediated (the first runs no command, the second carries signed records); inbound mesh application calls and `execute_binary` programs that declare `network`, `storage` or `search` are refused rather than covered; without TLS a grant chain and invocation cross the wire in the clear; authorisation runs under one process-wide ledger lock, so it is serialised; a `research` build cannot run `required`; the gateway attaches no credentials unless given `SPINE_GATEWAY_AUTH_*` settings (opt-in, decision P67), and then holds that authority for all of its callers; validity windows and invocation freshness depend on the node's clock; no external review of the authority crate or the gate. `required` enforces but should not yet be relied on: `HELLO_ACK` is unsigned, there is no channel binding between a grant and the transport, and an invocation's `cost` and `bytes` are declared by the invoker, not measured.
 2. The mesh handshake has had **no external cryptographic review**, and the session layer (Stage 8 of `COMPLETION_PLAN.md`) is not built. The native client wire does not run over it.
 3. A resolve answer carries the succession log the node holds, and the client verifies it (`docs/spec/00-wire.md` 12.5); a node that is behind holds a shorter log than exists, which a client cannot see, and a name compromised only in the mesh service's book is answered `unavailable`.
 4. Publisher keys are free to mint, so per-publisher quotas bound a key, not a party.
@@ -732,7 +739,7 @@ cargo build --release              # the stack (repository root)
 ```bash
 scripts/verify.sh              # tests + Clippy of the root workspace, and checks the run finished
 ```
-The root workspace total measured on the Linux CI run for `a580b33` is 993 passed, 0 failed, 3 ignored across 45 suites; the older `1418` figure included the research crates.
+`scripts/verify.sh` asserts a minimum suite count and an expected test total that were taken from a CI run, not from a complete local run; the latest recorded CI figures are under Testing below.
 Research tests run separately: `cd research && cargo test --workspace --exclude spine-browser`.
 
 Preferred over running `cargo test` and `cargo clippy` by hand. Summing test
@@ -784,7 +791,7 @@ See skill-based task allocation in action (no server required):
 cargo run --example swarm_demo -p spine-agent
 ```
 
-Output:
+Output (illustrative; not captured from a recorded run):
 ```
 ╔══════════════════════════════════════════════════════════════╗
 ║     🚀 SPINE SWARM PLANNING DEMONSTRATION 🚀            ║
@@ -822,6 +829,8 @@ The simple_agent example is built with the SDK's `research` feature (`--features
 4. Compile and execute an HLS program
 
 ### Example Output
+
+Illustrative, not captured from a recorded run. The execution reply now also carries the program's result as `value`.
 
 ```
 Connected to SPINE Core
@@ -883,7 +892,7 @@ SPINE bypasses traditional browser rendering pipelines (DOM → Layout → Paint
 1. **Kernel Layer**: `spine-kernel` — SIMD intrinsics, lock-free atomics, zero-copy ring buffers, custom allocators, RDTSC timing.
 2. **Foundation Layer**: `spine-core` (orchestration), `spine-parser` (HTML → UR), `spine-compiler` (HLS → HLB), `spine-wasm` (WASM execution).
 3. **Transport Layer**: `spine-protocol` (fixed framing, zstd), `spine-transport` (zero-copy I/O, BBR), `spine-stream` (reactive streaming, multiplexing).
-4. **Intelligence Layer**: `spine-neural` (Titans architecture), `spine-crypto` (X3DH, quantum-resistant crypto), `spine-recursive` (extended context retrieval), `spine-knowledge` (CRDT-based distributed memory).
+4. **Intelligence Layer**: `spine-neural` (Titans architecture), `spine-crypto` (research: X3DH and lattice primitives; no claim of quantum resistance), `spine-recursive` (extended context retrieval), `spine-knowledge` (CRDT-based distributed memory).
 5. **Namespace Layer**: `spine-name` — the `spine://` scheme, self-certifying names, signed records, DHT keyspace, and resolution.
 6. **Agent Layer**: `spine-agent` (SDK), `spine-agentic` (swarm intelligence + mesh-backed name resolution), `spine-cluster` (distributed coordination with Sybil resistance).
 7. **Compatibility Layer**: `spine-human` — legacy web bridge for bot-detection bypass.
@@ -944,6 +953,8 @@ The core uses `DashMap` and `Tokio` to handle hundreds of concurrent agent sessi
 
 ## Roadmap
 
+Historical checklist. A ticked item records that the feature was once built, not that it is supported today: several items live only in the `research/` workspace, and the current plan is [`COMPLETION_PLAN.md`](COMPLETION_PLAN.md).
+
 - [x] Recursive UR parsing
 - [x] Multi-session management
 - [x] Transport encryption for the native wire (TLS and mTLS, off by default; the pre-shared-key AES layer was removed)
@@ -964,12 +975,12 @@ The core uses `DashMap` and `Tokio` to handle hundreds of concurrent agent sessi
 - [x] **Distributed Swarm Intelligence** (skill-based routing, DAG dependencies)
 - [x] **Knowledge Consensus Protocol** (2/3 majority voting across cluster)
 - [x] **Long-Term Memory** (persistent knowledge base with tags)
-- [x] **Capability checks on HLB execution** (the capabilities a program declares are checked against the actions it produced; this is not authorization of clients, which is not enforced)
+- [x] **Capability checks on HLB execution** (the capabilities a program declares are checked against the actions it produced; this is not authorization of clients, which the daemon enforces only in `[authority] mode = "required"`)
 - [x] **HLS Memory Operations** (remember, query_memory, reason)
 - [x] **Social Network Swarms** (hierarchical, small-world, scale-free, modular topologies)
 - [x] **Collaborative Roles** (coordinator, executor, expert, validator, innovator, mediator)
 - [x] **Adversarial Game Theory** (Nash equilibrium, minimax, regret matching)
-- [x] **Zero-Copy Message Pooling** (power-of-2 size classes for efficient reuse)
+- [x] ~~Zero-Copy Message Pooling~~ (`MessagePool` no longer exists in the repository; see "Removed" below)
 - [x] **Compact Binary Protocol** (this item named a `CompactMessage` type that no longer exists in the repository; the native wire is spine-wire v1 with a 15-byte header)
 - [x] **Full LTO Optimization** (30% binary size reduction)
 - [x] **Transport Plugin System** (composable pipeline: metrics, rate-limiting, logging, tagging, size-limiting)
@@ -991,12 +1002,14 @@ The core uses `DashMap` and `Tokio` to handle hundreds of concurrent agent sessi
       re-offered as the neighbourhood changes, so a name outlives its publisher)
 - [x] **The namespace over plain HTTP** (`/v1/names/*` on the gateway, mapping
       namespace outcomes onto the HTTP status codes that already mean them)
-- [x] **Cryptographic audit, 2.0.0** (four findings fixed: counter-seeded
+- [x] **Internal cryptographic audit, 2.0.0** (four findings fixed: counter-seeded
       ephemeral keys, AES-GCM nonce reuse, an unbounded record store, and a
       64-bit-keyed Chameleon encoder — see
       [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md))
 
 ## Adversarial Multi-Agent Intelligence
+
+> Research code (`research/spine-agentic`, `research/spine-cluster`). Not built by the root workspace, not on the native wire, and not reviewed.
 
 SPINE is optimized for both **collaborative** and **adversarial** multi-agent scenarios.
 
@@ -1229,7 +1242,7 @@ cd research && cargo test -p spine-crypto
 
 ### Test results
 
-Latest CI figures read (Linux job, root workspace, `fce11b1`, 2026-11-23): **63 suites, 1,593 passed, 0 failed, 3 ignored.** Every CI job passed at that commit on Linux, macOS and Windows (the 2026-11-23 entries of the verification log in `COMPLETION_PLAN.md` give the per-commit figures). CI excludes `spine-browser`. These are measurements at one commit, not a property of later commits, and they were not re-run for this README edit. The `research/` workspace is tested by a separate CI job whose counts are not stated here.
+Latest recorded CI figures (Linux job, root workspace, `b31b86d`, 2026-12-07): **68 suites, 2,169 passed, 0 failed, 3 ignored.** The log records macOS, Windows, `lint`, `docs`, `msrv`, `coverage`, `research`, `research-feature-tests`, `wire-vectors`, `audit` and `deny` passing at that commit. CI excludes `spine-browser`. These are measurements at one commit, not a property of later commits, and they were not re-run for this README edit; the dated entries of the verification log in `COMPLETION_PLAN.md` give the per-commit figures. The `research/` workspace is tested by a separate CI job whose counts are not stated here. No CI job builds the Go, Python, JavaScript/WASM or fuzz code.
 
 The earlier per-crate table (1,418 tests across 32 crates, with five ignored doc fixtures) was removed on 2026-11-23: it predated the research split and the native wire v1, it was not re-measured, and its column did not sum to its total. Per-crate counts can be produced with `cargo test -p <crate>`.
 
