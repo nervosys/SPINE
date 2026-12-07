@@ -364,9 +364,9 @@ where
 
 /// Map an origin failure to a gateway response: 502, or 403 when the gateway
 /// holds credentials and the node refused the command for lack of authority
-/// (`crate::backend_error`).
+/// (`AppState::backend_error`).
 fn upstream(state: &AppState, e: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
-    crate::backend_error(state.credentials.is_some(), &e)
+    state.backend_error(&e)
 }
 
 /// Decode a hex content hash from `if_none_match`.

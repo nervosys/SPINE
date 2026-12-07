@@ -169,6 +169,10 @@ struct AppState {
     /// the gateway sends to the backend is signed with them, so anyone holding
     /// the gateway's bearer token can do what the chain grants.
     credentials: Option<spine_agent::authority::Credentials>,
+    /// When the credentials' chain stops being valid, Unix seconds (the
+    /// earliest `exp` across its grants); `None` without credentials. Set once
+    /// at startup in `main`.
+    credentials_expires_at: Option<u64>,
 }
 
 /// Concurrent requests the gateway will take on the large-JSON routes.
@@ -198,6 +202,21 @@ const BACKEND_CONNECT_FAILED: &str = "backend connection failed";
 type ApiError = (StatusCode, Json<ErrorResponse>);
 
 impl AppState {
+    /// The expiry of the credentials' chain when `now` is at or past it.
+    fn credentials_expired_at(&self, now: u64) -> Option<u64> {
+        self.credentials_expires_at
+            .filter(|expires| now >= *expires)
+    }
+
+    /// [`backend_error`] for this gateway's credentials and clock.
+    fn backend_error(&self, error: &anyhow::Error) -> ApiError {
+        backend_error(
+            self.credentials.is_some(),
+            self.credentials_expired_at(credentials::now()),
+            error,
+        )
+    }
+
     fn new(config: &SpineConfig) -> Self {
         Self {
             chat_backend: model::ChatBackend::Disabled,
@@ -215,6 +234,7 @@ impl AppState {
             json_permits: Arc::new(Semaphore::new(JSON_BODY_PERMITS)),
             session_idle_secs: SESSION_IDLE_TIMEOUT.as_secs(),
             credentials: None,
+            credentials_expires_at: None,
         }
     }
 }
@@ -299,6 +319,10 @@ struct HealthResponse {
     status: String,
     uptime_secs: u64,
     active_sessions: usize,
+    /// When the gateway's own authority chain stops being valid, Unix seconds.
+    /// Absent unless the gateway holds credentials (P67).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credentials_expires_at: Option<u64>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -494,9 +518,22 @@ fn select_backend_addr_for<'a>(
 /// and every failure without credentials, is 502: a connection that failed, a
 /// node that is not in mode `required` (the client refuses before it signs), a
 /// receipt that does not verify, a command that failed for its own reasons.
-fn backend_error(credentials_on: bool, error: &anyhow::Error) -> ApiError {
+///
+/// `expired_at` is the time the credentials' chain ran out when the gateway
+/// knows that has passed: the 403 then says so, so the operator sees that the
+/// gateway needs a fresh chain and not a wider one.
+fn backend_error(credentials_on: bool, expired_at: Option<u64>, error: &anyhow::Error) -> ApiError {
     if credentials_on && credentials::is_authority_refusal(error) {
-        err(StatusCode::FORBIDDEN, error)
+        match expired_at {
+            Some(expired_at) => err(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "the gateway's authority credentials have expired (the chain ran out at Unix \
+                     time {expired_at}); restart the gateway with a fresh chain: {error}"
+                ),
+            ),
+            None => err(StatusCode::FORBIDDEN, error),
+        }
     } else {
         err(StatusCode::BAD_GATEWAY, error)
     }
@@ -563,7 +600,7 @@ async fn backend_call<T>(
 ) -> Result<T, ApiError> {
     match tokio::time::timeout(BACKEND_CALL_TIMEOUT, fut).await {
         Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(backend_error(state.credentials.is_some(), &e)),
+        Ok(Err(e)) => Err(state.backend_error(&e)),
         Err(_) => {
             state.sessions.remove(&id);
             Err(err(
@@ -874,6 +911,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
         status: "ok".into(),
         uptime_secs: state.start_time.elapsed().as_secs(),
         active_sessions: state.sessions.len(),
+        credentials_expires_at: state.credentials_expires_at,
     })
 }
 
@@ -1086,6 +1124,13 @@ async fn main() -> anyhow::Result<()> {
     // backend without the credentials it was told to use.
     state.credentials = credentials::credentials_from_env()?;
     if let Some(credentials) = &state.credentials {
+        // The chain's own window: an expired chain can do nothing, so refuse to
+        // start; a chain about to expire is the operator's to renew.
+        let window = credentials::chain_window(credentials)?;
+        if let Some(warning) = credentials::check_window(window, credentials::now())? {
+            tracing::warn!("{warning}");
+        }
+        state.credentials_expires_at = Some(window.expires);
         tracing::warn!(
             node = %spine_core::authority_files::to_hex(&credentials.node()),
             "Authority credentials ENABLED ({}, {}, {}): the gateway signs every command it \
@@ -1164,9 +1209,17 @@ mod tests {
             status: "ok".into(),
             uptime_secs: 42,
             active_sessions: 3,
+            credentials_expires_at: None,
         };
         let json = serde_json::to_string(&h).unwrap();
         assert!(json.contains("\"status\":\"ok\""));
+        assert!(!json.contains("credentials_expires_at"));
+        let h = HealthResponse {
+            credentials_expires_at: Some(1_700_000_000),
+            ..h
+        };
+        let json = serde_json::to_string(&h).unwrap();
+        assert!(json.contains("\"credentials_expires_at\":1700000000"));
     }
 
     #[test]
@@ -1433,12 +1486,20 @@ mod tests {
             message: "refused".to_string(),
             details: None,
         });
-        let (status, body) = backend_error(true, &refusal);
+        let (status, body) = backend_error(true, None, &refusal);
         assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.0.error.contains("authority_step_10"), "{:?}", body.0);
+        assert!(!body.0.error.contains("expired"), "{:?}", body.0);
+
+        // Once the chain's known expiry has passed the same refusal, with the
+        // same status, says the gateway's credentials have expired.
+        let (status, body) = backend_error(true, Some(1_700_000_000), &refusal);
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.0.error.contains("have expired"), "{:?}", body.0);
         assert!(body.0.error.contains("authority_step_10"), "{:?}", body.0);
 
         // Without credentials the answer is what it always was.
-        let (status, _) = backend_error(false, &refusal);
+        let (status, _) = backend_error(false, None, &refusal);
         assert_eq!(status, StatusCode::BAD_GATEWAY);
 
         // Anything else is 502, with or without credentials: a refusal of the
@@ -1453,7 +1514,7 @@ mod tests {
                 details: None,
             }),
         ] {
-            let (status, body) = backend_error(true, &other);
+            let (status, body) = backend_error(true, Some(1), &other);
             assert_eq!(status, StatusCode::BAD_GATEWAY);
             assert!(!body.0.error.is_empty());
         }

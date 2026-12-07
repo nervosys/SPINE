@@ -40,7 +40,13 @@
 //! * **Per-caller authority is not implemented.** A caller cannot present its
 //!   own chain through the gateway; that needs a gateway protocol change.
 //! * **The chain expires.** An expired chain is refused at step 7 on every
-//!   call (403); restart the gateway with a fresh chain file.
+//!   call (403); restart the gateway with a fresh chain file. The gateway
+//!   looks at the chain's window (the tightest across its grants) when it
+//!   starts: a chain that has already expired refuses start-up, one that
+//!   expires within 24 hours is a warning, and `GET /health` reports the expiry
+//!   as `credentials_expires_at` (Unix seconds). After that time a node's
+//!   authority refusal is answered 403 saying the gateway's credentials have
+//!   expired.
 //! * **One node.** The credentials name one node's key. A session may not ask
 //!   for another backend address while they are configured (see
 //!   `select_backend_addr_for` in `main.rs`).
@@ -114,6 +120,64 @@ pub fn credentials_from_env() -> Result<Option<Credentials>> {
     )
 }
 
+/// A chain that expires within this many seconds is reported at start-up.
+pub const EXPIRY_WARNING_SECS: u64 = 24 * 60 * 60;
+
+/// The validity window of the gateway's chain as a whole: the latest `nbf` and
+/// the earliest `exp` of its grants, Unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainWindow {
+    pub not_before: u64,
+    pub expires: u64,
+}
+
+/// The window of `credentials`' chain.
+pub fn chain_window(credentials: &Credentials) -> Result<ChainWindow> {
+    let (not_before, expires) = files::chain_window(credentials.chain())
+        .with_context(|| format!("{CHAIN_ENV}: the chain's validity window"))?;
+    Ok(ChainWindow {
+        not_before,
+        expires,
+    })
+}
+
+/// The Unix time now, in seconds, from the clock the credentials code uses.
+pub fn now() -> u64 {
+    files::unix_now()
+}
+
+/// What to make of `window` at `now`: an error when the chain has expired (a
+/// gateway holding only an expired chain can do nothing), `Some(warning)` when
+/// it expires within [`EXPIRY_WARNING_SECS`] or is not valid yet, `None`
+/// otherwise. A node's skew allowance is not applied: it softens the start only.
+pub fn check_window(window: ChainWindow, now: u64) -> Result<Option<String>> {
+    if now >= window.expires {
+        bail!(
+            "the gateway's authority chain ({CHAIN_ENV}) expired {} seconds ago (at Unix time {}); \
+             issue a fresh chain and restart the gateway",
+            now - window.expires,
+            window.expires
+        );
+    }
+    if now < window.not_before {
+        return Ok(Some(format!(
+            "the gateway's authority chain is not valid yet: it starts in {} seconds (at Unix time \
+             {}); the node refuses every command until then",
+            window.not_before - now,
+            window.not_before
+        )));
+    }
+    let left = window.expires - now;
+    if left <= EXPIRY_WARNING_SECS {
+        return Ok(Some(format!(
+            "the gateway's authority chain expires in {left} seconds (at Unix time {}); after \
+             that the node refuses every command until the gateway is restarted with a fresh chain",
+            window.expires
+        )));
+    }
+    Ok(None)
+}
+
 /// `client` with `credentials` attached when there are any. Every command
 /// method of the client is then sent as an `AUTH_REQUEST`.
 pub fn attach(
@@ -170,6 +234,11 @@ mod tests {
     /// gateway's key over the `names` area) and returns the node's public key as
     /// hex.
     fn write_credentials(dir: &TempDir, gateway_seed: u8) -> String {
+        write_credentials_at(dir, gateway_seed, files::unix_now(), 3_600)
+    }
+
+    /// [`write_credentials`] with the chain's `nbf` (`now`) and lifetime chosen.
+    fn write_credentials_at(dir: &TempDir, gateway_seed: u8, now: u64, ttl_secs: u64) -> String {
         let node = SigningKey::from_bytes(&[9; 32]);
         let gateway = SigningKey::from_bytes(&[gateway_seed; 32]);
         std::fs::write(
@@ -185,8 +254,8 @@ mod tests {
             effect: Effect::Reversible,
             delegable: 0,
             limits: files::limits(None, None, None, None),
-            now: files::unix_now(),
-            ttl_secs: 3_600,
+            now,
+            ttl_secs,
             nonce: [1; 16],
         };
         let grant = files::issue_root(&node, &request).unwrap();
@@ -290,6 +359,70 @@ mod tests {
             SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes()
         );
         assert_eq!(credentials.chain().len(), 1);
+    }
+
+    /// The window of a chain written with `write_credentials_at`.
+    fn window_of(label: &str, now: u64, ttl_secs: u64) -> ChainWindow {
+        let dir = TempDir::new(label);
+        let node = write_credentials_at(&dir, 3, now, ttl_secs);
+        let credentials = credentials_from_settings(
+            Some(&dir.path("gateway.chain")),
+            Some(&dir.path("gateway.key")),
+            Some(&node),
+        )
+        .unwrap()
+        .expect("all three are set");
+        chain_window(&credentials).unwrap()
+    }
+
+    #[test]
+    fn the_window_is_the_chains_own() {
+        let window = window_of("window", 1_000_000, 3_600);
+        assert_eq!(window.not_before, 1_000_000);
+        assert_eq!(window.expires, 1_003_600);
+    }
+
+    #[test]
+    fn an_expired_chain_refuses_start() {
+        let window = window_of("expired", now() - 7_200, 3_600);
+        let error = check_window(window, now()).unwrap_err();
+        assert!(error.to_string().contains("expired"), "{error}");
+        // The expiry instant itself is expired, as at the node.
+        let error = check_window(window, window.expires).unwrap_err();
+        assert!(error.to_string().contains("expired"), "{error}");
+    }
+
+    #[test]
+    fn a_chain_expiring_soon_is_a_warning() {
+        let window = window_of("soon", now(), 3_600);
+        let warning = check_window(window, now()).unwrap().expect("a warning");
+        assert!(warning.contains("expires in"), "{warning}");
+    }
+
+    #[test]
+    fn the_warning_starts_at_24_hours_left() {
+        let window = window_of("boundary", now(), 3 * 24 * 3_600);
+        assert!(check_window(window, window.expires - EXPIRY_WARNING_SECS)
+            .unwrap()
+            .is_some());
+        assert!(
+            check_window(window, window.expires - EXPIRY_WARNING_SECS - 1)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_long_lived_chain_is_quiet() {
+        let window = window_of("long", now(), 3 * 24 * 3_600);
+        assert_eq!(check_window(window, now()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_chain_not_valid_yet_is_a_warning() {
+        let window = window_of("future", now() + 1_000, 7 * 24 * 3_600);
+        let warning = check_window(window, now()).unwrap().expect("a warning");
+        assert!(warning.contains("not valid yet"), "{warning}");
     }
 
     #[test]

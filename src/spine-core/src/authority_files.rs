@@ -558,6 +558,24 @@ fn window_text(nbf: u64, exp: u64, now: u64) -> String {
     format!("from {nbf} to {exp} (Unix seconds): {state}")
 }
 
+/// The validity window the chain has as a whole, `(not_before, expires)` in
+/// Unix seconds: the latest `nbf` and the earliest `exp` over its grants, which
+/// is the window a node's step 7 enforces (every grant must be inside its own
+/// window, so the tightest bound on each side wins). It does not verify
+/// signatures or links; see [`describe_chain`] for the per-grant windows.
+pub fn chain_window(chain: &[Vec<u8>]) -> Result<(u64, u64)> {
+    ensure!(!chain.is_empty(), "the chain is empty");
+    let mut not_before = 0u64;
+    let mut expires = u64::MAX;
+    for (index, bytes) in chain.iter().enumerate() {
+        let grant = Grant::decode(bytes)
+            .map_err(|e| anyhow!("grant {} does not decode: {e}", index + 1))?;
+        not_before = not_before.max(grant.body.nbf);
+        expires = expires.min(grant.body.exp);
+    }
+    Ok((not_before, expires))
+}
+
 /// A description of what `chain` allows, for `spine authority inspect`.
 ///
 /// It reads the chain as an operator would: each grant's fields and links, and
