@@ -1,4 +1,15 @@
-//! High-performance connection pooling with adaptive scaling.
+//! Connection pooling.
+//!
+//! What this is and is not: a pool of connections that the caller creates and
+//! hands over with [`ConnectionPool::add`]. It does not open connections, so
+//! [`ConnectionPool::acquire`] on an empty pool fails with `ConnectionClosed`
+//! instead of dialling; a pool that cannot create connections is not usable on
+//! its own, and nothing in this repository uses it. [`ConnectionPool::health_check`]
+//! sends no probe: it drops expired and idle connections and those whose backend
+//! reports `is_healthy() == false`, and keeps the rest without claiming more
+//! than that. Dropping a [`PoolGuard`] discards its connection; it is returned only
+//! by an explicit [`ConnectionPool::release`]. [`LoadBalancedPool::acquire`] is
+//! not implemented and always fails with `ConnectionClosed`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -237,7 +248,10 @@ impl<C: TransportBackend + Clone> ConnectionPool<C> {
         Ok(())
     }
 
-    /// Perform health checks on all connections
+    /// Drop the connections that are expired, idle or report themselves
+    /// unhealthy. No probe is sent: a connection that is kept has passed only
+    /// its own backend's `is_healthy()` (what it already knows of its state),
+    /// not a request to the peer.
     pub async fn health_check(&self) {
         let mut available = self.available.write().await;
         let mut healthy = VecDeque::new();
@@ -256,9 +270,13 @@ impl<C: TransportBackend + Clone> ConnectionPool<C> {
                 continue;
             }
 
-            // No probe is sent: an unexpired, not-idle connection is kept and
-            // marked healthy without being tested.
-            conn.healthy = true;
+            // No probe is sent. A connection already marked unhealthy stays
+            // so; the backend's own view of itself can only lower the flag.
+            conn.healthy = conn.healthy && conn.connection.is_healthy();
+            if !conn.healthy {
+                removed += 1;
+                continue;
+            }
             healthy.push_back(conn);
         }
 
@@ -619,7 +637,15 @@ mod tests {
 
     // Mock connection for testing
     #[derive(Clone)]
-    struct MockConnection;
+    struct MockConnection {
+        healthy: bool,
+    }
+
+    impl MockConnection {
+        fn up() -> Self {
+            MockConnection { healthy: true }
+        }
+    }
 
     impl TransportBackend for MockConnection {
         async fn send_frame(&mut self, _frame: Frame) -> TransportResult<()> {
@@ -639,7 +665,7 @@ mod tests {
         }
 
         fn is_healthy(&self) -> bool {
-            true
+            self.healthy
         }
 
         async fn close(&mut self) -> TransportResult<()> {
@@ -659,10 +685,38 @@ mod tests {
         let pool: ConnectionPool<MockConnection> = ConnectionPool::new(PoolConfig::default());
 
         for _ in 0..5 {
-            pool.add(MockConnection).await.unwrap();
+            pool.add(MockConnection::up()).await.unwrap();
         }
 
         assert_eq!(pool.size(), 5);
+    }
+
+    #[tokio::test]
+    async fn test_acquire_never_creates_a_connection() {
+        let pool: ConnectionPool<MockConnection> = ConnectionPool::new(PoolConfig::default());
+        assert!(matches!(
+            pool.acquire().await,
+            Err(TransportError::ConnectionClosed)
+        ));
+        // A connection that was added is handed out.
+        pool.add(MockConnection::up()).await.unwrap();
+        assert!(pool.acquire().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_health_check_drops_connections_that_report_unhealthy() {
+        let pool: ConnectionPool<MockConnection> = ConnectionPool::new(PoolConfig::default());
+        pool.add(MockConnection::up()).await.unwrap();
+        pool.add(MockConnection { healthy: false }).await.unwrap();
+        pool.add(MockConnection::up()).await.unwrap();
+        assert_eq!(pool.size(), 3);
+
+        pool.health_check().await;
+
+        // The one that said it was down is gone; the others are kept without
+        // having been probed.
+        assert_eq!(pool.size(), 2);
+        assert_eq!(pool.available.read().await.len(), 2);
     }
 
     #[tokio::test]
