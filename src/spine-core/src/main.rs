@@ -1594,6 +1594,7 @@ async fn handle_command(
                 "events": result.events,
                 "actions": result.actions,
                 "latent_streams_count": result.latent_streams.len(),
+                "value": result.value,
                 "patches": patches,
             })))
         }

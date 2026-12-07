@@ -44,7 +44,11 @@ state count = 0
   unknown (`any`) until its `let` is checked, so a read before a later `let`
   is typed as the local, not as a global of the same name.
 - There are no closures: a function defined inside another sees only its own
-  locals and the globals, not the locals of the function around it.
+  locals and the globals, not the locals of the function around it. The type
+  checker agrees: a nested function is checked against the globals (and its own
+  parameters and locals), so a read of a local of the enclosing function is an
+  `Undefined variable` error, exactly as a read of a name declared nowhere is in
+  a top-level function, and a global of the same name is typed as the global.
 
 ```
 let total = 0
@@ -109,6 +113,18 @@ error: convert the number with `str(x)`.
 
 ```
 state label = "items: " + str(3)    // items: 3
+```
+
+`++` joins any two values as text: each side is converted as `str` converts it
+(a string as it is, a number without `.0` when whole, `true`, `false`, `null`,
+JSON for a list or an object), so `"n=" ++ 1` is `"n=1"` and `1 ++ 2` is
+`"12"`. It has the precedence and left associativity of `+` and `-`, its type
+is `string`, and two string literals are joined at compile time. There is no
+unary plus, so `a ++ b` is always the join. The same limit applies as for `+`:
+a result over 64 KiB stops the run with `MAX_VALUE_BYTES`.
+
+```
+state label = "items: " ++ 3        // items: 3
 ```
 
 A join that would pass the host's string size limit (64 KiB) stops the run
@@ -218,8 +234,9 @@ while i <= 100 {
 literal; a `for` over anything else is a compile error.
 
 Unrolling copies the body once per item with every read of the loop variable
-replaced by that item's expression. The loop variable is therefore a fixed
-value in each copy, not a variable:
+replaced by that item (a literal) or by a read of a hidden variable holding it
+(see the last point). The loop variable is therefore a fixed value in each
+copy, not a variable:
 
 - The replacement reaches into `if` and `else`, `while`, nested `for`, and
   element bodies and attributes, and into every expression position. An inner
@@ -231,9 +248,17 @@ value in each copy, not a variable:
 - Assigning the loop variable (`i = i + 1`) or declaring it again with `let`
   inside the loop is a compile error, since it could only write to nothing and
   later reads would still see the item. Use another variable.
-- An item is an expression and is copied to each read, so an item that is not a
-  constant (`for x in [f(), n + 1] { ... }`) is evaluated at every read of `x`,
-  and sees the variables as they are then.
+- An item that is a number, string or boolean literal is copied into each read.
+  Any other item (a call, a variable, an operator, a list or an object) is
+  evaluated once per round, when the round begins, into a hidden variable named
+  `$for0`, `$for1`, ... (a name a program cannot write; one per `for`, numbered
+  in compile order), and each read of `x` reads that variable. So
+  `for x in [f(), g()] { ... }` calls `f` in the first round and `g` in the
+  second, once each however many times `x` is read (even none), a later item is
+  evaluated after the earlier round has run, and what the body assigns later
+  does not change `x` (`for x in [n] { n = n + 1 ... }` keeps `x` at the old
+  `n`). The hidden variable is local inside a function, so a recursive call has
+  its own, and global at the top level.
 
 ### Functions
 
@@ -249,6 +274,29 @@ let result = factorial(10)
 
 A call leaves one value, the `return` value (null if there is none); a call
 used as a statement drops it. Event handlers are not part of the grammar.
+
+### Program result
+
+A `return EXPR` at the top level (outside every function, in an `if` or a
+`while` too) ends the top-level code, and its value is the result of the
+program. A program that ends without one, or with a bare `return`, has the
+result null. The result is the `value` field of the execution result
+(`WasmExecutionResult`) and the `value` key of the daemon's `execute_binary`
+reply; it is null by default, and a reader that does not know the key ignores
+it. A function's `return` is unchanged: its value goes to the caller, not to
+the program, unless the top level returns it (`return f()`). Any type is
+accepted, and the value is counted against the same size limits as any other
+value (`MAX_VALUE_BYTES`, 64 KiB).
+
+```
+let total = 1 + 2
+return {sum: total, ok: true}      // the result: {"sum": 3, "ok": true}
+```
+
+A top-level `return` does not skip `render`: the exported `render` still runs
+once after the top level ends, as it does when the top level ends without a
+`return`. The result is taken when the top level returns, before `render` runs,
+so `render`, and any value it returns, cannot change it.
 
 ### Built-ins
 
@@ -274,7 +322,7 @@ Any other name gives null.
 ### Rendering
 
 The backend runs the function exported as `render` once, after the top level
-ends. A `text` inside an `element` is a child of that element; a `text`
+ends (after a top-level `return` too; see "Program result"). A `text` inside an `element` is a child of that element; a `text`
 outside every element has no parent.
 
 ## Offline Compilation

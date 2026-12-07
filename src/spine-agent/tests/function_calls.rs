@@ -1282,3 +1282,224 @@ fn a_ternary_with_a_missing_branch_does_not_compile() {
     compile_error("let x = true ? 1");
     compile_error("let x = true ? 1 :");
 }
+
+// ---- the program's result value --------------------------------------------------
+
+fn value_f64(result: &WasmExecutionResult) -> Option<f64> {
+    result.value.as_f64()
+}
+
+#[test]
+fn a_top_level_return_is_the_result_of_the_program() {
+    let result = run("return 1 + 2");
+    assert_eq!(value_f64(&result), Some(3.0));
+    // Not folded: the value is computed at run time.
+    let result = run("let a = 4\nlet b = 5\nreturn a * b");
+    assert_eq!(value_f64(&result), Some(20.0));
+    let result = run("return \"done\"");
+    assert_eq!(result.value, serde_json::json!("done"));
+}
+
+#[test]
+fn the_result_may_be_an_object_or_a_list() {
+    let result = run("let n = 2\nreturn {name: \"Ada\", n: n, tags: [\"a\", n]}");
+    assert_eq!(result.value["name"], serde_json::json!("Ada"));
+    assert_eq!(result.value["n"].as_f64(), Some(2.0));
+    assert_eq!(result.value["tags"][0], serde_json::json!("a"));
+    assert_eq!(result.value["tags"][1].as_f64(), Some(2.0));
+    let result = run("return [1, 2]");
+    assert_eq!(result.value.as_array().map(Vec::len), Some(2));
+}
+
+#[test]
+fn a_program_without_a_top_level_return_has_a_null_result() {
+    assert!(run("let x = 1").value.is_null());
+    assert!(run("let x = 1\nreturn").value.is_null());
+    assert!(run("let y = 2").value.is_null());
+}
+
+#[test]
+fn statements_after_a_top_level_return_do_not_run() {
+    let result = run("state n = 0\nn = 1\nreturn n\nn = 2\nelement Root {\n  text n\n}\n");
+    assert_eq!(value_f64(&result), Some(1.0));
+    assert!(result.elements.is_empty());
+}
+
+#[test]
+fn a_top_level_return_inside_if_or_while_ends_the_program() {
+    let result = run("let c = true\nif c {\n  return 7\n}\nreturn 8");
+    assert_eq!(value_f64(&result), Some(7.0));
+    let result = run("let c = false\nif c {\n  return 7\n}\nreturn 8");
+    assert_eq!(value_f64(&result), Some(8.0));
+    let result = run("let i = 0
+while i < 100 {
+  i = i + 1
+  if i == 3 {
+    return i * 10
+  }
+}
+return 0
+");
+    assert_eq!(value_f64(&result), Some(30.0));
+}
+
+#[test]
+fn render_still_runs_after_a_top_level_return_and_does_not_change_the_result() {
+    // The result is taken when the top level returns; `render` then runs once,
+    // as it does for a program that ends without a `return`, and its own
+    // `return 99` is not the result.
+    let result = run("state n = 0
+fn render() {
+  element Root {
+    text n
+  }
+  return 99
+}
+n = 5
+return n + 1
+n = 6
+");
+    assert_eq!(value_f64(&result), Some(6.0));
+    assert_eq!(numbers(&result), [5.0]);
+    // Without a top-level return the result is null, whatever `render` returns.
+    let result = run("fn render() {\n  return 99\n}\nlet x = 1");
+    assert!(result.value.is_null());
+}
+
+#[test]
+fn a_function_return_value_is_not_the_program_result() {
+    let result = run("fn f() {\n  return 7\n}\nlet r = f()");
+    assert!(result.value.is_null());
+    let result = run("fn f() {\n  return 7\n}\nf()");
+    assert!(result.value.is_null());
+    let result = run("fn f() {\n  return 7\n}\nreturn f() + 1");
+    assert_eq!(value_f64(&result), Some(8.0));
+}
+
+// ---- `++` ------------------------------------------------------------------------
+
+#[test]
+fn double_plus_joins_values_as_str_does() {
+    assert_eq!(texts(&show("", "\"n=\" ++ 1")), ["n=1"]);
+    assert_eq!(texts(&show("", "\"n=\" ++ 1.5")), ["n=1.5"]);
+    assert_eq!(texts(&show("", "\"a\" ++ \"b\" ++ \"c\"")), ["abc"]);
+    assert_eq!(texts(&show("", "1 ++ 2")), ["12"]);
+    assert_eq!(texts(&show("", "\"ok: \" ++ true")), ["ok: true"]);
+    assert_eq!(
+        texts(&show("let s = \"x\"\nlet n = 3", "s ++ n ++ s")),
+        ["x3x"]
+    );
+    // The same text as `str` gives for a list or an object, with no quotes
+    // added around a string.
+    let joined = show("", "\"l=\" ++ [1, 2]");
+    let via_str = show("", "str([1, 2])");
+    assert_eq!(texts(&joined)[0], format!("l={}", texts(&via_str)[0]));
+    // `+` is unchanged.
+    assert_eq!(texts(&show("", "\"a\" + \"b\"")), ["ab"]);
+}
+
+#[test]
+fn double_plus_has_the_type_string() {
+    run("let s: string = \"n=\" ++ 1");
+    let msg = compile_error("let n: number = \"a\" ++ 1");
+    assert!(!msg.is_empty());
+}
+
+// ---- a nested function sees the globals, not the locals around it ----------------
+
+#[test]
+fn a_nested_function_reading_an_enclosing_local_is_refused_like_an_undeclared_name() {
+    let top = compile_error("fn f() {\n  return zzz\n}");
+    let nested = compile_error("fn outer() {\n  let a = 1\n  fn inner() {\n    return a\n  }\n}");
+    assert!(top.contains("zzz"), "{top}");
+    assert!(nested.contains("'a'"), "{nested}");
+    compile_error("fn outer(p) {\n  fn inner() {\n    return p\n  }\n}");
+}
+
+#[test]
+fn a_nested_function_is_typed_against_the_globals() {
+    // `a` in `inner` is the global (a number), not the string local of `outer`.
+    run("let a = 1\nfn outer() {\n  let a = \"s\"\n  fn inner() {\n    let n: number = a\n  }\n}");
+    compile_error(
+        "let a = 1\nfn outer() {\n  let a = \"s\"\n  fn inner() {\n    let s: string = a\n  }\n}",
+    );
+}
+
+// ---- a `for` item that is not a literal is evaluated once per round ---------------
+
+const TICK: &str = "state calls = 0
+fn tick() {
+  calls = calls + 1
+  return calls
+}
+";
+
+#[test]
+fn a_call_item_runs_once_per_round_however_often_it_is_read() {
+    // Zero reads: the call still runs, once per round.
+    let result = run(&format!(
+        "{TICK}for z in [tick(), tick()] {{\n  text 0\n}}\nreturn calls"
+    ));
+    assert_eq!(value_f64(&result), Some(2.0));
+    // One read.
+    let result = run(&format!(
+        "{TICK}for x in [tick(), tick()] {{\n  text x\n}}\nreturn calls"
+    ));
+    assert_eq!(value_f64(&result), Some(2.0));
+    assert_eq!(numbers(&result), [1.0, 2.0]);
+    // Three reads: the same value each time.
+    let result = run(&format!(
+        "{TICK}for x in [tick(), tick()] {{\n  text x\n  text x\n  text x\n}}\nreturn calls"
+    ));
+    assert_eq!(value_f64(&result), Some(2.0));
+    assert_eq!(numbers(&result), [1.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
+}
+
+#[test]
+fn a_call_item_is_evaluated_in_its_own_round() {
+    // Not all up front: the second call sees what the first round did.
+    let result = run(&format!(
+        "{TICK}for x in [tick(), tick() * 10] {{\n  calls = calls + 100\n  text x\n}}\nreturn calls"
+    ));
+    assert_eq!(numbers(&result), [1.0, 1020.0]);
+    assert_eq!(value_f64(&result), Some(202.0));
+}
+
+#[test]
+fn a_variable_item_is_read_once_per_round() {
+    // The body changes `n`; the item is the value `n` had when the round began.
+    let result = run("let n = 1\nfor x in [n] {\n  n = n + 1\n  text x\n  text n\n}");
+    assert_eq!(numbers(&result), [1.0, 2.0]);
+}
+
+#[test]
+fn nested_for_loops_evaluate_each_item_once_per_round() {
+    let result = run(&format!(
+        "{TICK}for a in [tick(), tick()] {{\n  for b in [tick(), tick()] {{\n    text a * 100 + b\n  }}\n}}\nreturn calls"
+    ));
+    assert_eq!(numbers(&result), [102.0, 103.0, 405.0, 406.0]);
+    assert_eq!(value_f64(&result), Some(6.0));
+}
+
+#[test]
+fn a_for_item_in_a_recursive_function_is_local_to_the_call() {
+    let result = run("state calls = 0
+fn probe(v) {
+  calls = calls + 1
+  return v
+}
+fn walk(n) {
+  if n > 0 {
+    for x in [probe(n)] {
+      walk(n - 1)
+      text x
+    }
+  }
+}
+fn render() {
+  walk(3)
+  text calls
+}
+");
+    assert_eq!(numbers(&result), [1.0, 2.0, 3.0, 3.0]);
+}

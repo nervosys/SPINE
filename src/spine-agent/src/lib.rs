@@ -1059,6 +1059,7 @@ mod tests {
             latent_streams: vec![],
             actions: vec![],
             stats: spine_wasm::WasmStats::default(),
+            value: serde_json::Value::Null,
         };
         assert!(result.elements.is_empty());
         assert_eq!(result.stats.wasm_size_bytes, 0);

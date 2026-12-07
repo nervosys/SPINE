@@ -269,6 +269,14 @@ pub struct CompilerContext {
     /// variable is global. A function nested in another gets its own set:
     /// there are no closures.
     pub locals: HashSet<String>,
+    /// How many hidden `for` variables (`$for0`, `$for1`, ...) this
+    /// compilation has handed out.
+    pub for_counter: u32,
+    /// Type checking only: the global variables a function body is checked
+    /// against, `None` at the top level (where `variables` are the globals).
+    /// A function nested in another starts from these, not from the locals of
+    /// the function around it: there are no closures.
+    pub globals: Option<HashMap<String, (HlsType, HlsValue)>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -554,6 +562,16 @@ impl Compiler {
                 _ => {}
             }
         }
+    }
+
+    /// An item of an unrolled `for` that is copied into each read of the loop
+    /// variable: a number, string or boolean literal. Anything else (a call, a
+    /// variable, an operator, a list or object) is evaluated once per round.
+    fn is_literal_item(expr: &HlsExpr) -> bool {
+        matches!(
+            expr,
+            HlsExpr::NumberLit(_) | HlsExpr::StringLit(_) | HlsExpr::BoolLit(_)
+        )
     }
 
     /// The local names of a function: its parameters, every `let` and every
@@ -874,12 +892,41 @@ impl Compiler {
                             item
                         ));
                     }
+                    // A literal number, string or boolean is copied into every
+                    // read. Any other item is evaluated once per round into a
+                    // hidden variable (`$for0`, `$for1`, ...: a name a program
+                    // cannot write) and each read is a read of that variable,
+                    // so a call runs once however many times the body reads
+                    // the item, and what the body changes later does not
+                    // change the item. The variable is a local inside a
+                    // function (a recursive call has its own) and a global at
+                    // the top level.
+                    let hidden = if items.iter().all(Self::is_literal_item) {
+                        None
+                    } else {
+                        let name = format!("$for{}", ctx.for_counter);
+                        ctx.for_counter += 1;
+                        Some(name)
+                    };
                     for val in items {
                         // Every iteration counts, even when the body is empty.
                         Self::charge_work(ctx)?;
-                        // Substitute 'item' with 'val' in body
+                        let replacement = match &hidden {
+                            Some(name) if !Self::is_literal_item(val) => {
+                                Self::compile_expr(ctx, val)?;
+                                if ctx.fn_depth > 0 {
+                                    ctx.locals.insert(name.clone());
+                                    ctx.instructions.push(Instruction::StoreLocal(name.clone()));
+                                } else {
+                                    ctx.instructions.push(Instruction::Store(name.clone()));
+                                }
+                                HlsExpr::Var(name.clone())
+                            }
+                            _ => val.clone(),
+                        };
+                        // Substitute 'item' with the replacement in body
                         let mut param_map = HashMap::new();
-                        param_map.insert(item.clone(), val.clone());
+                        param_map.insert(item.clone(), replacement);
                         let unrolled_body =
                             Self::substitute_params_internal(body.clone(), &param_map);
                         for stmt in unrolled_body {
@@ -1591,9 +1638,11 @@ impl Compiler {
                 body,
                 return_type,
             } => {
+                let globals = ctx.globals.clone().unwrap_or_else(|| ctx.variables.clone());
                 let mut fn_ctx = CompilerContext {
-                    variables: ctx.variables.clone(),
+                    variables: globals.clone(),
                     functions: ctx.functions.clone(),
+                    globals: Some(globals),
                     ..Default::default()
                 };
                 Self::declare_locals(&mut fn_ctx, params, body);
@@ -1789,9 +1838,11 @@ impl Compiler {
                 body,
                 return_type,
             } => {
+                let globals = ctx.globals.clone().unwrap_or_else(|| ctx.variables.clone());
                 let mut fn_ctx = CompilerContext {
-                    variables: ctx.variables.clone(),
+                    variables: globals.clone(),
                     functions: ctx.functions.clone(),
+                    globals: Some(globals),
                     ..Default::default()
                 };
                 Self::declare_locals(&mut fn_ctx, params, body);
@@ -3453,10 +3504,12 @@ fn and_op(input: &str) -> IResult<&str, ProtocolBinOp> {
 }
 
 fn additive_op(input: &str) -> IResult<&str, ProtocolBinOp> {
+    // `++` is tried before `+`, or `a ++ b` would parse as `a + (+b)` and
+    // fail (there is no unary plus). Same precedence and associativity as `+`.
     alt((
+        value(ProtocolBinOp::Concat, tag("++")),
         value(ProtocolBinOp::Add, tag("+")),
         value(ProtocolBinOp::Sub, tag("-")),
-        value(ProtocolBinOp::Concat, tag("++")),
     ))
     .parse(input)
 }
@@ -5956,5 +6009,121 @@ for i in [9] {
             .instructions
             .iter()
             .any(|i| matches!(i, Instruction::CallTarget(_))));
+    }
+
+    // ---- `++`, nested function type context, hidden `for` variables ----------
+
+    #[test]
+    fn test_double_plus_parses_as_concat_and_plus_as_add() {
+        assert!(matches!(
+            parse_let_value("a ++ b"),
+            HlsExpr::BinOp {
+                op: ProtocolBinOp::Concat,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse_let_value("a+b"),
+            HlsExpr::BinOp {
+                op: ProtocolBinOp::Add,
+                ..
+            }
+        ));
+        // Left-associative, like `+`.
+        match parse_let_value("a ++ b ++ c") {
+            HlsExpr::BinOp {
+                left,
+                op: ProtocolBinOp::Concat,
+                ..
+            } => assert!(matches!(
+                *left,
+                HlsExpr::BinOp {
+                    op: ProtocolBinOp::Concat,
+                    ..
+                }
+            )),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_double_plus_of_two_strings_is_folded_and_is_a_string() {
+        let binary = Compiler::compile("let s = \"a\" ++ \"b\"").unwrap();
+        assert!(binary
+            .instructions
+            .contains(&Instruction::Push(serde_json::json!("ab"))));
+        assert!(Compiler::compile("let s: string = \"n=\" ++ 1").is_ok());
+        assert!(Compiler::compile("let n: number = \"n=\" ++ 1").is_err());
+    }
+
+    #[test]
+    fn test_a_nested_function_does_not_see_the_locals_around_it() {
+        // As for a top-level function reading a name declared nowhere.
+        assert!(Compiler::compile("fn f() {\n  return zzz\n}").is_err());
+        let source = "fn outer() {\n  let a = 1\n  fn inner() {\n    return a\n  }\n}";
+        assert!(Compiler::compile(source).is_err());
+        assert!(Compiler::type_check(source).is_err());
+        // A global is seen, with its own type, not the local's.
+        let source = "let a = 1\nfn outer() {\n  let a = \"s\"\n  fn inner() {\n    let n: number = a\n  }\n}";
+        assert!(Compiler::compile(source).is_ok());
+        assert!(Compiler::type_check(source).is_ok());
+        let source = "let a = 1\nfn outer() {\n  let a = \"s\"\n  fn inner() {\n    let s: string = a\n  }\n}";
+        assert!(Compiler::compile(source).is_err());
+        assert!(Compiler::type_check(source).is_err());
+    }
+
+    fn stores(binary: &SpineBinary, name: &str) -> usize {
+        binary
+            .instructions
+            .iter()
+            .filter(
+                |i| matches!(i, Instruction::Store(n) | Instruction::StoreLocal(n) if n == name),
+            )
+            .count()
+    }
+
+    #[test]
+    fn test_a_non_literal_for_item_is_bound_once_per_round() {
+        let binary =
+            Compiler::compile("let n = 1\nfor x in [n + 1, n + 2] {\n  text x\n  text x\n}")
+                .unwrap();
+        // One hidden global, stored once per round and read at each use of `x`.
+        assert_eq!(stores(&binary, "$for0"), 2);
+        assert_eq!(loads(&binary, "$for0"), 4);
+        assert_eq!(loads(&binary, "x"), 0);
+        assert!(binary
+            .instructions
+            .iter()
+            .all(|i| !matches!(i, Instruction::StoreLocal(_) | Instruction::LoadLocal(_))));
+        // A literal is still copied into each read: no hidden variable.
+        let binary = Compiler::compile("for x in [1, \"a\", true] {\n  text x\n}").unwrap();
+        assert_eq!(stores(&binary, "$for0"), 0);
+    }
+
+    #[test]
+    fn test_the_hidden_for_variable_is_local_in_a_function() {
+        let binary =
+            Compiler::compile("fn f(n) {\n  for x in [n] {\n    text x\n  }\n}\nf(1)").unwrap();
+        assert!(binary
+            .instructions
+            .contains(&Instruction::StoreLocal("$for0".to_string())));
+        assert!(binary
+            .instructions
+            .contains(&Instruction::LoadLocal("$for0".to_string())));
+        assert!(!binary
+            .instructions
+            .contains(&Instruction::Store("$for0".to_string())));
+        // Each loop of one compilation gets its own name.
+        let binary = Compiler::compile(
+            "let n = 1\nfor x in [n] {\n  text x\n}\nfor y in [n] {\n  text y\n}",
+        )
+        .unwrap();
+        assert_eq!(stores(&binary, "$for0"), 1);
+        assert_eq!(stores(&binary, "$for1"), 1);
+    }
+
+    #[test]
+    fn test_a_program_cannot_write_a_hidden_for_name() {
+        assert!(Compiler::compile("let $for0 = 1").is_err());
     }
 }

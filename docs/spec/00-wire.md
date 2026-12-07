@@ -547,7 +547,7 @@ The `ok` value, by command (`spine-core` `main.rs` `handle_command`, `handle_ses
 | `navigate` | `{status: "success", session_id: text}` |
 | `get_ur` | `{parsed_ur: JSON, vdom_tree: JSON or null, vdom_ur: JSON or null}` |
 | `get_raw_html` | `{html: text}` |
-| `execute_binary` | `{status: "executed", stats: {instructions_executed, compile_time_us, execution_time_us, wasm_size_bytes, memory_used_bytes}, elements, events, actions, latent_streams_count: uint, patches}` |
+| `execute_binary` | `{status: "executed", stats: {instructions_executed, compile_time_us, execution_time_us, wasm_size_bytes, memory_used_bytes}, elements, events, actions, latent_streams_count: uint, value: JSON, patches}`; `value` is the program's result (the value of a top-level `return EXPR`, otherwise null), an added key a reader may ignore |
 | `store_knowledge` | `{status: "knowledge_stored"}` |
 | `query_knowledge` | `{results: array of {key: text, value: JSON, tags: array of text, timestamp_ns: uint}}`, at most `limit` entries and never more than 128, from this connection's session only |
 | `get_binary_capabilities` | `{capabilities: array of text}` of the session's current binary, empty if none |

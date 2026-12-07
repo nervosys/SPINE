@@ -40,6 +40,12 @@ pub struct WasmExecutionResult {
     pub actions: Vec<WasmAction>,
     /// Execution statistics
     pub stats: WasmStats,
+    /// The program's result: the value of a top-level `return EXPR`, or null
+    /// when the program ends without one or with a bare `return`. It is taken
+    /// when the top level returns, before `render` runs, so `render` cannot
+    /// change it.
+    #[serde(default)]
+    pub value: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,11 +283,16 @@ impl std::fmt::Write for CountingWriter {
     }
 }
 
-/// Length of `format!("{}{}", left, right)` without building it, or
-/// `None` when it exceeds [`MAX_VALUE_BYTES`].
+/// Length of `value_text(left)` followed by `value_text(right)`, or `None`
+/// when it exceeds [`MAX_VALUE_BYTES`]. Each side is a value of at most that
+/// size, so the texts are built before the joined string is.
 fn concat_len(left: &serde_json::Value, right: &serde_json::Value) -> Option<usize> {
     let mut w = CountingWriter(0);
-    std::fmt::write(&mut w, format_args!("{}{}", left, right)).ok()?;
+    std::fmt::write(
+        &mut w,
+        format_args!("{}{}", value_text(left), value_text(right)),
+    )
+    .ok()?;
     Some(w.0)
 }
 
@@ -333,6 +344,9 @@ struct HostState {
     /// keeps the message so `execute` can report the budget by name
     /// instead of the generic trap text.
     violation: Option<String>,
+
+    /// The program's result, set when the top level returns (null until then).
+    result: serde_json::Value,
 }
 
 impl HostState {
@@ -428,6 +442,18 @@ impl HostState {
         }
         self.return_stack.push(block);
         self.local_frames.push(HashMap::new());
+        Ok(())
+    }
+
+    /// A `Return` with no caller ends the top level: its value is the top of
+    /// the value stack (null when the stack is empty, as for a bare `return`).
+    /// It is kept for the result, counted as a live value, and taken before
+    /// `render` runs, so nothing `render` leaves on the stack can replace it.
+    fn take_result(&mut self) -> Result<()> {
+        let v = self.pop_val().unwrap_or(serde_json::Value::Null);
+        let size = self.sized(&v)?;
+        self.charge(size)?;
+        self.result = v;
         Ok(())
     }
 
@@ -2014,6 +2040,7 @@ impl WasmRuntime {
                 memory_used_bytes,
                 instructions_executed: instruction_count as usize,
             },
+            value: state.result.clone(),
         })
     }
 
@@ -2332,7 +2359,11 @@ impl WasmRuntime {
                         // a doubling program is refused before it
                         // allocates.
                         match concat_len(&left, &right) {
-                            Some(_) => serde_json::Value::String(format!("{}{}", left, right)),
+                            Some(_) => serde_json::Value::String(format!(
+                                "{}{}",
+                                value_text(&left),
+                                value_text(&right)
+                            )),
                             None => {
                                 return Err(state.violate(
                                     "MAX_VALUE_BYTES",
@@ -2624,7 +2655,11 @@ impl WasmRuntime {
             "pop_return",
             |mut caller: Caller<'_, StoreData>| -> Result<i32> {
                 charge_fuel(&mut caller, HOST_CALL_FUEL)?;
-                let block = host(&caller).pop_return();
+                let mut state = host(&caller);
+                let block = state.pop_return();
+                if block < 0 {
+                    state.take_result()?;
+                }
                 Ok(block)
             },
         )?;
@@ -3241,6 +3276,7 @@ mod tests {
             latent_streams: vec![vec![1.0, 2.0]],
             actions: vec![],
             stats: WasmStats::default(),
+            value: serde_json::Value::Null,
         };
         let json = serde_json::to_string(&result).unwrap();
         let deser: WasmExecutionResult = serde_json::from_str(&json).unwrap();
@@ -4241,6 +4277,70 @@ mod tests {
         ]);
         let result = runtime.execute(&binary).unwrap();
         assert_eq!(event_names(&result), ["a"]);
+        assert_eq!(result.value.as_f64(), Some(1.0));
+    }
+
+    /// The result is taken when the top level returns, before `render` runs;
+    /// what `render` leaves on the stack does not replace it.
+    #[test]
+    fn test_the_result_is_taken_before_render_runs() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = render_binary(
+            vec![
+                Instruction::Jump(4),
+                event("rendered"),
+                num(99.0),
+                Instruction::Return,
+                num(1.0),
+                Instruction::Return,
+                event("never"),
+            ],
+            1,
+        );
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(event_names(&result), ["rendered"]);
+        assert_eq!(result.value.as_f64(), Some(1.0));
+    }
+
+    #[test]
+    fn test_the_result_is_null_without_a_top_level_return_value() {
+        let runtime = WasmRuntime::new().unwrap();
+        let result = runtime.execute(&empty_binary(vec![event("a")])).unwrap();
+        assert!(result.value.is_null());
+        // A bare top-level `Return` leaves nothing on the stack.
+        let result = runtime
+            .execute(&empty_binary(vec![event("a"), Instruction::Return]))
+            .unwrap();
+        assert!(result.value.is_null());
+        // `render` leaving a value is not a result.
+        let binary = render_binary(
+            vec![
+                Instruction::Jump(4),
+                event("rendered"),
+                num(99.0),
+                Instruction::Return,
+                event("top"),
+            ],
+            1,
+        );
+        let result = runtime.execute(&binary).unwrap();
+        assert!(result.value.is_null());
+    }
+
+    /// `Concat` joins the text `str` gives, so a string has no quotes round it.
+    #[test]
+    fn test_concat_converts_both_sides_like_str() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![
+            Instruction::Push(serde_json::json!("n=")),
+            Instruction::Push(serde_json::json!(1.0)),
+            Instruction::BinOp(spine_protocol::ProtocolBinOp::Concat),
+            Instruction::Push(serde_json::json!("!")),
+            Instruction::BinOp(spine_protocol::ProtocolBinOp::Concat),
+            Instruction::DefineTextFromStack,
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(only_text(&result), "n=1!");
     }
 
     /// A `render` that jumps to the end of the program does not run again.
