@@ -1529,7 +1529,7 @@ impl NameService {
 
         let closer: Vec<NodeInfo> = self
             .routing
-            .closest(&target, K)
+            .closest_live(&target, K)
             .into_iter()
             .filter(|n| n.id.distance(&target) < self.local_key.distance(&target))
             .collect();
@@ -1571,7 +1571,7 @@ impl NameService {
     pub fn peers_for_newcomer(&self, newcomer: &NameKey) -> Vec<KeyspacePeer> {
         let closest = self
             .routing
-            .closest(newcomer, K + 1)
+            .closest_live(newcomer, K + 1)
             .into_iter()
             // Never refer a node to itself. The newcomer was just added to this
             // table, and it is by definition the closest entry to its own key,
@@ -1592,7 +1592,7 @@ impl NameService {
     pub fn closest_peers(&self, key: &NameKey, n: usize) -> Vec<KeyspacePeer> {
         let closest = self
             .routing
-            .closest(key, n + 1)
+            .closest_live(key, n + 1)
             .into_iter()
             .filter(|node| node.id != self.local_key)
             .take(n)
@@ -1681,7 +1681,7 @@ impl NameService {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
 
-        let seeds = self.routing.closest(&query.target_key(), K);
+        let seeds = self.routing.closest_live(&query.target_key(), K);
         let mut lookup = Lookup::new(query.clone(), seeds);
         lookup.set_clock(now);
         if let ResolveQuery::Capability(term) = &query {
@@ -1850,13 +1850,18 @@ impl NameService {
     }
 
     /// Record that a peer could not be reached, so the lookup stops waiting on
-    /// it. Also drops it from the routing table: a node we cannot address is not
-    /// a useful contact to offer anyone else.
+    /// it. The routing entry is soft-marked, not removed: it keeps its slot
+    /// until a newcomer needs it in a full bucket (see
+    /// [`RoutingTable::mark_unreachable`]) or the node is heard from again
+    /// ([`NameService::add_peer`] clears the mark). While marked it is not
+    /// offered to lookups, replica placement or referrals, and its mesh identity
+    /// mapping is dropped, so it cannot be dialled; `prune_stale` still removes
+    /// it if it never returns.
     pub fn mark_unreachable(&mut self, request_id: u64, node: &NameKey) {
         if let Some(lookup) = self.lookups.get_mut(&request_id) {
             lookup.on_timeout(node);
         }
-        self.routing.remove(node);
+        self.routing.mark_unreachable(node);
         self.peers.remove(node);
     }
 
@@ -2337,6 +2342,10 @@ mod tests {
         assert_eq!(wave.len(), 1);
         svc.mark_unreachable(id, &wave[0].id);
         assert!(svc.next_wave(id).is_empty());
+        assert_eq!(svc.node_count(), 1, "the entry stays, soft-marked");
+        let (again, wave) = svc.start_lookup(ResolveQuery::Name(SpineUri::did([1u8; 32])));
+        assert!(wave.is_empty(), "a marked node is not dialled first");
+        svc.abandon_lookup(again);
         assert_eq!(
             svc.finish_lookup_counted(id),
             Some((LookupOutcome::NotFound, false)),

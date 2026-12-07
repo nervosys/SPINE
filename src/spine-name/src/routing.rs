@@ -170,6 +170,26 @@ impl RoutingTable {
         }
     }
 
+    /// Whether a known node is currently marked unreachable.
+    pub fn is_unreachable(&self, id: &NameKey) -> bool {
+        self.failed.contains(id)
+    }
+
+    /// Like [`RoutingTable::closest`], but skipping nodes marked unreachable,
+    /// so a lookup does not dial a contact this node already failed to reach.
+    /// The marked entries stay in the table (and in [`RoutingTable::closest`]);
+    /// they are replaced by a newcomer or cleared when the node is heard from.
+    pub fn closest_live(&self, target: &NameKey, n: usize) -> Vec<NodeInfo> {
+        let mut all: Vec<&NodeInfo> = self
+            .buckets
+            .values()
+            .flatten()
+            .filter(|node| !self.failed.contains(&node.id))
+            .collect();
+        all.sort_by_key(|node| node.id.distance(target));
+        all.into_iter().take(n).cloned().collect()
+    }
+
     /// Forget a node.
     pub fn remove(&mut self, id: &NameKey) -> bool {
         let Some(index) = self.local.bucket_index(id) else {
@@ -375,6 +395,23 @@ mod tests {
         // The replacement was never marked, so it is now protected.
         assert!(!t.insert(NodeInfo::new(c, vec![], u64::MAX)));
         assert!(t.contains(&b));
+    }
+
+    #[test]
+    fn closest_live_skips_marked_nodes_until_they_are_heard_from() {
+        let mut t = table();
+        let (a, b) = (NameKey::of(&[1]), NameKey::of(&[2]));
+        t.insert(node(1, 100));
+        t.insert(node(2, 100));
+        assert!(t.mark_unreachable(&a));
+        assert!(t.is_unreachable(&a));
+        let live = t.closest_live(&a, 10);
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].id, b);
+        assert_eq!(t.closest(&a, 10).len(), 2, "the entry is still stored");
+        t.insert_observed(node(1, 100), 200);
+        assert!(!t.is_unreachable(&a));
+        assert_eq!(t.closest_live(&a, 10).len(), 2);
     }
 
     #[test]
