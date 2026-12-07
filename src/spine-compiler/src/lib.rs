@@ -277,6 +277,9 @@ pub struct CompilerContext {
     /// A function nested in another starts from these, not from the locals of
     /// the function around it: there are no closures.
     pub globals: Option<HashMap<String, (HlsType, HlsValue)>>,
+    /// The names of the functions an element's `on` line names; each gets a
+    /// trampoline after the program (see [`Compiler::compile`]).
+    pub handlers: HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -437,11 +440,20 @@ pub enum HlsExpr {
     },
 }
 
+/// One `on EVENT HANDLER` line of an element body: when the host dispatches
+/// `event_type` for the element it runs the top-level function `handler`.
 #[derive(Debug, Clone)]
 pub struct HlsEvent {
     pub event_type: String,
-    pub handler: Vec<HlsStatement>,
+    /// The name of a top-level function that takes zero or one parameter.
+    pub handler: String,
 }
+
+/// What the compiler puts before a handler's name in `exported_functions`:
+/// `on:NAME` is the entry of a trampoline that takes the event payload as its
+/// one argument, whatever the handler's own parameter count (the backend's
+/// `EVENT_ENTRY_PREFIX`).
+pub const EVENT_ENTRY_PREFIX: &str = "on:";
 
 // =============================================================================
 // COMPILER
@@ -462,6 +474,7 @@ impl Compiler {
         let mut ctx = CompilerContext::default();
 
         let statements = parse_source(source).map_err(|e| anyhow::anyhow!("{}", e))?;
+        Self::check_handlers(&statements).map_err(|e| anyhow::anyhow!("{}", e))?;
         // Type checking pass
         let mut type_ctx = CompilerContext::default();
         for stmt in &statements {
@@ -486,6 +499,36 @@ impl Compiler {
                 anyhow::anyhow!("Function '{}' is called but never compiled", name)
             })?;
             ctx.instructions[index] = Instruction::CallTarget(target);
+        }
+
+        // A trampoline for each event handler, after the program, under
+        // `on:NAME`. The backend pushes the event payload and calls the
+        // trampoline, whatever the handler's parameter count: a handler with
+        // a parameter finds the payload where a caller leaves an argument; a
+        // handler with none has it dropped first. The trampoline leaves the
+        // handler's one return value for the backend to discard. It is
+        // reached only by that call, so (as for a function) a `Jump` goes
+        // over it.
+        let mut handlers: Vec<String> = std::mem::take(&mut ctx.handlers).into_iter().collect();
+        handlers.sort();
+        for name in handlers {
+            let target = *ctx
+                .exported_functions
+                .get(&name)
+                .ok_or_else(|| anyhow::anyhow!("event handler '{}' was never compiled", name))?;
+            let arity = ctx.fn_arity.get(&name).copied().unwrap_or(0);
+            let jump_over_idx = ctx.instructions.len();
+            ctx.instructions.push(Instruction::Jump(0)); // Placeholder
+            let entry = ctx.instructions.len();
+            if arity == 0 {
+                ctx.instructions.push(Instruction::Pop);
+            }
+            ctx.instructions.push(Instruction::CallTarget(target));
+            ctx.instructions.push(Instruction::Return);
+            let end_idx = ctx.instructions.len();
+            ctx.instructions[jump_over_idx] = Instruction::Jump(end_idx);
+            ctx.exported_functions
+                .insert(format!("{EVENT_ENTRY_PREFIX}{name}"), entry);
         }
 
         // Set render_start to 'render' function if it exists, otherwise 0
@@ -551,17 +594,88 @@ impl Compiler {
                 HlsStatement::For { body, .. } | HlsStatement::While { body, .. } => {
                     Self::collect_fn_arity(body, arity);
                 }
-                HlsStatement::Element {
-                    children, events, ..
-                } => {
+                HlsStatement::Element { children, .. } => {
                     Self::collect_fn_arity(children, arity);
-                    for event in events {
-                        Self::collect_fn_arity(&event.handler, arity);
-                    }
                 }
                 _ => {}
             }
         }
+    }
+
+    /// Check every `on EVENT HANDLER` of the program: the handler must be a
+    /// function defined at the top level (directly in the program, not in a
+    /// block or another function) that takes at most one parameter. The
+    /// definition may come after the element. A function of the same name
+    /// that is also defined nested is refused too: the two would share one
+    /// export.
+    fn check_handlers(statements: &[HlsStatement]) -> Result<(), String> {
+        fn walk(
+            statements: &[HlsStatement],
+            direct: bool,
+            nested: &mut HashSet<String>,
+            used: &mut Vec<String>,
+        ) {
+            for stmt in statements {
+                match stmt {
+                    HlsStatement::FnDef { name, body, .. } => {
+                        if !direct {
+                            nested.insert(name.clone());
+                        }
+                        walk(body, false, nested, used);
+                    }
+                    HlsStatement::If {
+                        then_branch,
+                        else_branch,
+                        ..
+                    } => {
+                        walk(then_branch, false, nested, used);
+                        if let Some(else_stmts) = else_branch {
+                            walk(else_stmts, false, nested, used);
+                        }
+                    }
+                    HlsStatement::For { body, .. } | HlsStatement::While { body, .. } => {
+                        walk(body, false, nested, used);
+                    }
+                    HlsStatement::Element {
+                        children, events, ..
+                    } => {
+                        for event in events {
+                            used.push(event.handler.clone());
+                        }
+                        walk(children, false, nested, used);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut nested = HashSet::new();
+        let mut used = Vec::new();
+        walk(statements, true, &mut nested, &mut used);
+        let top: HashMap<&str, usize> = statements
+            .iter()
+            .filter_map(|stmt| match stmt {
+                HlsStatement::FnDef { name, params, .. } => Some((name.as_str(), params.len())),
+                _ => None,
+            })
+            .collect();
+        for handler in &used {
+            if nested.contains(handler) {
+                return Err(format!(
+                    "event handler '{handler}' is a nested function; a handler must be defined at the top level"
+                ));
+            }
+            match top.get(handler.as_str()) {
+                None => return Err(format!("unknown event handler '{handler}'")),
+                Some(&n) if n > 1 => {
+                    return Err(format!(
+                        "event handler '{handler}' takes {n} parameters; a handler takes at most one (the event payload)"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
     }
 
     /// An item of an unrolled `for` that is copied into each read of the loop
@@ -599,14 +713,7 @@ impl Compiler {
                             walk(else_stmts, names);
                         }
                     }
-                    HlsStatement::Element {
-                        children, events, ..
-                    } => {
-                        walk(children, names);
-                        for event in events {
-                            walk(&event.handler, names);
-                        }
-                    }
+                    HlsStatement::Element { children, .. } => walk(children, names),
                     _ => {}
                 }
             }
@@ -702,6 +809,23 @@ impl Compiler {
                     });
                 }
 
+                // Each `on EVENT HANDLER` is a string attribute `on:EVENT`
+                // whose value is the handler's name, set the way `attribute`
+                // sets one. The handler gets a trampoline at the end of
+                // compilation (see `compile`).
+                for event in events {
+                    Self::charge_work(ctx)?;
+                    ctx.instructions
+                        .push(Instruction::Push(serde_json::Value::String(
+                            event.handler.clone(),
+                        )));
+                    ctx.instructions.push(Instruction::SetAttributeFromStack {
+                        id,
+                        key: format!("on:{}", event.event_type),
+                    });
+                    ctx.handlers.insert(event.handler.clone());
+                }
+
                 // Add to parent if exists
                 if let Some(&parent_id) = ctx.element_stack.last() {
                     ctx.instructions.push(Instruction::AddChild {
@@ -716,24 +840,6 @@ impl Compiler {
                 // Compile children
                 for child in children {
                     Self::compile_statement(ctx, child)?;
-                }
-
-                // Compile events
-                for event in events {
-                    // Events are compiled as separate functions or blocks
-                    // For now, we'll just emit them as EmitEventFromStack if they are simple
-                    for handler_stmt in &event.handler {
-                        if let HlsStatement::Emit {
-                            event: evt_name,
-                            payload,
-                        } = handler_stmt
-                        {
-                            Self::compile_expr(ctx, payload)?;
-                            ctx.instructions.push(Instruction::EmitEventFromStack {
-                                name: evt_name.clone(),
-                            });
-                        }
-                    }
                 }
 
                 ctx.element_stack.pop();
@@ -2006,6 +2112,9 @@ impl Compiler {
         })?;
         let mut ctx = CompilerContext::default();
         let mut errors = TypeErrors::default();
+        if let Err(message) = Self::check_handlers(&statements) {
+            errors.push(TypeError::new(message, Span::default()));
+        }
         for stmt in &statements {
             Self::check_types_collect(&mut ctx, stmt, source, &mut errors);
         }
@@ -2176,13 +2285,7 @@ impl Compiler {
                     .map(|(k, v)| (k, Self::optimize_expr(v, functions, st)))
                     .collect(),
                 children: Self::optimize_internal(children, functions, st),
-                events: events
-                    .into_iter()
-                    .map(|e| HlsEvent {
-                        event_type: e.event_type,
-                        handler: Self::optimize_internal(e.handler, functions, st),
-                    })
-                    .collect(),
+                events,
             }],
             HlsStatement::Text(expr) => {
                 vec![HlsStatement::Text(Self::optimize_expr(expr, functions, st))]
@@ -2269,7 +2372,7 @@ impl Compiler {
     }
 
     /// True when `body` assigns `name` or declares it with `let`, in any
-    /// block of it (`if`, `while`, element bodies and handlers, and a nested
+    /// block of it (`if`, `while`, element bodies, and a nested
     /// `for` unless that `for` has `name` as its own variable, which shadows
     /// the outer one) but not in a nested `fn`, which has its own scope.
     fn writes_name(body: &[HlsStatement], name: &str) -> bool {
@@ -2287,12 +2390,7 @@ impl Compiler {
             }
             HlsStatement::While { body, .. } => Self::writes_name(body, name),
             HlsStatement::For { item, body, .. } => item != name && Self::writes_name(body, name),
-            HlsStatement::Element {
-                children, events, ..
-            } => {
-                Self::writes_name(children, name)
-                    || events.iter().any(|e| Self::writes_name(&e.handler, name))
-            }
+            HlsStatement::Element { children, .. } => Self::writes_name(children, name),
             _ => false,
         })
     }
@@ -2322,14 +2420,7 @@ impl Compiler {
                         .as_ref()
                         .is_some_and(|b| Self::blocks_inlining(b, params))
             }
-            HlsStatement::Element {
-                children, events, ..
-            } => {
-                Self::blocks_inlining(children, params)
-                    || events
-                        .iter()
-                        .any(|e| Self::blocks_inlining(&e.handler, params))
-            }
+            HlsStatement::Element { children, .. } => Self::blocks_inlining(children, params),
             _ => false,
         })
     }
@@ -2653,17 +2744,7 @@ impl Compiler {
                     .into_iter()
                     .flat_map(|s| Self::substitute_params_stmt(s, param_map))
                     .collect(),
-                events: events
-                    .into_iter()
-                    .map(|e| HlsEvent {
-                        event_type: e.event_type,
-                        handler: e
-                            .handler
-                            .into_iter()
-                            .flat_map(|s| Self::substitute_params_stmt(s, param_map))
-                            .collect(),
-                    })
-                    .collect(),
+                events,
             }],
             _ => vec![stmt],
         }
@@ -2861,16 +2942,12 @@ fn stmt_metrics(stmt: &HlsStatement) -> (usize, usize) {
         HlsStatement::Element {
             attributes,
             children,
-            events,
             ..
         } => {
             for (_, v) in attributes {
                 metrics_add(&mut acc, expr_metrics(v));
             }
             metrics_add(&mut acc, block_metrics(children));
-            for ev in events {
-                metrics_add(&mut acc, block_metrics(&ev.handler));
-            }
         }
         HlsStatement::If {
             condition,
@@ -3167,10 +3244,16 @@ fn parse_element_stmt(input: &str) -> IResult<&str, HlsStatement> {
     // Each list keeps source order; the two lists are independent.
     let mut attributes = Vec::new();
     let mut children = Vec::new();
+    let mut events: Vec<HlsEvent> = Vec::new();
     for item in items {
         match item {
             ElementItem::Attribute(key, value) => attributes.push((key, value)),
             ElementItem::Child(stmt) => children.push(stmt),
+            // Two lines for one event: the later wins.
+            ElementItem::Event(event) => {
+                events.retain(|e| e.event_type != event.event_type);
+                events.push(event);
+            }
         }
     }
 
@@ -3180,7 +3263,7 @@ fn parse_element_stmt(input: &str) -> IResult<&str, HlsStatement> {
             tag: tag_name.to_string(),
             attributes,
             children,
-            events: Vec::new(),
+            events,
         },
     ))
 }
@@ -3188,6 +3271,7 @@ fn parse_element_stmt(input: &str) -> IResult<&str, HlsStatement> {
 /// One line of an element body.
 enum ElementItem {
     Attribute(String, HlsExpr),
+    Event(HlsEvent),
     Child(HlsStatement),
 }
 
@@ -3196,9 +3280,32 @@ fn parse_element_item(input: &str) -> IResult<&str, ElementItem> {
         map(parse_attribute_line, |(key, value)| {
             ElementItem::Attribute(key, value)
         }),
+        map(parse_event_line, ElementItem::Event),
         map(parse_element_child, ElementItem::Child),
     ))
     .parse(input)
+}
+
+/// `on EVENT HANDLER`, the three words on one line. Only reachable from an
+/// element body, so a variable or function called `on` (or `once`, `online`:
+/// the keyword is a whole word followed by blanks) elsewhere is untouched.
+fn parse_event_line(input: &str) -> IResult<&str, HlsEvent> {
+    fn blanks(input: &str) -> IResult<&str, &str> {
+        take_while1(|c: char| c == ' ' || c == '\t').parse(input)
+    }
+    let (input, _) = multispace0(input)?;
+    let (input, _) = tag("on").parse(input)?;
+    let (input, _) = blanks(input)?;
+    let (input, event_type) = parse_identifier(input)?;
+    let (input, _) = blanks(input)?;
+    let (input, handler) = parse_identifier(input)?;
+    Ok((
+        input,
+        HlsEvent {
+            event_type: event_type.to_string(),
+            handler: handler.to_string(),
+        },
+    ))
 }
 
 /// `attribute NAME EXPR`. Only reachable from an element body, so a top-level
@@ -6132,5 +6239,166 @@ for i in [9] {
     #[test]
     fn test_a_program_cannot_write_a_hidden_for_name() {
         assert!(Compiler::compile("let $for0 = 1").is_err());
+    }
+
+    // --- Event handlers: `on EVENT HANDLER` in an element body -------------
+
+    fn events_of(source: &str) -> Vec<(String, String)> {
+        match &parse_source(source).unwrap()[0] {
+            HlsStatement::Element { events, .. } => events
+                .iter()
+                .map(|e| (e.event_type.clone(), e.handler.clone()))
+                .collect(),
+            other => panic!("expected an element, got {other:?}"),
+        }
+    }
+
+    const BUMP: &str = "state count = 0\nfn bump(ev) { count = count + ev }\nelement Button {\n  on click bump\n  text \"Add\"\n}\n";
+
+    #[test]
+    fn test_an_on_line_parses_into_an_event() {
+        let source = "element Button {\n  on click bump\n  text \"Add\"\n  on submit send\n}";
+        assert_eq!(
+            events_of(source),
+            vec![
+                ("click".to_string(), "bump".to_string()),
+                ("submit".to_string(), "send".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn test_an_on_line_is_an_attribute_and_exports_a_handler_entry() {
+        let binary = Compiler::compile(BUMP).unwrap();
+        let at = binary
+            .instructions
+            .iter()
+            .position(|i| {
+                matches!(i, Instruction::SetAttributeFromStack { key, .. } if key == "on:click")
+            })
+            .expect("the on:click attribute");
+        assert_eq!(
+            binary.instructions[at - 1],
+            Instruction::Push(serde_json::Value::String("bump".to_string()))
+        );
+        // The handler body is emitted though nothing calls it: its entry is
+        // the `StoreLocal` of its parameter.
+        let body = binary.exported_functions["bump"];
+        assert_eq!(
+            binary.instructions[body],
+            Instruction::StoreLocal("ev".to_string())
+        );
+        // The export a dispatcher calls: one argument is already on the
+        // stack, the handler takes it.
+        let entry = binary.exported_functions["on:bump"];
+        assert_eq!(binary.instructions[entry], Instruction::CallTarget(body));
+        assert_eq!(binary.instructions[entry + 1], Instruction::Return);
+    }
+
+    #[test]
+    fn test_a_handler_without_a_parameter_drops_the_payload() {
+        let source = "fn ping() { emit(\"ping\", 1) }\nelement B {\n  on click ping\n}";
+        let binary = Compiler::compile(source).unwrap();
+        let body = binary.exported_functions["ping"];
+        let entry = binary.exported_functions["on:ping"];
+        assert_eq!(binary.instructions[entry], Instruction::Pop);
+        assert_eq!(
+            binary.instructions[entry + 1],
+            Instruction::CallTarget(body)
+        );
+        assert_eq!(binary.instructions[entry + 2], Instruction::Return);
+    }
+
+    #[test]
+    fn test_a_handler_may_be_defined_after_its_element() {
+        let source = "element B {\n  on click later\n}\nfn later(p) { let q = p }\n";
+        let binary = Compiler::compile(source).unwrap();
+        let body = binary.exported_functions["later"];
+        let entry = binary.exported_functions["on:later"];
+        assert_eq!(binary.instructions[entry], Instruction::CallTarget(body));
+    }
+
+    #[test]
+    fn test_the_trampoline_is_jumped_over_by_the_top_level() {
+        let binary = Compiler::compile(BUMP).unwrap();
+        let entry = binary.exported_functions["on:bump"];
+        assert_eq!(
+            binary.instructions[entry - 1],
+            Instruction::Jump(binary.instructions.len())
+        );
+    }
+
+    #[test]
+    fn test_the_later_on_line_for_an_event_wins() {
+        let source = "fn a(p) { let q = p }\nfn b(p) { let q = p }\nelement B {\n  on click a\n  on click b\n}";
+        assert_eq!(
+            events_of(source),
+            vec![("click".to_string(), "b".to_string())]
+        );
+        let binary = Compiler::compile(source).unwrap();
+        let sets: Vec<usize> = binary
+            .instructions
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| {
+                matches!(i, Instruction::SetAttributeFromStack { key, .. } if key == "on:click")
+            })
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(sets.len(), 1);
+        assert_eq!(
+            binary.instructions[sets[0] - 1],
+            Instruction::Push(serde_json::Value::String("b".to_string()))
+        );
+        assert!(!binary.exported_functions.contains_key("on:a"));
+    }
+
+    #[test]
+    fn test_unknown_nested_and_two_parameter_handlers_are_errors() {
+        let err = Compiler::compile("element B {\n  on click nope\n}").expect_err("unknown");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("nope") && msg.contains("unknown"),
+            "got: {msg}"
+        );
+
+        let nested =
+            "fn outer() {\n  fn inner(p) { let q = p }\n  element B {\n    on click inner\n  }\n}";
+        let msg = Compiler::compile(nested).expect_err("nested").to_string();
+        assert!(
+            msg.contains("inner") && msg.contains("nested"),
+            "got: {msg}"
+        );
+
+        let two = "fn two(a, b) { let c = a }\nelement B {\n  on click two\n}";
+        let msg = Compiler::compile(two).expect_err("two params").to_string();
+        assert!(
+            msg.contains("two") && msg.contains("parameters"),
+            "got: {msg}"
+        );
+
+        // `type_check` reports them too.
+        assert!(Compiler::type_check("element B {\n  on click nope\n}").is_err());
+    }
+
+    #[test]
+    fn test_names_that_start_with_on_are_unaffected() {
+        let source = "let once = 1\nonce = 2\nlet online = 3\nfn on(a) { return a }\nlet x = on(once)\nelement B {\n  text online\n}";
+        assert!(Compiler::compile(source).is_ok());
+        // An element body takes no assignment, with or without handlers.
+        assert!(Compiler::compile("let once = 1\nelement B {\n  once = 2\n}").is_err());
+        // `on` needs blanks and two words after it.
+        assert!(Compiler::compile("element B {\n  online\n}").is_err());
+        assert!(Compiler::compile("element B {\n  on click\n}").is_err());
+    }
+
+    #[test]
+    fn test_a_program_without_handlers_exports_no_entries() {
+        let binary =
+            Compiler::compile("fn f(a) { let b = a }\nelement B {\n  text \"x\"\n}").unwrap();
+        assert!(binary
+            .exported_functions
+            .keys()
+            .all(|k| !k.starts_with("on:")));
     }
 }

@@ -273,7 +273,8 @@ let result = factorial(10)
 ```
 
 A call leaves one value, the `return` value (null if there is none); a call
-used as a statement drops it. Event handlers are not part of the grammar.
+used as a statement drops it. A function can be named as an event handler by
+an element; see "Events".
 
 ### Program result
 
@@ -324,6 +325,68 @@ Any other name gives null.
 The backend runs the function exported as `render` once, after the top level
 ends (after a top-level `return` too; see "Program result"). A `text` inside an `element` is a child of that element; a `text`
 outside every element has no parent.
+
+### Events
+
+An element names the function that handles one of its events with an `on`
+line, on its own line in the element body (only there: a variable or function
+called `on`, `once` or `online` anywhere else is unaffected):
+
+```
+state count = 0
+fn bump(ev) {
+    count = count + ev.amount
+}
+fn render() {
+    element Button {
+        on click bump
+        text "Add"
+    }
+}
+```
+
+`on EVENT HANDLER`: `EVENT` is an identifier (`click`, `submit`, ...) and
+`HANDLER` is the name of a function defined at the top level (not nested in a
+block or another function) that takes zero or one parameter. The definition may
+come after the element. An unknown handler, a nested function, or a handler
+with two or more parameters is a compile error naming the handler. The
+parameter, if any, is the event payload; it has no type unless annotated. Two
+`on` lines for the same event on one element: the later one wins.
+
+What it compiles to:
+
+- an attribute on the element, key `on:EVENT` and value the handler's name, a
+  plain string like any `attribute` (so a result element carries
+  `on:click` = `bump`);
+- the handler's body is always emitted, called or not (it is in
+  `exported_functions` under its own name, like every function), and the
+  compiler adds an entry for dispatch under `on:NAME` (`on:bump`): a small
+  trampoline that takes the payload as its one argument, drops it first if the
+  handler takes none, and calls the handler. The backend only ever calls an
+  `on:NAME` entry, so a handler's parameter count never reaches it and no
+  other function or instruction index can be dispatched. The names carry a
+  colon, which no function name can.
+
+Dispatch is in the backend only:
+`WasmRuntime::execute_event(&binary, handler, payload)`. It runs
+
+1. the top level, exactly as `execute` does (a top-level `return` ends it;
+   its value is still the program result);
+2. the handler once, with `payload` (a JSON value) as its argument, also after
+   a top-level `return`; its return value is discarded;
+3. `render` once, if exported.
+
+`handler` is the name an element's `on:EVENT` attribute carries. A name that
+has no `on:NAME` export, or is `render`, is an error (`unknown event handler
+'x'`) returned before anything runs. `execute` itself runs no handler. Every
+budget (fuel, deadline, call depth, live bytes) covers the whole run, and the
+payload is counted like any value (`MAX_VALUE_BYTES`).
+
+Limits. Nothing persists between runs: a handler's changes to globals are seen
+by `render` in that same run and are gone afterwards, as the program is
+started from the top each time. There is no daemon command, no wire change and
+no gateway route for dispatch; only the backend API exists. A handler cannot
+be given a payload by a program, only by the host that calls `execute_event`.
 
 ## Offline Compilation
 

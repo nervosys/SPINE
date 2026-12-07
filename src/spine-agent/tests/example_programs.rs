@@ -13,6 +13,7 @@ const VALID: &[(&str, &str)] = &[
         "agent_autonomous_search_navigate.hls",
         include_str!("../examples/hls/agent_autonomous_search_navigate.hls"),
     ),
+    ("events.hls", include_str!("../examples/hls/events.hls")),
     (
         "hls_executor_arithmetic.hls",
         include_str!("../examples/hls/hls_executor_arithmetic.hls"),

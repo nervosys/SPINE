@@ -165,6 +165,12 @@ pub const MAX_LATENT_DIMS: usize = 16_384;
 /// anyway; refusing it up front avoids building and parsing the WAT.
 pub const MAX_STRING_DATA_BYTES: usize = 64 * 1024;
 
+/// What the HLS compiler puts before the name of an event handler in
+/// `exported_functions`: `on:NAME` is the entry of a trampoline that takes the
+/// event payload as its one argument, whatever the handler's own parameter
+/// count. `WasmRuntime::execute_event` calls only such entries.
+pub const EVENT_ENTRY_PREFIX: &str = "on:";
+
 /// Fuel charged for every host call, on top of the guest instructions
 /// wasmtime already meters. Host calls also pay one unit per byte they
 /// read or scan.
@@ -350,6 +356,11 @@ struct HostState {
 
     /// The program's result, set when the top level returns (null until then).
     result: serde_json::Value,
+
+    /// The payload of the event `execute_event` runs a handler for, pushed on
+    /// the value stack (and charged like any value) by `push_event_payload`
+    /// when the launcher calls the handler. `None` for a plain `execute`.
+    event_payload: Option<serde_json::Value>,
 }
 
 impl HostState {
@@ -962,18 +973,22 @@ fn read_guest_string(caller: &mut Caller<'_, StoreData>, ptr: i32, len: i32) -> 
 /// `CallTarget` or a `Return`. A target equal to the number of instructions is
 /// the end of the program, not a block.
 ///
-/// A program that exports `render` gets one block more than it has leaders, at
-/// the end: the run of `render` (see `ControlPlan::render`). The end of the
-/// program (falling off it, a jump or call to its end, or a `Return` with no
-/// caller) goes there instead of leaving.
+/// A program that exports `render` (or is run for an event) gets one block
+/// more than it has leaders, at the end: the launcher of the handler and of
+/// `render` (see `ControlPlan::launches`). The end of the program (falling off
+/// it, a jump or call to its end, or a `Return` with no caller) goes there
+/// instead of leaving.
 struct ControlPlan {
     /// Number of instructions of the program.
     len: usize,
-    /// The block of the `render` export, which runs once after the top level
-    /// finishes: the last block is a launcher that pushes "exit" as the return
-    /// address and goes to this block. A `$rendered` flag keeps it to one run
-    /// whatever `render` does. `None` for a program without the export.
-    render: Option<usize>,
+    /// The blocks the launcher calls once each, in order, after the top level
+    /// finishes: the event handler's entry (for `execute_event`), then the
+    /// `render` export. The last block is a launcher that counts the calls
+    /// already made in `$stage`, pushes the next entry's return address (the
+    /// launcher itself, or "exit" after the last) and goes to the entry. The
+    /// counter keeps each to one run whatever it does. Empty for a program
+    /// with neither.
+    launches: Vec<usize>,
     /// `leader[i]`: instruction `i` starts a block (`len + 1` entries).
     leader: Vec<bool>,
     /// `block_of[i]`: number of the block that instruction `i` is in, or for
@@ -985,26 +1000,36 @@ struct ControlPlan {
 
 impl ControlPlan {
     /// The plan for `instructions`, or `None` for a program with no jump,
-    /// call or return and no `render` entry. Refuses a target (a `render`
-    /// entry too) past the end of the program and a program of more than
-    /// [`MAX_BASIC_BLOCKS`] blocks. The `render` entry starts a block, so it
-    /// is a leader whatever the instruction before it is.
-    fn new(instructions: &[Instruction], render: Option<usize>) -> Result<Option<Self>> {
+    /// call or return and no entry to launch. `handler` (the entry of an
+    /// event handler, run before `render`) and `render` are the entries the
+    /// launcher calls. Refuses a target (an entry too) past the end of the
+    /// program and a program of more than [`MAX_BASIC_BLOCKS`] blocks. An
+    /// entry starts a block, so it is a leader whatever the instruction
+    /// before it is.
+    fn new(
+        instructions: &[Instruction],
+        handler: Option<usize>,
+        render: Option<usize>,
+    ) -> Result<Option<Self>> {
         let len = instructions.len();
         let mut leader = vec![false; len + 1];
         let mut has_control = false;
-        if let Some(entry) = render {
+        let mut entries: Vec<usize> = Vec::new();
+        for (what, entry) in [("event handler", handler), ("render", render)] {
+            let Some(entry) = entry else { continue };
             // The entry is a number the sender chose, like a jump target; the
             // end of the program is not a function.
             if entry >= len {
                 anyhow::bail!(
-                    "render entry {} is past the end of the program ({} instructions)",
+                    "{} entry {} is past the end of the program ({} instructions)",
+                    what,
                     entry,
                     len
                 );
             }
             leader[entry] = true;
             has_control = true;
+            entries.push(entry);
         }
         for (index, instruction) in instructions.iter().enumerate() {
             match instruction {
@@ -1047,8 +1072,8 @@ impl ControlPlan {
             block_of[index] = blocks - 1;
         }
         block_of[len] = blocks;
-        // The launcher of `render` is a block too.
-        let total = blocks + usize::from(render.is_some());
+        // The launcher is a block too.
+        let total = blocks + usize::from(!entries.is_empty());
         if total > MAX_BASIC_BLOCKS {
             anyhow::bail!(
                 "program has {} basic blocks, exceeds MAX_BASIC_BLOCKS ({})",
@@ -1058,7 +1083,7 @@ impl ControlPlan {
         }
         Ok(Some(Self {
             len,
-            render: render.map(|entry| block_of[entry]),
+            launches: entries.iter().map(|&entry| block_of[entry]).collect(),
             leader,
             block_of,
             blocks,
@@ -1066,10 +1091,10 @@ impl ControlPlan {
     }
 
     /// WAT that continues at instruction `target` (at most `len`). The end of
-    /// the program is the `render` launcher, which is block number `blocks`,
-    /// or the exit when there is no `render`.
+    /// the program is the launcher, which is block number `blocks`, or the
+    /// exit when there is nothing to launch.
     fn goto(&self, target: usize) -> String {
-        if target >= self.len && self.render.is_some() {
+        if target >= self.len && !self.launches.is_empty() {
             format!("(local.set $pc (i32.const {})) (br $dispatch)", self.blocks)
         } else if target >= self.len {
             "(br $exit)".to_string()
@@ -1088,14 +1113,14 @@ impl ControlPlan {
     /// `br` to `$blk{k}` lands on the start of block `k`, and a block that
     /// does not branch falls through into the next. A `$pc` past the last
     /// block takes the default label and leaves: that is the number of blocks
-    /// without `render`, and one more with it (the launcher is the last
-    /// block, and that `$pc` is the return address that makes `render` end the
-    /// program).
+    /// without a launcher, and one more with it (the launcher is the last
+    /// block, and that `$pc` is the return address that makes the last
+    /// launched entry end the program).
     fn write_prologue(&self, wat: &mut String) {
-        let labels = self.blocks + usize::from(self.render.is_some());
+        let labels = self.blocks + usize::from(!self.launches.is_empty());
         wat.push_str("    (local $pc i32)\n");
-        if self.render.is_some() {
-            wat.push_str("    (local $rendered i32)\n");
+        if !self.launches.is_empty() {
+            wat.push_str("    (local $stage i32)\n");
         }
         wat.push_str("    block $exit\n");
         wat.push_str("    loop $dispatch\n");
@@ -1140,6 +1165,17 @@ impl HlbToWatCompiler {
     /// a tag or a name ended at the first newline in it, and what followed
     /// was parsed as instructions of the guest.
     pub fn compile(binary: &SpineBinary) -> Result<String> {
+        Self::compile_launching(binary, None)
+    }
+
+    /// As [`HlbToWatCompiler::compile`], and when `handler` is the entry of
+    /// an event handler (an instruction of the program), the launcher calls it
+    /// once after the top level and before `render`, with the event payload
+    /// (`push_event_payload`) on the value stack as its one argument. It is
+    /// refused like a jump target when it is past the end of the program. It is
+    /// an entry the caller took from `exported_functions`, never a number the
+    /// guest or the payload can choose.
+    fn compile_launching(binary: &SpineBinary, handler: Option<usize>) -> Result<String> {
         if binary.instructions.len() > MAX_INSTRUCTIONS {
             anyhow::bail!(
                 "program has {} instructions, exceeds MAX_INSTRUCTIONS ({})",
@@ -1184,6 +1220,7 @@ impl HlbToWatCompiler {
         wat.push_str("  (import \"env\" \"bin_op\" (func $bin_op (param i32)))\n");
         wat.push_str("  (import \"env\" \"unary_op\" (func $unary_op (param i32)))\n");
         wat.push_str("  (import \"env\" \"call_func\" (func $call_func (param i32 i32 i32)))\n");
+        wat.push_str("  (import \"env\" \"push_event_payload\" (func $push_event_payload))\n");
 
         // Control flow. `pop_truthy` takes the top of the host value stack as
         // a condition; `push_return` / `pop_return` are the call stack of
@@ -1410,7 +1447,7 @@ impl HlbToWatCompiler {
         // not `render_start`: the compiler also sets that for an `App`
         // function and leaves it 0 with neither, so 0 cannot say "none".
         let render = binary.exported_functions.get("render").copied();
-        let plan = ControlPlan::new(&binary.instructions, render)?;
+        let plan = ControlPlan::new(&binary.instructions, handler, render)?;
         if let Some(plan) = &plan {
             plan.write_prologue(&mut wat);
         }
@@ -1639,10 +1676,10 @@ impl HlbToWatCompiler {
                 }
                 Instruction::Return => {
                     // To the caller; with no caller, the end of the program,
-                    // which is the `render` launcher when there is a `render`.
+                    // which is the launcher when there is anything to launch.
                     // Whatever is on the value stack stays there.
                     let no_caller = match plan.as_ref() {
-                        Some(p) if p.render.is_some() => {
+                        Some(p) if !p.launches.is_empty() => {
                             format!("(local.set $pc (i32.const {}))", p.blocks)
                         }
                         _ => "(br $exit)".to_string(),
@@ -1754,23 +1791,42 @@ impl HlbToWatCompiler {
             }
         }
 
-        let launcher = plan
-            .as_ref()
-            .and_then(|p| p.render.map(|entry| (entry, p.blocks)));
-        if let Some((entry, blocks)) = launcher {
-            // The launcher block, after the last instruction. It runs
-            // `render` as a call whose return address is the exit (one past
-            // the last block), once.
+        if let Some(plan) = plan.as_ref().filter(|p| !p.launches.is_empty()) {
+            // The launcher block, after the last instruction. Each entry runs
+            // once, in order, as a call: `$stage` counts the calls made. A
+            // call that is not the last returns to the launcher (block number
+            // `blocks`); the last returns to the exit (one past the last
+            // block). The event handler, when there is one, is first and gets
+            // the payload as its argument.
+            let blocks = plan.blocks;
+            let count = plan.launches.len();
             wat.push_str("    end\n");
-            wat.push_str("    ;; run render once, then exit\n");
-            wat.push_str("    (if (local.get $rendered) (then (br $exit)))\n");
-            wat.push_str("    (local.set $rendered (i32.const 1))\n");
+            wat.push_str("    ;; run the handler and render once each, then exit\n");
             wat.push_str(&format!(
-                "    (call $push_return (i32.const {}))\n",
-                blocks + 1
+                "    (if (i32.ge_u (local.get $stage) (i32.const {})) (then (br $exit)))\n",
+                count
             ));
-            wat.push_str(&format!("    (local.set $pc (i32.const {}))\n", entry));
-            wat.push_str("    (br $dispatch)\n");
+            for (stage, entry) in plan.launches.iter().enumerate() {
+                let is_last = stage + 1 == count;
+                let is_handler = handler.is_some() && stage == 0;
+                wat.push_str(&format!(
+                    "    (if (i32.eq (local.get $stage) (i32.const {})) (then\n",
+                    stage
+                ));
+                wat.push_str(&format!(
+                    "      (local.set $stage (i32.const {}))\n",
+                    stage + 1
+                ));
+                if is_handler {
+                    wat.push_str("      (call $push_event_payload)\n");
+                }
+                wat.push_str(&format!(
+                    "      (call $push_return (i32.const {}))\n",
+                    if is_last { blocks + 1 } else { blocks }
+                ));
+                wat.push_str(&format!("      (local.set $pc (i32.const {}))\n", entry));
+                wat.push_str("      (br $dispatch)))\n");
+            }
         }
 
         if plan.is_some() {
@@ -1930,14 +1986,62 @@ impl WasmRuntime {
         // Parse WAT to WASM binary
         let wasm_bytes = wat::parse_str(&wat).context("Failed to parse WAT")?;
 
-        self.run_wasm(&wasm_bytes, compile_start)
+        self.run_wasm(&wasm_bytes, compile_start, None)
+    }
+
+    /// Run the program's top level as [`WasmRuntime::execute`] does, then call
+    /// the event handler `handler` once with `payload` as its one argument,
+    /// then run `render` once if it is exported. The handler's return value
+    /// is discarded; the result `value` is the top-level `return`'s. As with
+    /// `render`, the handler still runs after a top-level `return`.
+    ///
+    /// `handler` is the name an element's `on:EVENT` attribute carries. It
+    /// must be a function the compiler marked as a handler (it exports an
+    /// entry for it under `on:NAME` that takes the payload whatever the
+    /// handler's own parameter count is); `render`, a name with no such entry
+    /// and any other function are refused with `unknown event handler`
+    /// before anything runs, so the entry called is always one the program
+    /// exported for this, never an arbitrary instruction.
+    ///
+    /// Every budget of `execute` (fuel, deadline, call depth, live bytes, the
+    /// payload's size as a value) covers the whole run. Nothing persists
+    /// between runs: a handler's changes to globals are seen by `render` in
+    /// this run only.
+    pub fn execute_event(
+        &self,
+        binary: &SpineBinary,
+        handler: &str,
+        payload: serde_json::Value,
+    ) -> Result<WasmExecutionResult> {
+        let compile_start = std::time::Instant::now();
+
+        let entry = if handler == "render" {
+            None
+        } else {
+            binary
+                .exported_functions
+                .get(&format!("{EVENT_ENTRY_PREFIX}{handler}"))
+                .copied()
+        };
+        let Some(entry) = entry else {
+            anyhow::bail!("unknown event handler '{handler}'");
+        };
+
+        let wat = HlbToWatCompiler::compile_launching(binary, Some(entry))?;
+        let wasm_bytes = wat::parse_str(&wat).context("Failed to parse WAT")?;
+        self.run_wasm(&wasm_bytes, compile_start, Some(payload))
     }
 
     /// Everything after the WAT is parsed: compile the module, set up the
     /// store with its limits, fuel and deadlines, and run the guest. Shared
     /// by `execute` and the test-only raw-WAT entry point so both go through
-    /// the same setup.
-    fn run_wasm(&self, wasm_bytes: &[u8], compile_start: Instant) -> Result<WasmExecutionResult> {
+    /// the same setup. `payload` is the event payload of `execute_event`.
+    fn run_wasm(
+        &self,
+        wasm_bytes: &[u8],
+        compile_start: Instant,
+        payload: Option<serde_json::Value>,
+    ) -> Result<WasmExecutionResult> {
         let wasm_size = wasm_bytes.len();
 
         // Compile WASM module
@@ -1947,7 +2051,10 @@ impl WasmRuntime {
         let compile_time = compile_start.elapsed();
 
         // Create store with host state and the guest resource limits
-        let host_state = Arc::new(Mutex::new(HostState::default()));
+        let host_state = Arc::new(Mutex::new(HostState {
+            event_payload: payload,
+            ..HostState::default()
+        }));
         let limits = guest_limits();
         let mut store = Store::new(
             &self.engine,
@@ -2053,7 +2160,7 @@ impl WasmRuntime {
     #[cfg(test)]
     fn execute_wat(&self, wat: &str) -> Result<WasmExecutionResult> {
         let wasm_bytes = wat::parse_str(wat).context("Failed to parse WAT")?;
-        self.run_wasm(&wasm_bytes, Instant::now())
+        self.run_wasm(&wasm_bytes, Instant::now(), None)
     }
 
     /// Register the `env.*` host functions. Every one is fallible: a
@@ -2664,6 +2771,21 @@ impl WasmRuntime {
                     state.take_result()?;
                 }
                 Ok(block)
+            },
+        )?;
+
+        // push_event_payload(): the launcher, before it calls an event handler
+        linker.func_wrap(
+            "env",
+            "push_event_payload",
+            |mut caller: Caller<'_, StoreData>| -> Result<()> {
+                charge_fuel(&mut caller, HOST_CALL_FUEL)?;
+                let mut state = host(&caller);
+                let payload = state
+                    .event_payload
+                    .take()
+                    .unwrap_or(serde_json::Value::Null);
+                state.push_val(payload)
             },
         )?;
 
@@ -4404,6 +4526,133 @@ mod tests {
         binary.render_start = 1;
         let result = runtime.execute(&binary).unwrap();
         assert_eq!(event_names(&result), ["top"]);
+    }
+
+    // --- Event handlers: `execute_event` -----------------------------------
+
+    /// `fn h(ev) { text ev; emit "handled" }`, `fn render() { emit
+    /// "rendered" }` and a top level that emits "top", with the trampoline
+    /// the HLS compiler writes for `h` exported as `on:h`.
+    fn event_binary(zero_params: bool) -> SpineBinary {
+        let handler_body = if zero_params {
+            vec![event("handled"), push(serde_json::Value::Null)]
+        } else {
+            vec![
+                var(Instruction::StoreLocal, "ev"),
+                var(Instruction::LoadLocal, "ev"),
+                Instruction::DefineTextFromStack,
+                event("handled"),
+                push(serde_json::Value::Null),
+            ]
+        };
+        let mut instructions = vec![Instruction::Jump(0)];
+        let body = instructions.len();
+        instructions.extend(handler_body);
+        instructions.push(Instruction::Return);
+        let entry = instructions.len();
+        if zero_params {
+            instructions.push(Instruction::Pop);
+        }
+        instructions.push(Instruction::CallTarget(body));
+        instructions.push(Instruction::Return);
+        let render = instructions.len();
+        instructions.extend([
+            event("rendered"),
+            push(serde_json::Value::Null),
+            Instruction::Return,
+        ]);
+        let top = instructions.len();
+        instructions[0] = Instruction::Jump(top);
+        instructions.push(event("top"));
+        let mut binary = render_binary(instructions, render);
+        binary.exported_functions.insert("on:h".to_string(), entry);
+        binary.exported_functions.insert("h".to_string(), body);
+        binary
+    }
+
+    #[test]
+    fn test_execute_event_runs_top_level_then_handler_then_render() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = event_binary(false);
+        let result = runtime
+            .execute_event(&binary, "h", serde_json::json!(5.0))
+            .unwrap();
+        assert_eq!(event_names(&result), ["top", "handled", "rendered"]);
+        assert_eq!(text_numbers(&result), [5.0]);
+        // `execute` runs no handler.
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(event_names(&result), ["top", "rendered"]);
+    }
+
+    #[test]
+    fn test_a_handler_without_a_parameter_gets_no_payload() {
+        let runtime = WasmRuntime::new().unwrap();
+        let result = runtime
+            .execute_event(&event_binary(true), "h", serde_json::json!({"a": 1}))
+            .unwrap();
+        assert_eq!(event_names(&result), ["top", "handled", "rendered"]);
+        assert!(result.elements.is_empty());
+    }
+
+    #[test]
+    fn test_execute_event_without_render_runs_the_handler_last() {
+        let runtime = WasmRuntime::new().unwrap();
+        let mut binary = event_binary(false);
+        binary.exported_functions.remove("render");
+        let result = runtime
+            .execute_event(&binary, "h", serde_json::json!(1.0))
+            .unwrap();
+        assert_eq!(event_names(&result), ["top", "handled"]);
+    }
+
+    #[test]
+    fn test_the_handler_runs_after_a_top_level_return_and_the_value_is_kept() {
+        let runtime = WasmRuntime::new().unwrap();
+        let mut binary = event_binary(false);
+        // `return 7` as the top level.
+        binary.instructions.push(num(7.0));
+        binary.instructions.push(Instruction::Return);
+        let result = runtime
+            .execute_event(&binary, "h", serde_json::json!(2.0))
+            .unwrap();
+        assert_eq!(event_names(&result), ["top", "handled", "rendered"]);
+        assert_eq!(result.value.as_f64(), Some(7.0));
+    }
+
+    #[test]
+    fn test_only_a_handler_entry_can_be_dispatched() {
+        let runtime = WasmRuntime::new().unwrap();
+        let mut binary = event_binary(false);
+        binary.exported_functions.insert("on:render".to_string(), 1);
+        for name in ["nope", "render", "h2", "on:h", ""] {
+            let msg = err_text(runtime.execute_event(&binary, name, serde_json::Value::Null));
+            assert!(
+                msg.contains(&format!("unknown event handler '{name}'")),
+                "got: {msg}"
+            );
+        }
+        // `h` is exported, but only `on:h` is a handler entry.
+        binary.exported_functions.remove("on:h");
+        let msg = err_text(runtime.execute_event(&binary, "h", serde_json::Value::Null));
+        assert!(msg.contains("unknown event handler 'h'"), "got: {msg}");
+    }
+
+    #[test]
+    fn test_a_handler_entry_past_the_end_is_refused() {
+        let runtime = WasmRuntime::new().unwrap();
+        let mut binary = event_binary(false);
+        let past = binary.instructions.len();
+        binary.exported_functions.insert("on:h".to_string(), past);
+        let msg = err_text(runtime.execute_event(&binary, "h", serde_json::Value::Null));
+        assert!(msg.contains("event handler entry"), "got: {msg}");
+    }
+
+    #[test]
+    fn test_the_payload_is_charged_like_any_value() {
+        let runtime = WasmRuntime::new().unwrap();
+        let big = serde_json::Value::String("x".repeat(MAX_VALUE_BYTES + 1));
+        let msg = err_text(runtime.execute_event(&event_binary(false), "h", big));
+        assert!(msg.contains("MAX_VALUE_BYTES"), "got: {msg}");
     }
 
     // --- Host built-ins: `Instruction::Call` ------------------------------

@@ -10,7 +10,7 @@
 //! the tests parse it (the built-in `str` prints it as `5`).
 
 use spine_compiler::Compiler;
-use spine_wasm::{WasmExecutionResult, WasmRuntime};
+use spine_wasm::{WasmAction, WasmEvent, WasmExecutionResult, WasmRuntime};
 
 fn run(source: &str) -> WasmExecutionResult {
     let binary = Compiler::compile(source).unwrap_or_else(|e| panic!("does not compile: {e}"));
@@ -1502,4 +1502,188 @@ fn render() {
 }
 ");
     assert_eq!(numbers(&result), [1.0, 2.0, 3.0, 3.0]);
+}
+
+// ---- event handlers: `on EVENT HANDLER` and `execute_event` -------------------
+
+fn try_run_event(
+    source: &str,
+    handler: &str,
+    payload: serde_json::Value,
+) -> anyhow::Result<WasmExecutionResult> {
+    let binary = Compiler::compile(source).unwrap_or_else(|e| panic!("does not compile: {e}"));
+    WasmRuntime::new()
+        .expect("runtime")
+        .execute_event(&binary, handler, payload)
+}
+
+fn run_event(source: &str, handler: &str, payload: serde_json::Value) -> WasmExecutionResult {
+    try_run_event(source, handler, payload).unwrap_or_else(|e| panic!("does not run: {e:#}"))
+}
+
+const COUNTER: &str = "state count = 0
+fn bump(ev) {
+  count = count + ev.amount
+}
+fn reset() {
+  count = 0
+}
+fn render() {
+  element Button {
+    on click bump
+    text count
+  }
+}
+";
+
+#[test]
+fn a_handler_changes_a_global_and_render_shows_it_in_the_same_run() {
+    let result = run_event(COUNTER, "bump", serde_json::json!({"amount": 3.0}));
+    assert_eq!(numbers(&result), [3.0]);
+    // Plain `execute` runs no handler.
+    assert_eq!(numbers(&run(COUNTER)), [0.0]);
+    // Nothing persists: a second run starts again from the top.
+    let again = run_event(COUNTER, "bump", serde_json::json!({"amount": 4.0}));
+    assert_eq!(numbers(&again), [4.0]);
+}
+
+#[test]
+fn the_element_carries_the_handler_as_an_attribute() {
+    let result = run(COUNTER);
+    let button = result
+        .elements
+        .iter()
+        .find(|e| e.tag == "Button")
+        .expect("the button");
+    assert_eq!(button.attributes["on:click"], "bump");
+}
+
+#[test]
+fn a_handler_without_a_parameter_ignores_the_payload() {
+    let source = "state count = 5
+fn reset() {
+  count = 0
+}
+fn render() {
+  element Button {
+    on click reset
+    text count
+  }
+}
+";
+    for payload in [
+        serde_json::Value::Null,
+        serde_json::json!({"amount": 9}),
+        serde_json::json!("x"),
+    ] {
+        let result = run_event(source, "reset", payload);
+        assert_eq!(numbers(&result), [0.0]);
+    }
+}
+
+#[test]
+fn a_handler_may_follow_the_element_that_names_it() {
+    let source = "element Button {
+  on click later
+}
+state seen = 0
+fn later(ev) {
+  seen = ev
+}
+fn render() {
+  text seen
+}
+";
+    let result = run_event(source, "later", serde_json::json!(8.0));
+    assert_eq!(numbers(&result), [8.0]);
+}
+
+#[test]
+fn a_handler_can_emit_an_event_and_request_an_action() {
+    let source = "element Button {
+  on click go
+}
+fn go(ev) {
+  emit(\"changed\", ev)
+  navigate \"/next\"
+}
+";
+    let result = run_event(source, "go", serde_json::json!("hi"));
+    let changed: Vec<&WasmEvent> = result
+        .events
+        .iter()
+        .filter(|e| e.name == "changed")
+        .collect();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].payload, serde_json::json!("hi"));
+    assert!(result
+        .actions
+        .iter()
+        .any(|a| matches!(a, WasmAction::Navigate(url) if url == "/next")));
+}
+
+#[test]
+fn the_handler_runs_after_a_top_level_return_and_the_result_is_the_top_levels() {
+    let source = "state n = 0
+fn add(ev) {
+  n = n + ev
+}
+fn render() {
+  text n
+}
+element Button {
+  on click add
+}
+return 1
+";
+    let result = run_event(source, "add", serde_json::json!(5.0));
+    assert_eq!(value_f64(&result), Some(1.0));
+    assert_eq!(numbers(&result), [5.0]);
+}
+
+#[test]
+fn an_unknown_handler_and_render_are_refused_before_anything_runs() {
+    for name in ["nothing", "render", "count", ""] {
+        let err = try_run_event(COUNTER, name, serde_json::Value::Null)
+            .expect_err("not a handler of this program");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&format!("unknown event handler '{name}'")),
+            "{name}: {msg}"
+        );
+    }
+}
+
+#[test]
+fn a_handler_that_blows_a_budget_is_stopped() {
+    let source = "state s = \"a\"
+fn grow(ev) {
+  let i = 0
+  while i < 40 {
+    s = s + s
+    i = i + 1
+  }
+}
+element Button {
+  on click grow
+}
+";
+    let err = try_run_event(source, "grow", serde_json::Value::Null)
+        .expect_err("the loop must not run to the end");
+    assert!(format!("{err:#}").contains("MAX_VALUE_BYTES"), "{err:#}");
+}
+
+#[test]
+fn a_handler_name_that_is_a_function_but_not_a_handler_is_refused() {
+    // `reset` is named by no `on` line, so it has no handler entry.
+    let source = "state count = 1
+fn reset() {
+  count = 0
+}
+fn render() {
+  text count
+}
+";
+    let err = try_run_event(source, "reset", serde_json::Value::Null).expect_err("not a handler");
+    assert!(format!("{err:#}").contains("unknown event handler 'reset'"));
 }
