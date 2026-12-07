@@ -4021,3 +4021,264 @@ mod required_mode {
         .expect("startup acceptance deadline exceeded");
     }
 }
+
+// ---- malformed input and a silent peer (`docs/spec/00-wire.md` 2.3, 6.1, 7.2, 7.3) ----
+
+/// A frame written by hand, so that a test can send what the frame encoder
+/// refuses to produce: `length` counts the 11 header bytes after it and the body.
+fn raw_frame(frame_type: u8, flags: u8, request_id: u64, body: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&(11 + body.len() as u32).to_be_bytes());
+    bytes.extend_from_slice(&[1, frame_type, flags]);
+    bytes.extend_from_slice(&request_id.to_be_bytes());
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+/// Writes `bytes`, ignoring a failure: the daemon may already have closed.
+async fn write_raw(stream: &mut TcpStream, bytes: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    let _ = within("write", stream.write_all(bytes)).await;
+}
+
+/// Reads until the connection ends. A `CLOSE` on the way must carry `expected`:
+/// it is best effort (7.3), so a connection that ends without one is accepted,
+/// but any other frame is not. A connection that stays open fails the deadline.
+async fn ends_with_close(stream: &mut TcpStream, expected: &str, what: &str) {
+    use spine_protocol::frame::{read_frame, FrameType, MAX_FRAME};
+    loop {
+        match within(what, read_frame(stream, MAX_FRAME)).await {
+            Ok(Some(frame)) if frame.frame_type == FrameType::Close => {
+                let close = spine_protocol::hello::Close::from_frame(&frame).unwrap();
+                assert_eq!(close.code, expected, "{what}");
+            }
+            Ok(Some(frame)) => panic!("{what}: unexpected {:?} frame", frame.frame_type),
+            Ok(None) | Err(_) => return,
+        }
+    }
+}
+
+/// Bytes that are not a frame, a header over the pre-`HELLO` limit, a frame of
+/// an unallocated type, one with reserved flag bits and one whose body is not
+/// deterministic CBOR each end their connection with the code 7.2 assigns, and
+/// a peer that connects and says nothing is closed with `CLOSE(timeout)`. None
+/// of it harms the daemon: a well-formed client is served afterwards and no
+/// connection stays counted.
+#[tokio::test]
+async fn malformed_input_and_a_silent_peer_end_their_connection_and_the_daemon_survives() {
+    let _isolated = PROCESS_TEST.lock().await;
+    tokio::time::timeout(std::time::Duration::from_secs(240), async {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = origin_port();
+        let metrics_port = port();
+        let mut config = spine_core::SpineConfig::default();
+        config.server.host = "127.0.0.1".into();
+        config.server.port = origin;
+        config.server.metrics_port = metrics_port;
+        config.server.idle_timeout_secs = 120;
+        config.server.hello_timeout_secs = 2;
+        std::fs::write(
+            dir.path().join("spine.toml"),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let mut node = launch(dir.path());
+        drop(connect(&mut node, dir.path(), origin).await);
+
+        // Before HELLO: 15 bytes of text, whose first four read as a length far
+        // over the 65,536 limit; and a header that announces 65,537.
+        let mut stream = TcpStream::connect(("127.0.0.1", origin)).await.unwrap();
+        write_raw(&mut stream, b"GET / HTTP/1.0\r").await;
+        ends_with_close(&mut stream, "frame_too_large", "garbage bytes").await;
+
+        let mut stream = TcpStream::connect(("127.0.0.1", origin)).await.unwrap();
+        let mut header = raw_frame(0x01, 0, 0, &[]);
+        header[..4].copy_from_slice(&65_537u32.to_be_bytes());
+        write_raw(&mut stream, &header).await;
+        ends_with_close(&mut stream, "frame_too_large", "an over-limit length").await;
+
+        // After HELLO: an unallocated type, reserved flag bits, and a body that
+        // is an indefinite-length byte string, which is not deterministic CBOR.
+        let (mut stream, _) = handshaken_stream(origin).await;
+        write_raw(&mut stream, &raw_frame(0x7f, 0, 1, &[0xf6])).await;
+        ends_with_close(&mut stream, "unknown_frame_type", "an unknown type").await;
+
+        let (mut stream, _) = handshaken_stream(origin).await;
+        write_raw(&mut stream, &raw_frame(0x10, 0x02, 1, &[0xf6])).await;
+        ends_with_close(&mut stream, "malformed_frame", "reserved flag bits").await;
+
+        let (mut stream, _) = handshaken_stream(origin).await;
+        write_raw(&mut stream, &raw_frame(0x10, 0, 1, &[0x5f, 0xff])).await;
+        ends_with_close(&mut stream, "malformed_frame", "a body that is not CBOR").await;
+
+        // A peer that connects and sends nothing is closed when the HELLO
+        // deadline (2 seconds here) passes.
+        let mut silent = TcpStream::connect(("127.0.0.1", origin)).await.unwrap();
+        ends_with_close(&mut silent, "timeout", "a silent peer").await;
+
+        // The daemon still serves, and every refused connection was released.
+        let mut client = connect(&mut node, dir.path(), origin).await;
+        assert_eq!(client.capabilities().await.unwrap().capabilities.len(), 2);
+        client.ping().await.unwrap();
+        wait_for_active_connections(metrics_port, 1).await;
+    })
+    .await
+    .expect("malformed input acceptance deadline exceeded");
+}
+
+// ---- stale records and node loss ----
+
+/// A lower sequence number after a higher one is refused and the higher record
+/// is what resolves; a record already past its lifetime is refused as expired
+/// and never resolves. (The library-level churn tests cover the orderings;
+/// this is the daemon's answer on the wire.)
+#[tokio::test]
+async fn a_stale_or_expired_record_is_refused_and_the_newer_one_is_served() {
+    let _isolated = PROCESS_TEST.lock().await;
+    tokio::time::timeout(std::time::Duration::from_secs(240), async {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = origin_port();
+        let mut node = start(dir.path(), origin, port(), &[]);
+        let mut client = connect(&mut node, dir.path(), origin).await;
+        let now = unix_now();
+
+        let key = SigningKey::from_bytes(&[141; 32]);
+        let name = SpineUri::did(key.verifying_key().to_bytes()).with_path("/stale");
+        let record = |seq: u64, at: u64, endpoint: &str| {
+            let mut record = NameRecord::new(name.clone(), seq, at)
+                .unwrap()
+                .with_endpoint(Endpoint::new("tcp", endpoint));
+            record.sign(&key).unwrap();
+            record
+        };
+
+        let newer = record(2, now, "127.0.0.1:2");
+        client
+            .publish_name(serde_json::to_value(&newer).unwrap())
+            .await
+            .unwrap();
+        let error = client
+            .publish_name(serde_json::to_value(record(1, now, "127.0.0.1:1")).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(code_of(&error), "record_rejected", "{error:#}");
+        let (held, _) = resolved(&mut client, &name).await;
+        assert_eq!(held, newer, "the refused older record must not replace it");
+
+        // A record whose lifetime ended an hour ago.
+        let other_key = SigningKey::from_bytes(&[142; 32]);
+        let other = SpineUri::did(other_key.verifying_key().to_bytes()).with_path("/expired");
+        let mut expired = NameRecord::new(other.clone(), 1, now - 3600)
+            .unwrap()
+            .with_ttl(60)
+            .with_endpoint(Endpoint::new("tcp", "127.0.0.1:3"));
+        expired.sign(&other_key).unwrap();
+        let error = client
+            .publish_name(serde_json::to_value(&expired).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(code_of(&error), "record_expired", "{error:#}");
+        let answer = client.resolve_name(&other.to_string(), None).await.unwrap();
+        assert!(
+            !matches!(answer, spine_protocol::NameResolution::Resolved { .. }),
+            "an expired record must not resolve: {answer:?}"
+        );
+    })
+    .await
+    .expect("stale record acceptance deadline exceeded");
+}
+
+/// A node that lost the publisher it learned a name from still answers the
+/// cached record, answers a name it does not hold with `unavailable` or
+/// `not_found` within a bound instead of hanging, and stays ready.
+#[tokio::test]
+async fn a_node_whose_peer_is_killed_keeps_its_cache_and_answers_unknown_names() {
+    let _isolated = PROCESS_TEST.lock().await;
+    tokio::time::timeout(std::time::Duration::from_secs(300), async {
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let (first_port, first_mesh, second_port, second_mesh) =
+            (origin_port(), port(), origin_port(), port());
+        let second_metrics = port();
+        let mut first = start(first_dir.path(), first_port, first_mesh, &[]);
+        let mut origin = connect(&mut first, first_dir.path(), first_port).await;
+        let seeds = serde_json::to_string(&[format!("127.0.0.1:{first_mesh}")]).unwrap();
+        std::fs::write(
+            second_dir.path().join("spine.toml"),
+            format!("[server]\nhost = \"127.0.0.1\"\nport = {second_port}\nmetrics_port = {second_metrics}\n[namespace]\nenabled = true\nport = {second_mesh}\nseeds = {seeds}\nmaintain_secs = 1\n"),
+        )
+        .unwrap();
+        let mut second = launch(second_dir.path());
+        let mut agent = connect(&mut second, second_dir.path(), second_port).await;
+
+        let key = SigningKey::from_bytes(&[143; 32]);
+        let name = SpineUri::did(key.verifying_key().to_bytes()).with_path("/held");
+        let mut record = NameRecord::new(name.clone(), 1, unix_now())
+            .unwrap()
+            .with_endpoint(Endpoint::new("tcp", "127.0.0.1:4"));
+        record.sign(&key).unwrap();
+        origin
+            .publish_name(serde_json::to_value(&record).unwrap())
+            .await
+            .unwrap();
+
+        // The second node learns the name over the mesh; until it has met its
+        // seed it says `unavailable` and is asked again.
+        let mut answer = agent.resolve_name(&name.to_string(), None).await.unwrap();
+        for _ in 0..100 {
+            if !matches!(answer, spine_protocol::NameResolution::Unavailable { .. }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            answer = agent.resolve_name(&name.to_string(), None).await.unwrap();
+        }
+        assert!(
+            matches!(answer, spine_protocol::NameResolution::Resolved { .. }),
+            "{name} did not resolve over the mesh: {answer:?}"
+        );
+
+        // The publisher is killed.
+        drop(origin);
+        drop(first);
+
+        let (cached, _) = resolved(&mut agent, &name).await;
+        assert_eq!(cached, record, "the cached record must outlive its publisher");
+
+        let unknown = SpineUri::did(
+            SigningKey::from_bytes(&[144; 32])
+                .verifying_key()
+                .to_bytes(),
+        )
+        .with_path("/never-published");
+        let answer = within(
+            "a lookup of an unknown name with the peer gone",
+            agent.resolve_name(&unknown.to_string(), None),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                answer,
+                spine_protocol::NameResolution::Unavailable { .. }
+                    | spine_protocol::NameResolution::NotFound { .. }
+            ),
+            "{answer:?}"
+        );
+
+        // Still serving, and lost peers do not make the node unready.
+        agent.ping().await.unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        for route in ["ready", "health"] {
+            let response = within(
+                route,
+                http.get(format!("http://127.0.0.1:{second_metrics}/{route}"))
+                    .send(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status().as_u16(), 200, "{route}");
+        }
+    })
+    .await
+    .expect("node loss acceptance deadline exceeded");
+}
