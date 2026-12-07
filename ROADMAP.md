@@ -1,9 +1,11 @@
 # SPINE Roadmap
 
+> **The current plan is [`COMPLETION_PLAN.md`](COMPLETION_PLAN.md)**, with its dated verification log. This file is a history of phases. A phase marked complete means its work was done at the time, not that the feature is supported now: where a feature has since moved to the `research/` workspace, been removed, or returns an explicit unsupported error, a status note under the phase says so. Test counts below are historical.
+
 Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) and [verification report](docs/COMPLETION_STATUS.md). Counts and completed phases below are historical; they do not close the remaining production and release gates.
 
 > **An agentic-first web stack — a World Wide Web built for agents from the ground up**
-> 30 Rust crates · 1,418 tests (measured before the v1 wire; not re-measured) · AGPL-3.0-or-later
+> 35 crates in two workspaces (20 in the root, 15 in `research/`) · AGPL-3.0-or-later · test figures: see the verification log of `COMPLETION_PLAN.md`
 
 > **Note, 2026-11-21:** On this date the native client to daemon wire became spine-wire v1 (`docs/spec/00-wire.md`, `CHANGELOG.md` Unreleased). Removed since this text was written: the speculative layer, protocol morphing and padding, the Chameleon key and latent AEAD on the native path (research code is in `research/spine-protocol-research`), the pre-shared-key AES-GCM layer, `ProtocolHandler`, the `SP` header, and many commands. Items below that mention those features are history, not current capabilities.
 
@@ -13,6 +15,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### v1.0 — Core Features ✅
 
+> **Status, 2026-12-07:** The native-wire AES-256-GCM layer was removed in the spine-wire v1 cutover; confidentiality on the native wire is TLS, off by default (`THREAT_MODEL.md`).
+
 - [x] Rust workspace with core, parser, protocol, agent crates
 - [x] Unified Representation (UR) parser for semantic HTML extraction
 - [x] Low-latency binary protocol with encryption (AES-256-GCM) and compression (Zstd)
@@ -20,6 +24,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 - [x] High-level `AgentClient` API and examples
 
 ### v1.0 — Advanced Features ✅
+
+> **Status, 2026-12-07:** The parser, the HLS/HLB compiler and the WebAssembly runtime are in the root workspace. The Chameleon key, clustering, the neural encoder, lattice keys, the human layer, MIRAS, the recursive language model, the knowledge memory and protocol evolution are in `research/` (not built by default, not on the native wire, not reviewed); speculative decoding was removed.
 
 - [x] HLS/HLB compiler (variables, state, conditionals, loops, expressions, functions)
 - [x] Virtual DOM runtime with reactive re-rendering
@@ -40,6 +46,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### v1.1 — Architecture Fix ✅
 
+> **Status, 2026-12-07:** X3DH, the security levels and Sybil resistance (stake voting, reputation, proof of work) are research code (`research/spine-crypto`, `research/spine-cluster`) and are not deployed. The current `THREAT_MODEL.md` does not list them as mitigations.
+
 - [x] Honest framing as "headless semantic browser"
 - [x] THREAT_MODEL.md with 4 adversary tiers
 - [x] X3DH key exchange for initial trust establishment
@@ -50,6 +58,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 1 — Optimization Pass ✅
 
+> **Status, 2026-12-07:** The latent-encoding, LatentVector and neural matmul items are in `research/` (`spine-neural`, `spine-protocol-research`). The figures were not re-measured.
+
 - [x] 121 Clippy fixes (loop patterns, matches!, iterators)
 - [x] Zero-copy serialization: 12× faster latent encoding (22 GiB/s)
 - [x] Single-pass cosine similarity: 2.5× faster (9 GiB/s)
@@ -59,6 +69,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 2 — SIMD & Binary Optimization ✅
 
+> **Status, 2026-12-07:** The neural, Titans and LatentVector items are in `research/`. The figures were not re-measured.
+
 - [x] 8-wide SIMD-friendly dot products for AVX2
 - [x] Zero-allocation TitansMemory forward pass (25-40% faster)
 - [x] Quake III-style fast rsqrt for attention scaling
@@ -67,6 +79,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 - [x] FlatDenseLayer: cache-optimal flattened weight storage (20-30% inference speedup)
 
 ### Phase 3 — Kernel Primitives ✅
+
+> **Status, 2026-12-07:** `spine-kernel` is in `research/`. The io_uring ring has no kernel ring: `submit_and_wait` returns an `Unsupported` error (`SECURITY_AUDIT.md`, sections 0 and 8).
 
 - [x] `spine-kernel` crate: ultra-low-level hardware primitives
 - [x] AVX2/NEON SIMD intrinsics: dot product (57 GiB/s), matmul (15.5 Gelem/s)
@@ -79,6 +93,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Weakness Remediation ✅
 
+> **Status, 2026-12-07:** The dispatchers (`spine-recursive`) and the RLWE tests are in `research/`.
+
 - [x] W1: Realistic network benchmarks with actual TCP I/O
 - [x] W2: Real LLM dispatchers (OpenAI, Anthropic, load-balanced)
 - [x] W3: Comprehensive RLWE security tests (12 new tests)
@@ -86,6 +102,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 - [x] W5: Graceful degradation (OfflineDispatcher, AdaptiveDispatcher)
 
 ### Phase 4 — Hot-Path Optimization ✅
+
+> **Status, 2026-12-07:** The speculation path was removed with `ProtocolHandler`; the zero-copy and buffer-reuse items refer to code that has been rewritten or moved since.
 
 - [x] Protocol buffer reuse (eliminated 8 heap allocs/message)
 - [x] Single-pass serde_json::to_writer (no double serialization)
@@ -99,6 +117,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 - [x] Partial sort retrieval: O(n) avg via `select_nth_unstable_by`
 
 ### Phase 5 — Protocol Evolution ✅
+
+> **Status, 2026-12-07:** The capability marketplace is in `research/spine-agentic`. QUIC is behind the non-default `quic` feature of `spine-core`, and no CI job exercises it (`THREAT_MODEL.md`).
 
 - [x] Transport plugin system: composable `TransportPlugin` trait with ordered pipeline
 - [x] Built-in plugins: Metrics, RateLimiter, Tagging, Logging, SizeLimiter
@@ -126,6 +146,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 7 — Testing & Verification ✅
 
+> **Status, 2026-12-07:** The chameleon tests are research. The fuzz targets in `fuzz/` (seven files at this commit, not five) are built by no CI job. The test counts here are historical.
+
 - [x] **Property-based testing**: proptest for protocol, parser, transport, and crypto (41 properties across 4 crates)
 - [x] **Fuzz testing**: 5 cargo-fuzz targets for parser HTML, latent vectors, frame decode, message deser, frame headers
 - [x] **Integration test harness**: 11 multi-session in-process tests (plaintext, encrypted, chameleon, concurrent, stress)
@@ -148,6 +170,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 9 — GPU & Scale ✅
 
+> **Status, 2026-12-07:** `spine-gpu`, `spine-k8s` and `spine-cluster` (including Raft) are in `research/`; real GPU and RDMA hardware evidence is outstanding (`COMPLETION_PLAN.md`, external items). `spine-storage` and `spine-cache` are in the root workspace.
+
 - [x] **GPU-accelerated neural encoding** (`spine-gpu`): ComputeBackend trait, CpuBackend (SIMD-friendly 8-wide), WgpuBackend (WGSL shaders), GpuAccelerator with auto-backend selection
 - [x] **Kubernetes operator** (`spine-k8s`): SpineClusterSpec CRD, CPU/memory/connection-based autoscaling, StatefulSet/Service/HPA manifest generators
 - [x] **Raft consensus** (`spine-cluster/raft`): Full Raft with leader election, log replication, heartbeats, KvStateMachine, snapshot/restore, in-process test cluster
@@ -157,6 +181,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 - [x] 349 tests passing (+20 from Phase 9)
 
 ### Phase 10 — Formal Verification & Audit ✅
+
+> **Status, 2026-12-07:** The TLA+ and Tamarin models cover the Chameleon protocol and an X3DH plus RLWE exchange, which are not deployed. No model of the deployed mesh handshake exists and no execution record exists (Stage 8 of the plan). `CRYPTO_AUDIT.md` is an internal document.
 
 - [x] **TLA+ specification** (`formal/tla/ChameleonProtocol.tla`): State machine model with epoch monotonicity, synchronized evolution, morphology abstraction, decoy messages, and `ChameleonProtocol_MC.tla` model checking config for TLC
 - [x] **Tamarin prover model** (`formal/tamarin/SpineKeyExchange.spthy`): Symbolic verification of X3DH + RLWE key exchange with 10 security lemmas (secrecy, PFS, KCI resistance), three security levels (Standard/Hardened/PostQuantum), key evolution rules
@@ -168,6 +194,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 11 — Security Remediation ✅
 
+> **Status, 2026-12-07:** The fixes were made in `research/` code (RLWE, key evolution, kernel). That code is not used by the daemon and has had no external review.
+
 - [x] **C1: RLWE KEM correctness**: Store public parameter `a` from keygen; encode random message `m ∈ {0,1}^n` as `⌊q/2⌋·m` in ciphertext; recover via rounding in decapsulate; shared secret = `H(m)` matches on both sides
 - [x] **C2: XOR → AES-256-GCM**: Replace insecure XOR encryption with authenticated AEAD; derive AES key from KEM shared secret via HKDF; nonce from message counter; reject tampered ciphertext
 - [x] **H2: Key evolution RLWE invariant**: Hash `public_key + secret_key + counter`; derive new seed via HKDF; generate fresh keypair maintaining `b = a·s + e` (no broken mixing)
@@ -178,6 +206,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 - [x] 402 tests passing (+9 security tests: 5 crypto + 3 kernel + 1 doc test)
 
 ### Phase 12 — Cryptographic Hardening ✅
+
+> **Status, 2026-12-07:** Morphology and the pre-shared-key AES layer were removed from the native wire; proof of work lives in the research cluster crate. No external review.
 
 - [x] **M1: HMAC morphology evolution**: Replace predictable LCG mixing with HMAC-SHA256 PRF; domain-separated with evolution counter + message hash; all morphology fields derived from keyed HMAC output
 - [x] **M3: Argon2id memory-hard PoW**: Replace stub PoW with Argon2id mining (m=4096 KiB, t=3, p=1); `ProofOfWork` struct with `mine()`, `verify()`, `compute_hash()`; `register_node_with_pow()` on consensus
@@ -195,6 +225,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 14 — Documentation & Polish ✅
 
+> **Status, 2026-12-07:** The crate counts, test counts and README table recorded here are historical and have been replaced; current figures are in the verification log of `COMPLETION_PLAN.md`.
+
 - [x] **Stale reference fixes**: Updated "17 crates" to "25 crates", "218 tests" to "402 tests" across README, ARCHITECTURE, OPTIMIZATIONS, paper
 - [x] **Naming cleanup**: Removed all "Hyperlight" references in examples and docs
 - [x] **ARCHITECTURE.md expansion**: Added crate descriptions 15-25
@@ -206,6 +238,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 15 — Workspace Completeness & CI Hardening ✅
 
+> **Status, 2026-12-07:** The 402-test figure is historical.
+
 - [x] **4 missing crates added**: spine-gpu, spine-storage, spine-cache, spine-k8s added to workspace members (were on disk but excluded from CI)
 - [x] **Clippy fixes**: Removed unused imports (spine-cache, spine-k8s), converted match→if-let (spine-k8s)
 - [x] **402 tests passing**: +39 tests from newly integrated crates, 0 failures, 0 Clippy warnings
@@ -214,6 +248,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 - [x] **README test table**: Added spine-gpu, spine-storage, spine-cache, spine-k8s, spine-parser, spine-core rows
 
 ### Phase 16 — Quality Infrastructure ✅
+
+> **Status, 2026-12-07:** The 415-test figure is historical.
 
 - [x] **Accurate test table**: Per-crate counts verified via `cargo test --workspace --list`, sorted by count descending
 - [x] **spine-agent tests**: 11 unit tests covering SDK API, protocol types, connection handling, compiler re-exports
@@ -261,6 +297,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 20 — Agent Ontology System ✅
 
+> **Status, 2026-12-07:** The ontology system is in `research/spine-agentic`.
+
 - [x] **OntologyTerm**: URI-based terms with labels, descriptions, parent hierarchy, properties
 - [x] **AgentOntology**: Namespace-versioned ontology with term management and whole-ontology hashing
 - [x] **Cryptographic hashes**: SHA-256 per-term and whole-ontology hashes for HashOnly visibility
@@ -275,6 +313,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 21 — Agent Mesh Networking ✅
 
+> **Status, 2026-12-07:** The mesh now lives in `spine-mesh`. The mesh handshake it relies on has had no external review (`HANDSHAKE-REVIEW.md`).
+
 - [x] **Ed25519 signing identity** (`src/spine-mesh/src/identity.rs`): `Ed25519Keypair` (generate, from_seed, sign, verify), `SigningIdentity` (agent UUID + keypair), `PublicIdentity` (shareable identity with fingerprint)
 - [x] **Peer-to-peer mesh** (`src/spine-mesh/src/mesh.rs`): `MeshNode` with connection management, peer discovery, multi-hop routing, signed message envelopes
 - [x] **Routing table**: `RoutingTable` with shortest-path selection, stale route pruning, route learning from message hops
@@ -286,6 +326,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 - [x] 493 tests passing (+35 tests: 11 identity + 24 mesh), 0 failures, 0 Clippy warnings
 
 ### Phase 22 — Architectural Consolidation ✅
+
+> **Status, 2026-12-07:** `research/spine-agentic` is research code.
 
 - [x] **Ed25519 crypto fix**: Replaced homebrew Ed25519 with `ed25519-dalek` v2 (`rand_core` feature); real `SigningKey` / `VerifyingKey` with CSPRNG keygen, proper signature verification
 - [x] **AgentDID real signing**: Swapped stub `[0u8; 64]` signatures for actual Ed25519 signing/verification in `AgentDID`
@@ -309,6 +351,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 24 — Advanced Cryptography ✅
 
+> **Status, 2026-12-07:** ML-KEM, the hybrid KEM and the latent-space AEAD are in `research/spine-crypto`; the latent AEAD was removed from the wire. The deployed mesh handshake uses ML-KEM-768 with Ed25519 signatures and no hybrid (`spine-session`). Certificate Transparency checking is in `spine-core`.
+
 - [x] **ML-KEM (FIPS 203)**: `KemAlgorithm` enum (Rlwe/MlKem512/MlKem768/MlKem1024/Hybrid), `mlkem_ops` module with generate/encapsulate/decapsulate for all 3 security levels, dispatch in `QuantumKeyEvolution` and `QuantumSpeculativeProtocol`
 - [x] **Hybrid KEM**: RLWE + ML-KEM-768 defense-in-depth with HKDF-combined shared secrets and length-prefixed concatenated ciphertexts
 - [x] **Latent-space AES-GCM (M2)**: Defense-in-depth AEAD on Chameleon latent vectors — HKDF-derived key, nonce from counter+session, chained in `ProtocolHandler`/`ProtocolHandlerState`/`SpineConnection` send/receive paths
@@ -317,12 +361,16 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 25 — Ecosystem Expansion ✅
 
+> **Status, 2026-12-07:** The C FFI crate is in the root workspace. No CI job builds the Go module.
+
 - [x] ~~**Official Helm chart** (`deploy/kubernetes/spine/`): Production Kubernetes deployment with Chart.yaml, configurable values.yaml, StatefulSet (core), Deployment (gateway), headless + client Services, ConfigMap, ServiceAccount + RBAC, HPA autoscaling, Ingress, PodDisruptionBudget, NetworkPolicy, ServiceMonitor, NOTES.txt~~ **Removed 2026-08-25.** Containers are gone from this repo: no Dockerfile, no compose file, no chart, and no CI jobs for them. `scripts/deploy.sh` runs a 3-node cluster natively.
 - [x] **C FFI crate** (`spine-ffi`): `cdylib`/`staticlib` with 15 exported functions today (this item originally listed 16 including `search` and `morph`, both since removed) — connect, disconnect, navigate, get_ur, get_raw_html, execute_hls, ping, get_capabilities, store/query_knowledge, parse_html, compile_hls, version, free_string; C header in `include/spine.h`; thread-local error handling
 - [x] **Go bindings** (`spine-go`): cgo-based Go package with `Client` type, `UnifiedRepresentation`/`SpineBinary`/`ExecutionResult` structs, offline `ParseHTML`/`CompileHLS`/`Version` functions, 6 Go tests, README with usage examples
 - [x] 579 tests passing (+18 FFI tests), 0 failures, 0 Clippy warnings
 
 ### Phase 26 — Autonomous Agent Runtime ✅
+
+> **Status, 2026-12-07:** All four items are in `research/spine-agentic` and are not built by default.
 
 - [x] **Persistent agent lifecycle** (`research/spine-agentic/src/lifecycle.rs`): AgentState machine (Spawning→Running→Suspended→Migrating→Stopped→Terminated→Failed), LifecycleManager with DashMap storage, AgentCheckpoint with SHA-256 checksums, migration flow (begin→accept→complete), configurable capacity limits
 - [x] **WASM capability sandboxing** (`research/spine-agentic/src/sandbox.rs`): 16 WasmCapability variants, SandboxPolicy with untrusted/trusted presets, URL allow/block with glob matching, SandboxInstance with resource tracking, SandboxRegistry for policy management
@@ -336,12 +384,16 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 27: Swarm Intelligence v2 ✅
 
+> **Status, 2026-12-07:** Swarm items are in `research/spine-agentic` and `research/spine-cluster`; not built by default, not reviewed.
+
 - [x] Emergent coordination protocols (stigmergy, pheromone-inspired signaling)
 - [x] Collective decision-making with Byzantine fault tolerance
 - [x] Adaptive swarm topology (auto-partition, merge, hierarchical clustering)
 - [x] Cross-swarm federation with trust boundary enforcement
 
 ### Phase 28: Observability & Debugging ✔
+
+> **Status, 2026-12-07:** Research code (`research/spine-agentic`).
 
 - [x] Distributed tracing across mesh hops (OpenTelemetry integration)
 - [x] Agent replay debugger (deterministic re-execution from trace logs)
@@ -350,12 +402,16 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 29: Performance & Hardening ✔
 
+> **Status, 2026-12-07:** `spine-nostd` and the chaos framework are in `research/`. The io_uring backend returns explicit unsupported errors (`SECURITY_AUDIT.md`).
+
 - [x] `#![no_std]` core for embedded/WASM targets (spine-nostd crate: Q8.8 fixed-point, FNV hashing, frame codec)
 - [x] io_uring transport backend (Linux kernel bypass at scale, UringBackend with batched I/O)
 - [x] Formal verification of mesh routing invariants (TLA+ spec: TTL monotonicity, deduplication, no-loop, convergence)
 - [x] Chaos engineering framework (FaultInjector, ChaosScenario, CampaignRunner with 10 fault types)
 
 ### Phase 30: Embedded Runtime ✔
+
+> **Status, 2026-12-07:** `spine-embedded` is in `research/`, and the plan keeps it on its own 0.2.x line.
 
 - [x] `spine-embedded` crate: minimal agent runtime for ARM Cortex-M, ESP32, RISC-V
 - [x] `EmbeddedAgent` with fixed-size inbox/outbox `MessageRing` (no heap)
@@ -365,6 +421,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 - [x] 24 tests passing, all stack-allocated, zero dependencies beyond `spine-nostd`
 
 ### Phase 31: Browser Extension ✔
+
+> **Status, 2026-12-07:** `extension/` is built by no CI job and talks to a port that nothing listens on (`THREAT_MODEL.md`, Not covered).
 
 - [x] Chrome/Firefox WebExtension (Manifest V3) in `extension/`
 - [x] Background service worker with WebSocket connection to local SPINE node
@@ -381,16 +439,22 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 33: End-to-End Integration Testing
 
+> **Status, 2026-12-07:** The test file named here still exists, but the wire it first exercised was replaced by spine-wire v1 on 2026-11-21; what it covers now was not re-read for this note.
+
 - [x] **13 E2E tests** (`src/spine-protocol/tests/e2e_protocol.rs`): TCP request/response, ping/pong, concurrent sessions (10x5), encrypted roundtrip, encrypted multi-message, chameleon send path, morph mid-session, nostd frame header, embedded message compat, latent vector compat, rapid reconnect, stress 100 messages, all BrowserCommand variants
 - [x] Real TCP transport (`TcpListener::bind("127.0.0.1:0")`) with random port allocation
 - [x] Cross-crate interop: spine-protocol + spine-nostd + spine-embedded
 
 ### Phase 34: Performance Regression Suite
 
+> **Status, 2026-12-07:** The benchmark targets that exercise the Chameleon AEAD path are research; benchmark history is not tracked in CI.
+
 - [x] **Criterion benchmarks** (`src/spine-protocol/benches/hot_path_bench.rs`): Protocol serde, ping/pong roundtrip, encrypted roundtrip, chameleon AEAD, latent vector serialization (8/64/256/1024 dimensions)
 - [x] **Benchmark scripts**: `scripts/bench.ps1` (PowerShell), `scripts/bench.sh` (Bash) with baseline save/compare modes
 
 ### Phase 35: Real-World Agent Demos
+
+> **Status, 2026-12-07:** `offline_demo.rs` and `research_swarm.rs` need the `research` feature of `spine-agent`.
 
 - [x] **Offline demo** (`src/spine-agent/examples/offline_demo.rs`): 6 capabilities (parser, compiler, protocol, chameleon, fixed-point, embedded agent) with no server required
 - [x] **Research swarm** (`src/spine-agent/examples/research_swarm.rs`): Multi-agent collaborative web research with knowledge aggregation
@@ -398,6 +462,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 - [x] 816 tests passing across 28 crates, 0 failures, 0 Clippy warnings
 
 ### Phase 36: Complete Agent Discoverability Ontology
+
+> **Status, 2026-12-07:** The vocabulary is in `research/spine-agentic`.
 
 - [x] **ontology_vocab module** (`research/spine-agentic/src/ontology_vocab.rs`): 230+ hierarchical terms across 16 categories
 - [x] **Capability taxonomy**: 9 top-level domains (web, NLP, data, compute, security, communication, knowledge, swarm, specialized) with 150+ leaf terms
@@ -422,6 +488,8 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 - [x] 915 tests passing across 28 crates, 0 failures, 0 Clippy warnings
 
 ### Phase 38: The Namespace — `spine://`, Resolution, and the Link Graph
+
+> **Status, 2026-12-07:** Phases 38 to 48 are stack code (`spine-name`, `spine-mesh`, `spine-session`; some crate paths below predate the split). They are specified in `docs/spec/02-names.md`. Discovery has no admission cost and no caller-side ranking yet, and the handshake has had no external review.
 
 The layer that turns the stack into a *web*. Until this phase SPINE could carry,
 represent, secure, and consume content, but a resource could only be named by
@@ -774,7 +842,9 @@ derivation everyone was looking at.
 
 ---
 
-## Workspace (30 crates)
+## Workspace (historical list of 30 crates)
+
+Current layout: 20 crates in the root workspace and 15 in `research/` (`COMPLETION_PLAN.md`, Stage 4). In this table the research workspace holds `spine-kernel`, `spine-agentic`, `spine-cluster`, `spine-neural`, `spine-crypto`, `spine-human`, `spine-browser`, `spine-recursive`, `spine-knowledge`, `spine-gpu` and `spine-k8s`. `spine-mesh`, `spine-session`, `spine-cbor`, `spine-authority`, `spine-grpc` and `spine-web` are root-workspace crates that this table predates.
 
 | Crate             | Purpose                                                         |
 | ----------------- | --------------------------------------------------------------- |
