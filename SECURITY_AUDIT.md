@@ -26,7 +26,7 @@ The last recorded results are in the verification log, not from a run for this d
 | 2026-11-21 to 2026-11-23, `fd1b31a` onward | `deny` passed on every later commit read. The `audit` job failed intermittently when posting its check result to the GitHub API ("Not Found") after reporting no vulnerabilities; cause unidentified. |
 | 2026-11-23, `fce11b1` | CI `release_gate.py` runs the same `cargo deny` checks as CI, including for `research/`; the MSRV job uses `--locked`. |
 
-Open: the 14 unmaintained warnings are accepted and not enumerated here (the list in the earlier version named crates that have since been removed, for example `tabled`); `rustls-pemfile = "2"` (`Cargo.toml:101`) and `bincode = "1.3"` (`spine-transport/Cargo.toml:90`, a dev-dependency block) were tracked as deprecated in the earlier version; whether either is still flagged was not checked. Dependencies of `research/` have their own `Cargo.lock`.
+Open: the 14 unmaintained warnings are accepted and not enumerated here (the list in the earlier version named crates that have since been removed, for example `tabled`); `rustls-pemfile` is no longer a dependency and is in neither lockfile (`7848d60`, `3485d92` in the completion plan's log); `bincode = "1.3"` (`src/spine-transport/Cargo.toml:90`, a dev-dependency, and `research/spine-protocol-research/Cargo.toml:20`) is still locked at 1.3.3 (`Cargo.lock`), unmaintained (RUSTSEC-2025-0141) and kept as one of the two ignores in `deny.toml` (`docs/DEPENDENCY_EXCEPTIONS.md`). Dependencies of `research/` have their own `Cargo.lock`.
 
 ## 2. Cryptographic surface
 
