@@ -2,9 +2,8 @@
 
 ## Prerequisites
 
-- **Rust 1.89+** (install via [rustup](https://rustup.rs/))
-- **OpenSSL** (for TLS features)
-- **pkg-config** (Linux/macOS)
+- **Rust 1.89+** (install via [rustup](https://rustup.rs/)); CI's `msrv` job checks 1.89.0
+- **protoc**, the protobuf compiler (CI installs it before building)
 
 ## From Source
 

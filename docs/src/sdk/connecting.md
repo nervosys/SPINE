@@ -58,6 +58,8 @@ let mut client = AgentClient::connect_with_retry(
 the same over TLS. `AgentClient::over(stream)` runs the handshake on a stream you
 already hold.
 
+A node in `[authority] mode = "required"` refuses every command that carries no grant chain. `AgentClient::with_credentials(credentials)` (`spine_agent::authority::Credentials`) sends each command as an `AUTH_REQUEST`; without credentials the methods fail with the code `authority_required`.
+
 A client is anonymous unless you ask otherwise.
 `AgentClient::connect_with_identity(addr, &signing_key)` (and `over_with_identity`
 for a stream) also sends an `IDENTIFY` with an Ed25519 key right after the
@@ -87,6 +89,7 @@ All methods are async and return `anyhow::Result`.
 | `execute_hls(script)` | `WasmExecutionResult` | `execute_binary` (compiles locally) |
 | `store_knowledge(key, value, tags)` | `()` | `store_knowledge` |
 | `query_knowledge(query, tags, limit)` | `Vec<Value>` | `query_knowledge` |
+| `delete_knowledge(key)` | `u64` (entries removed) | `delete_knowledge` |
 | `get_binary_capabilities()` | `Vec<String>` | `get_binary_capabilities` |
 | `capabilities()` | `CapabilityAdvertisement` | `capability_query` |
 | `call_tool(name, args)` | `ToolOutcome` | `tool_call` |
@@ -101,7 +104,7 @@ All methods are async and return `anyhow::Result`.
 | `ping()` | `u64` (round trip, ms) | `PING` frame |
 
 `spine_agent::resources` adds `publish_resource(record, content_type, data)`,
-`read_resource(record)` and `fetch_resource(name)`, which verify signed records and
+`delete_resource(...)`, `read_resource(record)` and `fetch_resource(name)`, which verify signed records and
 content hashes end to end (`publish_resource` and `read_resource` are the
 `publish_resource` and `read_resource` wire commands). The public `conn` field is
 the underlying `Connection<S>` for direct frame access.

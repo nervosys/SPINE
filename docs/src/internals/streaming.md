@@ -4,7 +4,7 @@
 
 It is a library with its own message types; it is not the native wire's streaming.
 spine-wire v1 reserves frame types `STREAM_START`, `STREAM_TOKEN`, `STREAM_END` and
-`STREAM_CANCEL` (0x20 to 0x23), but no command streams yet: every one of the 19
+`STREAM_CANCEL` (0x20 to 0x23), but no command streams yet: every one of the 21
 commands is a single `REQUEST` and a single `RESPONSE`. Its `LatentVector` and
 `LatentBatch` stream items carry embeddings as data and are not an encryption or
 encoding layer.

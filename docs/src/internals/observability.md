@@ -46,4 +46,4 @@ Automated detection of operational anomalies:
 
 ## Grafana Dashboard
 
-A pre-built Grafana dashboard (`deploy/grafana/spine-dashboard.json`) with 12 panels covers all SPINE metrics. Prometheus scrape config is at `deploy/prometheus/prometheus.yml`.
+A Grafana dashboard (`deploy/grafana/spine-dashboard.json`) has 10 panels under four rows (Overview, Command Latency, Transport, Errors). Several panels query `spine_transport_*` series that are defined in the `spine-transport` crate's metrics module; the families the daemon's `/metrics` is documented to export are listed in `docs/NATIVE_OPERATIONS.md`, "Metrics and readiness reference", and those series are not among them. Prometheus scrape config is at `deploy/prometheus/prometheus.yml` (daemon on port 9090, gateway on 9091).

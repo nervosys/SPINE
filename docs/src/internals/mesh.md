@@ -7,11 +7,10 @@ SPINE agents can form peer-to-peer mesh networks for decentralized communication
 The mesh networking layer provides:
 
 - **Ed25519 signing identity**: Cryptographic agent identity with fingerprinting
-- **Peer-to-peer connections**: Direct TCP, WebSocket and QUIC connections between agents, plaintext or with the encrypted `spine-session` handshake (ML-KEM-768 and Ed25519, AES-256-GCM frames; custom cryptography without external review)
+- **Peer-to-peer connections**: Direct TCP, WebSocket and QUIC transports exist in the crate, plaintext or with the encrypted `spine-session` handshake (ML-KEM-768 and Ed25519, AES-256-GCM frames; the handshake is not independently reviewed). The daemon uses only the TCP transport (`spine_mesh::mesh_tcp`)
 - **Name records**: Signed name records and their lookup RPC (`spine-name`, `naming_mesh`)
-- **Multi-hop routing**: Shortest-path message forwarding with TTL
-- **Gossip protocol**: Peer announcement propagation for network discovery
-- **Message deduplication**: Ring buffer preventing routing loops
+- **Routing and gossip helpers**: a route table, TTL and hop fields, and gossip generation and processing on `MeshNode`; no transport entry point calls them (see the note under Routing)
+- **Message deduplication**: a ring buffer type for loop suppression
 
 ## Core Types
 
@@ -28,7 +27,7 @@ The mesh networking layer provides:
 
 > Only the name-resolution and application payloads are dispatched by any transport. `MeshNode` still has the routing table, TTL and gossip helpers, but no entry point forwards envelopes or handles gossip, and `MeshNode::process_envelope` (which verified signatures only for senders already in a trust map and let unknown senders through) was removed.
 
-Messages are routed via shortest-path selection from the routing table. Routes are learned from incoming messages and gossip announcements. Stale routes are pruned periodically.
+`MeshNode` holds a routing table (`next_hop`, `prune_stale`) that can be filled from gossip announcements, but, per the note above, no transport forwards envelopes through it.
 
 ```text
 Agent A → MeshNode → [hop] → MeshNode → Agent B
@@ -38,7 +37,7 @@ Agent A → MeshNode → [hop] → MeshNode → Agent B
 
 ## Gossip Discovery
 
-Nodes periodically broadcast `PeerAnnouncement` messages containing their identity, capabilities, and known peers. Announcements propagate through the network with max-hop limits, allowing new nodes to discover the full topology.
+`MeshNode::generate_gossip` builds `PeerAnnouncement` values and `MeshNode::process_gossip` consumes them. No transport sends or receives them: the daemon finds peers through the name protocol (seeds, `namespace.seed_keys`, referrals), not through this gossip.
 
 ## Identity Pinning and QUIC
 

@@ -8,9 +8,6 @@ stream) and its own `FrameCodec` (12-byte header, a different format). It is not
 spine-wire v1 codec: that is `spine_protocol::frame` (15-byte header). The transport
 crate adds no encryption to the native path; TLS does that.
 
-Figures below were measured on earlier builds, before the native wire became
-spine-wire v1 (2026-11-21), and have not been re-measured.
-
 ```rust
 use spine_transport::{TransportPlugin, MetricsPlugin, RateLimiterPlugin};
 ```
@@ -41,7 +38,6 @@ pub trait TransportPlugin: Send + Sync + fmt::Debug {
 ## BBR Congestion Control
 
 Bottleneck Bandwidth and RTT-based congestion control:
-- Pacing decision: 335 ps
 - Bandwidth estimation without packet loss
 - RTT-based delivery rate measurement
 

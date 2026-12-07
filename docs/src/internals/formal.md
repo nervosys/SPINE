@@ -12,7 +12,7 @@ SPINE keeps several formal models and audit documents under `formal/`. Most of t
 - Morphology abstraction for latent-space transformations
 - Decoy message generation
 
-Verified with TLC model checker (`ChameleonProtocol_MC.tla` configuration).
+The model-checking configuration is `ChameleonProtocol_MC.tla`. `HANDOFF.md` records that the models under `formal/` are written and that no execution record exists for them as proofs.
 
 ## Tamarin Prover — Key Exchange (research design)
 

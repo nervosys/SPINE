@@ -32,6 +32,8 @@ for an optional field, a non-deterministic encoding) is `invalid_request`.
 | `mesh_call` | `peer_id`, `peer_key` (byte string, 32 bytes), `payload` |
 | `tool_call` | `name`, `args`, `trace` (optional) |
 | `capability_query` | `selector` |
+| `delete_resource` | `hash`, `owner`, `nonce` (16 bytes), `proof` (64 bytes), all byte strings |
+| `delete_knowledge` | `key` |
 
 A `RESPONSE` body is a single-entry map: `{ok: result}` on success or
 `{err: {code, message[, details]}}` on failure. The result's shape depends on
@@ -74,6 +76,7 @@ Clients branch on `code`; `message` is for people. The complete table with the r
 | `resource_not_found` | `read_resource`: this origin holds no blob for the hash |
 | `invalid_seed` | a crawl seed is not a valid name |
 | `invalid_args`, `unsupported_tool`, `parse_error` | a `tool_call` failed (the tool name is checked first, so an unknown tool reports `unsupported_tool` whatever its args); `parse_error` is also what `get_ur` reports for a loaded page that does not parse |
+| `authority_required`, `authority_not_enabled`, `authority_step_1` to `authority_step_11` | the `[authority]` modes of the daemon (see [Security](./security.md)): `authority_required` answers a plain `REQUEST` in mode `required`; `authority_not_enabled` answers an `AUTH_REQUEST` in mode `off`; `authority_step_N` is the verification step that refused an `AUTH_REQUEST` in mode `required` |
 | `outbound_*` | the daemon's outbound HTTP policy refused or failed a fetch: `disabled`, `address_denied`, `scheme_denied`, `credentials_denied`, `fragment_denied`, `redirect_denied`, `encoding_denied`, `response_limit`, `busy`, `timeout`, `invalid_url`, `invalid_host`, `invalid_port`, `dns_failed`, `client_failed`, `request_failed`, `body_failed`, `invalid_utf8`, `url_limit`, `dns_limit`, `http_status` (the status is in `details.status`) |
 
 The SDK returns an error as `NativeError::Remote { code, message, details }`
@@ -94,7 +97,7 @@ frame has a fixed 15-byte header, all integers big-endian:
   maximum (16 MiB; 64 KiB before the handshake completes)
 - **Ver**: `1`
 - **Type**: `HELLO`, `HELLO_ACK`, `CLOSE`, `PING`, `PONG`, `IDENTIFY`, `REQUEST`,
-  `RESPONSE`, `STREAM_*` and `EXT`
+  `RESPONSE`, `AUTH_REQUEST` (`0x12`), `RECEIPT` (`0x13`), `STREAM_*` and `EXT`
 - **Flags**: bit 0 means the body is zstd compressed; other bits must be zero
 - **Request id**: correlates a `RESPONSE` with its `REQUEST`; a `PING` and its
   `PONG` share one

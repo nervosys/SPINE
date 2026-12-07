@@ -10,7 +10,7 @@ crates that are not built with the root workspace and are not on the native wire
 
 | Crate           | Type   | Description                                                                  |
 | --------------- | ------ | ---------------------------------------------------------------------------- |
-| `spine-cli`     | Binary | CLI tool (`spine` command): mcp, task, name, init, connect, query, deploy, benchmark, status, cert |
+| `spine-cli`     | Binary | CLI tool (`spine` command): mcp, task, name, init, connect, query, deploy, benchmark, status, cert, authority |
 | `spine-gateway` | Binary | OpenAPI REST gateway with Swagger UI                                         |
 | `spine-grpc`    | Library | gRPC/protobuf bridge exposing tool calls, capabilities and streaming         |
 | `spine-web`     | Library | Umbrella facade; re-exports the component crates behind Cargo features       |
@@ -46,6 +46,8 @@ crates that are not built with the root workspace and are not on the native wire
 | `spine-cache`     | Library | Tiered caching (L1 LRU, L2 file-backed, L3 remote trait)                |
 
 ### Bindings
+
+Only `spine-ffi` is one of the 20 workspace members. `spine-go`, `spine-python` and `spine-js` are not: the root `Cargo.toml` excludes the last two, and `spine-go` is a Go module.
 
 | Crate          | Type    | Description                                                              |
 | -------------- | ------- | ------------------------------------------------------------------------ |

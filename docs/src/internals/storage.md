@@ -37,8 +37,9 @@ let config: Option<MyConfig> = typed.get("key1")?;
 
 ## PersistentKnowledge
 
-Adapter integrating `StorageBackend` with `spine-knowledge` (research,
-`research/spine-knowledge`; `spine-storage` itself is in the root workspace):
+Adapter integrating `StorageBackend` with `spine-knowledge`. It is defined in
+`research/spine-knowledge` (a research crate), not in `spine-storage`, which is in the
+root workspace and is a dependency of `spine-core` (its authority ledger uses `StorageBackend`). Its namespaces:
 
 - Episodes stored in `"episodes"` namespace
 - Concepts in `"concepts"` namespace  

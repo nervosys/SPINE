@@ -10,7 +10,7 @@ cargo run -p spine-cli -- deploy
 cargo run -p spine-core
 ```
 
-The server listens on `127.0.0.1:8080` by default.
+The server listens on `127.0.0.1:8080` by default. With the default `[authority] mode = "off"` any client that can reach that port has full control of the node, which is why the default bind is loopback.
 
 ## 2. Connect an Agent
 
@@ -48,8 +48,8 @@ async fn main() -> anyhow::Result<()> {
     println!("Elements: {}", ur.elements.len());
 
     // Execute HLS script
-    let result = client.execute_hls("let x = 42 * 2; x").await?;
-    println!("Computed: {:?}", result);
+    let result = client.execute_hls("let x = 42 * 2\nreturn x").await?;
+    println!("Computed: {}", result.value);
 
     // Measure latency
     let ms = client.ping().await?;

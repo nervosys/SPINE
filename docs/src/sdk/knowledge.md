@@ -24,8 +24,13 @@ let results = client.query_knowledge(
 ).await?;
 ```
 
-The knowledge base is per session on the daemon. There is no delete command in
-the core set; entries go when the session expires.
+### Delete
+
+```rust
+let removed = client.delete_knowledge("rust-homepage").await?;
+```
+
+`delete_knowledge` removes the entries of one key in this connection's session and returns how many it removed. The knowledge base is per session on the daemon; remaining entries go when the session expires. A session holds at most 1,024 entries of at most 64 KiB each; a store past a limit is refused with `knowledge_capacity` or `knowledge_entry_too_large`.
 
 ## Memory Subsystems (research)
 

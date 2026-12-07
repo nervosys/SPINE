@@ -1,6 +1,6 @@
 # CLI Commands
 
-The `spine` CLI provides project management, interactive connections, and operations. The default server address is `127.0.0.1:8080`. `--verbose` is a global flag.
+The `spine` CLI provides project management, interactive connections, and operations. The default server address is `127.0.0.1:8080`. `--verbose` is a global flag. So are `--auth-chain`, `--auth-key` and `--auth-node-key` (or the environment variables `SPINE_CHAIN`, `SPINE_KEY`, `SPINE_NODE_KEY`): with all three, every command that connects to a node is sent as an `AUTH_REQUEST`, which a node in `[authority] mode = "required"` needs (see [`spine authority`](#spine-authority-action)).
 
 | Command | Purpose |
 | --- | --- |
@@ -14,6 +14,7 @@ The `spine` CLI provides project management, interactive connections, and operat
 | `spine benchmark` | Performance benchmarks |
 | `spine status` | Check server health |
 | `spine cert` | Development certificates |
+| `spine authority` | Issue, delegate, inspect and revoke grants |
 
 There are no `morph`, `stats` or `search` commands; the protocol morphing,
 statistics and search commands they used no longer exist.
@@ -27,7 +28,7 @@ spine init my-agent
 spine init my-agent --name my-agent --tls    # With TLS configuration
 ```
 
-`--examples` (on by default) includes example agent code.
+`--examples` (on by default) includes example agent code. With `--tls` the generated `spine.toml` enables TLS and mutual TLS and keeps `server.host = "127.0.0.1"`: it does not bind a remote address. To accept remote clients, change the host yourself (see `spine deploy`).
 
 ## `spine connect [addr]`
 
@@ -64,7 +65,8 @@ spine query navigate https://example.com -a 127.0.0.1:8080 -f json
 spine query store my-key '{"a": 1}' -t tag1,tag2
 spine query knowledge "programming languages" -t language -l 10
 spine query html https://example.com
-spine query exec "let x = 42; x"
+spine query delete-knowledge my-key
+spine query exec program.hls
 spine query ping -n 5
 ```
 
@@ -74,6 +76,7 @@ spine query ping -n 5
 | `store <key> <json>` | `-t` tags (comma-separated), `-a` |
 | `knowledge <query>` | `-t` tags, `-l` limit (default 10), `-a` |
 | `html <url>` | `-a` |
+| `delete-knowledge <key>` | `-a` |
 | `exec <script or file>` | `-a` |
 | `ping` | `-a`, `-n` count (default 5) |
 
@@ -90,7 +93,10 @@ spine deploy -c custom.toml -p 9000 --host 0.0.0.0
 at startup unless the configuration enables mutual TLS (`tls.mutual_tls = true`,
 with TLS and a client CA) or sets `server.allow_unauthenticated_remote = true`,
 which states that the network itself is trusted. Leave `--host` off, or use
-`127.0.0.1`, for a node that only this machine reaches.
+`127.0.0.1`, for a node that only this machine reaches. A daemon built with the
+`research` feature also refuses a non-loopback host unless
+`server.allow_unauthenticated_remote = true`, because mutual TLS does not
+cover its unauthenticated cluster listener.
 
 ## `spine benchmark [addr]`
 
@@ -120,8 +126,8 @@ spine cert info certs/ca.crt   # Show a PEM certificate
 
 Actions: `status`, `create`, `revoke <record>`, `rotate`, `retire`,
 `verify <log>`, `resolve <name>`, `providers <capability>`,
-`publish <record>`, `renew <record>`, `upload <record> <resource>` and
-`fetch <name> --output <file>`. Run `spine name --help` for each action's
+`publish <record>`, `renew <record>`, `upload <record> <resource>`,
+`delete-resource <record> --key <key>` and `fetch <name> --output <file>`. Run `spine name --help` for each action's
 options.
 
 A record's `--ttl` is at most 604800 seconds (7 days); `create` and `renew`
@@ -199,3 +205,17 @@ Ed25519 key). Actions: `capabilities`, `submit <spec file>`, `status <id>`,
 
 Serves the core's read-only tools over MCP stdio, connecting to the daemon with
 `--addr`, and `--tls`, `--ca`, `--domain`, `--client-cert`, `--client-key` for TLS.
+
+## `spine authority <action>`
+
+Layer-3 authority tooling, run where the keys are. Actions: `keygen --out
+<file> [--public-out <file>]`, `pubkey --signing-key <key>`, `issue-root
+--node-key-file <file> --out <chain>` (with grant options such as `--to`,
+`--areas`, `--actions`, `--effect`, `--calls`, `--ttl-secs`), `delegate
+--chain-file <chain> --signing-key <key> --out <chain>`, `inspect <chain>`,
+`revoke --signing-key <key> --chain-file <chain> --out <file>` and
+`reset-floor --config <spine.toml> --yes-the-node-is-stopped`. Run `spine
+authority --help` for every option. The modes of the node and what `required`
+demands at start are described in
+[Configuration](../getting-started/configuration.md#authority) and in
+`docs/NATIVE_OPERATIONS.md`.

@@ -18,6 +18,21 @@ that reject malformed input, and closed command and error sets.
 The daemon applies an outbound fetch policy to `navigate` (the `outbound_*`
 error codes), a per-IP connection limit, and a `HELLO` timeout.
 
+## Authority (layer 3)
+
+The daemon's `[authority] mode` is `off` (the default), `audit` or `required`.
+With `off`, any client that can connect has operator-level access to all 21
+commands. `audit` checks an `AUTH_REQUEST` and logs and counts the verdict but
+runs the command whatever the verdict. `required` refuses a command that carries
+no accepted grant chain, and the node refuses to start in `required` when it
+cannot honour it (see [Configuration](../getting-started/configuration.md#authority)).
+`required` should not yet be relied on: `HELLO_ACK` is unsigned, there is no
+channel binding between a grant and the transport, and an invocation's `cost`
+and `bytes` are declared by the invoker. The mesh name protocol and the metrics
+listener are not mediated. The gateway can hold credentials of its own, opt-in
+(`SPINE_GATEWAY_AUTH_CHAIN`, `SPINE_GATEWAY_AUTH_KEY`,
+`SPINE_GATEWAY_AUTH_NODE_KEY`; see [REST Endpoints](../gateway/rest.md)).
+
 ## Mesh Path
 
 Node-to-node mesh traffic is a different protocol. `spine-session` performs a
