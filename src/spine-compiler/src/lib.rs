@@ -615,7 +615,7 @@ impl Compiler {
             statements: &[HlsStatement],
             direct: bool,
             nested: &mut HashSet<String>,
-            used: &mut Vec<String>,
+            used: &mut Vec<(String, String)>,
         ) {
             for stmt in statements {
                 match stmt {
@@ -642,7 +642,7 @@ impl Compiler {
                         children, events, ..
                     } => {
                         for event in events {
-                            used.push(event.handler.clone());
+                            used.push((event.event_type.clone(), event.handler.clone()));
                         }
                         walk(children, false, nested, used);
                     }
@@ -661,7 +661,12 @@ impl Compiler {
                 _ => None,
             })
             .collect();
-        for handler in &used {
+        for (event, handler) in &used {
+            if handler == "render" {
+                return Err(format!(
+                    "'render' cannot be an event handler (on {event} render); the backend runs render itself"
+                ));
+            }
             if nested.contains(handler) {
                 return Err(format!(
                     "event handler '{handler}' is a nested function; a handler must be defined at the top level"
@@ -6360,6 +6365,18 @@ for i in [9] {
             Instruction::Push(serde_json::Value::String("b".to_string()))
         );
         assert!(!binary.exported_functions.contains_key("on:a"));
+    }
+
+    #[test]
+    fn test_render_cannot_be_an_event_handler() {
+        let source = "fn render() {\n  element B {\n    on click render\n  }\n}";
+        let msg = Compiler::compile(source)
+            .expect_err("render as a handler")
+            .to_string();
+        assert!(
+            msg.contains("'render' cannot be an event handler") && msg.contains("click"),
+            "got: {msg}"
+        );
     }
 
     #[test]

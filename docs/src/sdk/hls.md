@@ -351,7 +351,9 @@ block or another function) that takes zero or one parameter. The definition may
 come after the element. An unknown handler, a nested function, or a handler
 with two or more parameters is a compile error naming the handler. The
 parameter, if any, is the event payload; it has no type unless annotated. Two
-`on` lines for the same event on one element: the later one wins.
+`on` lines for the same event on one element: the later one wins. `render`
+cannot be a handler (`'render' cannot be an event handler`, naming the event):
+the backend runs it after the handler anyway.
 
 What it compiles to:
 
