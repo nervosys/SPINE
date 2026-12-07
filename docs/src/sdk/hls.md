@@ -362,7 +362,8 @@ What it compiles to:
   `exported_functions` under its own name, like every function), and the
   compiler adds an entry for dispatch under `on:NAME` (`on:bump`): a small
   trampoline that takes the payload as its one argument, drops it first if the
-  handler takes none, and calls the handler. The backend only ever calls an
+  handler takes none, calls the handler and pops the handler's return value, so
+  the value stack is balanced when `render` starts. The backend only ever calls an
   `on:NAME` entry, so a handler's parameter count never reaches it and no
   other function or instruction index can be dispatched. The names carry a
   colon, which no function name can.

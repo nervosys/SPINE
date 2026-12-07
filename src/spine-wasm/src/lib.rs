@@ -4554,6 +4554,7 @@ mod tests {
             instructions.push(Instruction::Pop);
         }
         instructions.push(Instruction::CallTarget(body));
+        instructions.push(Instruction::Pop);
         instructions.push(Instruction::Return);
         let render = instructions.len();
         instructions.extend([

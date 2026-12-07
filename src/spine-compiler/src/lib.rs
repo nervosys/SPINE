@@ -505,10 +505,11 @@ impl Compiler {
         // `on:NAME`. The backend pushes the event payload and calls the
         // trampoline, whatever the handler's parameter count: a handler with
         // a parameter finds the payload where a caller leaves an argument; a
-        // handler with none has it dropped first. The trampoline leaves the
-        // handler's one return value for the backend to discard. It is
-        // reached only by that call, so (as for a function) a `Jump` goes
-        // over it.
+        // handler with none has it dropped first. The handler's one return
+        // value is popped after the call, so the trampoline's `Return` leaves
+        // the value stack as it found it (minus the payload) and `render`
+        // starts from a balanced stack. It is reached only by that call, so
+        // (as for a function) a `Jump` goes over it.
         let mut handlers: Vec<String> = std::mem::take(&mut ctx.handlers).into_iter().collect();
         handlers.sort();
         for name in handlers {
@@ -524,6 +525,7 @@ impl Compiler {
                 ctx.instructions.push(Instruction::Pop);
             }
             ctx.instructions.push(Instruction::CallTarget(target));
+            ctx.instructions.push(Instruction::Pop);
             ctx.instructions.push(Instruction::Return);
             let end_idx = ctx.instructions.len();
             ctx.instructions[jump_over_idx] = Instruction::Jump(end_idx);
@@ -6296,7 +6298,9 @@ for i in [9] {
         // stack, the handler takes it.
         let entry = binary.exported_functions["on:bump"];
         assert_eq!(binary.instructions[entry], Instruction::CallTarget(body));
-        assert_eq!(binary.instructions[entry + 1], Instruction::Return);
+        // The handler's return value is dropped before the trampoline returns.
+        assert_eq!(binary.instructions[entry + 1], Instruction::Pop);
+        assert_eq!(binary.instructions[entry + 2], Instruction::Return);
     }
 
     #[test]
@@ -6310,7 +6314,8 @@ for i in [9] {
             binary.instructions[entry + 1],
             Instruction::CallTarget(body)
         );
-        assert_eq!(binary.instructions[entry + 2], Instruction::Return);
+        assert_eq!(binary.instructions[entry + 2], Instruction::Pop);
+        assert_eq!(binary.instructions[entry + 3], Instruction::Return);
     }
 
     #[test]
