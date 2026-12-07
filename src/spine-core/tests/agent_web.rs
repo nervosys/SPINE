@@ -232,6 +232,16 @@ async fn execute_binary_is_confined() {
                 .unwrap();
             assert!(theirs.is_empty(), "another session saw the program's entry");
         }
+
+        // The client reads the daemon's reply to a compiled program: the
+        // reply has no `latent_streams`, which once made every `execute_hls`
+        // fail to deserialise. The program's result comes back in `value`.
+        let ran = tokio::time::timeout(step, other.execute_hls("text \"shown\"\nreturn 1 + 2\n"))
+            .await
+            .expect("execute_hls deadline")
+            .expect("the client reads the daemon's reply");
+        assert_eq!(ran.value, serde_json::json!(3.0));
+        assert!(ran.latent_streams.is_empty());
         server.abort();
     })
     .await

@@ -34,7 +34,10 @@ pub struct WasmExecutionResult {
     pub elements: Vec<WasmElement>,
     /// Events emitted
     pub events: Vec<WasmEvent>,
-    /// Latent vectors streamed
+    /// Latent vectors streamed. The daemon's `execute_binary` reply carries
+    /// their count (`latent_streams_count`) and not the vectors, so a result
+    /// read from that reply has none.
+    #[serde(default)]
     pub latent_streams: Vec<Vec<f32>>,
     /// Agentic actions requested
     pub actions: Vec<WasmAction>,
