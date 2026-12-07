@@ -38,7 +38,11 @@ state count = 0
   body, or a `for` variable), and the global otherwise. The scope is the whole
   function body, not a block, so a local shadows a global of the same name from
   the first statement to the last.
-- A local read before it is assigned is null, as an unset global is.
+- A local read before it is assigned is null, as an unset global is. The type
+  checker agrees with this: at the start of a function every local it declares
+  (parameters, `let` and `for` variables, wherever in the body) is declared as
+  unknown (`any`) until its `let` is checked, so a read before a later `let`
+  is typed as the local, not as a global of the same name.
 - There are no closures: a function defined inside another sees only its own
   locals and the globals, not the locals of the function around it.
 
@@ -60,7 +64,45 @@ let neg = -5
 let rest = 7 % 3         // 1
 ```
 
-`/` and `%` give null for a zero divisor. There is no conditional expression.
+`/` and `%` give null for a zero divisor.
+
+A name may start with a keyword (`letter`, `iffy`, `returned`, `format`,
+`trueish`, `false_count`): a keyword is a whole word, so `true` and `false` are
+booleans only when no letter, digit or `_` follows them.
+
+#### Conditional expression
+
+`COND ? A : B` is `A` when `COND` is true and `B` otherwise. It has the lowest
+precedence, so `a || b ? x : y` is `(a || b) ? x : y`, and it is
+right-associative: `a ? 1 : b ? 2 : 3` is `a ? 1 : (b ? 2 : 3)`. A ternary may
+be the middle branch of another (`a ? b ? 1 : 2 : 3`). Whitespace and newlines
+are allowed around `?` and `:`. Put it in parentheses to use it as an operand
+(`s + (i % 2 ? 1 : 10)`).
+
+```
+let size = n > 1 ? "big" : "small"
+let o = {label: on ? "on" : "off", n: 1}   // the `:` of a pair and of a ternary
+element Root {
+    attribute class on ? "active" : "idle"
+}
+fn sign(n) {
+    return n < 0 ? "negative" : n == 0 ? "zero" : "positive"
+}
+```
+
+- Only the chosen branch is evaluated: the code is `cond; JumpIfNot(else); A;
+  Jump(end); else: B`, as for `if`. A call or a recursive call in the other
+  branch does not run.
+- The condition is true by the same rule as `if` and `while`: not `false`,
+  `null`, `0` or `""`. A constant condition (`true ? 1 : 2`, `0 ? 1 : 2`) is
+  folded at compile time and the other branch is dropped.
+- The type is the common type of the two branches when they agree, and unknown
+  (`any`) when they differ. Every part is type-checked.
+- Each ternary adds a nesting level to the parser's limit while its branches
+  are parsed, so a chain of more than 16 is a parse error; each adds up to
+  three basic blocks to the program's block budget.
+- There is no `if ... else ...` expression: `if` is a statement, and the
+  ternary is the conditional expression.
 
 `+` joins two strings and adds two numbers. A string with a number is a type
 error: convert the number with `str(x)`.
@@ -101,8 +143,18 @@ access  = primary { "." identifier | "[" expr "]" }
 - `[a, b, ...]` is a list of any expressions, not only constants; it is the
   `list` built-in.
 - An object literal is the `object` built-in. A repeated key keeps the last
-  value. A literal has at most 16 pairs (a longer one is a parse error), a
-  list at most 32 items at run time, and both count against the nesting limit.
+  value. A literal has at most 256 pairs (a longer one is a parse error), and
+  both kinds count against the nesting limit.
+- The host takes at most 32 arguments in one built-in call, which is not a
+  limit on a literal: a list of more than 32 items is built in chunks of 32,
+  in source order, and a literal of more than 16 pairs in chunks of 16, and
+  each chunk after the first is joined to the rest by a compiler-internal
+  built-in (`$concat` for two lists, `$merge` for two objects, the later
+  object's keys winning, so a key repeated in a later chunk still keeps the
+  last value). The joined value is still one host value of at most 64 KiB
+  (`MAX_VALUE_BYTES`). A name that starts with `$` is not an identifier, so a
+  program cannot call either; a call to `concat` is any other name, which
+  gives null.
 - `a.b` and `a[i]` are the `get` built-in: `a.b` is `get(a, "b")`. An object
   with a string key gives the value; a list with a non-negative whole number
   in range gives the item; a string with such a number gives the one-character
@@ -164,6 +216,24 @@ while i <= 100 {
 
 `for item in [1, 2, 3] { ... }` is unrolled by the compiler and needs a list
 literal; a `for` over anything else is a compile error.
+
+Unrolling copies the body once per item with every read of the loop variable
+replaced by that item's expression. The loop variable is therefore a fixed
+value in each copy, not a variable:
+
+- The replacement reaches into `if` and `else`, `while`, nested `for`, and
+  element bodies and attributes, and into every expression position. An inner
+  `for` over the same name declares a new variable: inside it the name is the
+  inner one, and an outer item is not put in its place (the inner list itself
+  is still replaced).
+- It does not enter a nested `fn`: there are no closures, so a function
+  defined inside the loop sees the global of that name (or null), not the item.
+- Assigning the loop variable (`i = i + 1`) or declaring it again with `let`
+  inside the loop is a compile error, since it could only write to nothing and
+  later reads would still see the item. Use another variable.
+- An item is an expression and is copied to each read, so an item that is not a
+  constant (`for x in [f(), n + 1] { ... }`) is evaluated at every read of `x`,
+  and sees the variables as they are then.
 
 ### Functions
 

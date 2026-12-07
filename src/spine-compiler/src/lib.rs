@@ -7,7 +7,7 @@ use nom::{
     character::complete::{char as nom_char, digit1, multispace0, multispace1},
     combinator::{map, opt, peek, recognize, value},
     multi::{many0, separated_list0},
-    sequence::preceded,
+    sequence::{preceded, terminated},
     IResult, Parser,
 };
 use spine_protocol::{
@@ -155,7 +155,8 @@ pub const MAX_SOURCE_BYTES: usize = 262_144;
 
 /// Maximum nesting depth the parser accepts. One level is consumed by each of:
 /// a `!` or `-` prefix, a parenthesised expression, a list literal, an object
-/// literal, the index of an `a[i]`, the argument list of a call (including
+/// literal, the index of an `a[i]`, the branches of a `c ? a : b`, the
+/// argument list of a call (including
 /// `reason(...)`), a `list<...>` type, and an `element`/`if`/`fn`/`for`/`while`
 /// block. Exceeding it is a parse failure.
 ///
@@ -184,11 +185,18 @@ pub const MAX_PARSE_NESTING: usize = 16;
 /// See [`MAX_PARSE_NESTING`] for the depth this implies.
 pub const MAX_POSTFIX_LINKS: usize = 16;
 
-/// Maximum number of pairs in one object literal. An object literal compiles
-/// to a host call with two arguments per pair, and the host refuses a call
-/// with more than 32 arguments, so a larger literal is refused at parse time
-/// rather than failing at run time. A longer one is a parse failure.
-pub const MAX_OBJECT_PAIRS: usize = 16;
+/// Most arguments the compiler gives one host built-in call: the host's
+/// `MAX_CALL_ARGS` (`spine-wasm`; a test in `spine-agent` keeps the two equal),
+/// above which it ends the run. A list or object literal with more items is
+/// built in chunks of this many and joined (see `compile_expr`), so it is not
+/// a limit on the literal.
+pub const MAX_HOST_CALL_ARGS: usize = 32;
+
+/// Maximum number of pairs in one object literal. A literal is built in
+/// chunks of `MAX_HOST_CALL_ARGS / 2` pairs, joined by the internal `$merge`
+/// built-in, so this is a bound on the size of the program a literal makes and
+/// not the host's call limit. A longer one is a parse failure.
+pub const MAX_OBJECT_PAIRS: usize = 256;
 
 /// Maximum number of operands in a single operator chain at one precedence
 /// level (`a || b || ...`, `a && b && ...`, `a + b - ...`, `a * b / ...`).
@@ -851,8 +859,21 @@ impl Compiler {
             }
 
             HlsStatement::For { item, list, body } => {
-                // If list is a literal list, we can unroll it
+                // If list is a literal list, we can unroll it. The loop
+                // variable is not a variable of the program: each round the
+                // body is copied with every read of it replaced by that
+                // round's item (through `while`, nested `for`, `if` and
+                // element bodies and every expression, but not into a nested
+                // `fn`). So the body may not assign it or declare it again:
+                // that would be a write to nothing, and a later read would
+                // still see the item.
                 if let HlsExpr::List(items) = list {
+                    if Self::writes_name(body, item) {
+                        return Err(anyhow::anyhow!(
+                            "the loop variable '{}' is assigned or declared again inside its `for`; the loop is unrolled, so it is a fixed value in each round (use another variable)",
+                            item
+                        ));
+                    }
                     for val in items {
                         // Every iteration counts, even when the body is empty.
                         Self::charge_work(ctx)?;
@@ -1000,25 +1021,64 @@ impl Compiler {
             HlsExpr::Call { name, args } => {
                 Self::compile_call(ctx, name, args, false)?;
             }
+            // The host takes at most `MAX_HOST_CALL_ARGS` arguments in one
+            // call, so a longer literal is built in chunks of that many
+            // items, in source order, and each chunk after the first is
+            // joined to what is built so far by the internal built-in
+            // `$concat` (two lists, one list). `$` cannot start an
+            // identifier, so the name cannot be called from source. A
+            // literal that fits is the one `list` call it always was.
             HlsExpr::List(items) => {
-                for item in items {
-                    Self::compile_expr(ctx, item)?;
+                let chunks: Vec<&[HlsExpr]> = if items.len() <= MAX_HOST_CALL_ARGS {
+                    vec![&items[..]]
+                } else {
+                    items.chunks(MAX_HOST_CALL_ARGS).collect()
+                };
+                for (n, chunk) in chunks.into_iter().enumerate() {
+                    for item in chunk {
+                        Self::compile_expr(ctx, item)?;
+                    }
+                    ctx.instructions.push(Instruction::Call {
+                        name: "list".to_string(),
+                        num_args: chunk.len(),
+                    });
+                    if n > 0 {
+                        ctx.instructions.push(Instruction::Call {
+                            name: "$concat".to_string(),
+                            num_args: 2,
+                        });
+                    }
                 }
-                ctx.instructions.push(Instruction::Call {
-                    name: "list".to_string(),
-                    num_args: items.len(),
-                });
             }
+            // An object literal is the same: chunks of
+            // `MAX_HOST_CALL_ARGS / 2` pairs, each an `object` call, joined
+            // by the internal `$merge` (two objects, one object in which the
+            // later object's keys win), so a repeated key keeps the last
+            // value across chunks as it does inside one.
             HlsExpr::Object(props) => {
-                for (key, val) in props {
-                    ctx.instructions
-                        .push(Instruction::Push(serde_json::Value::String(key.clone())));
-                    Self::compile_expr(ctx, val)?;
+                let pairs_per_call = MAX_HOST_CALL_ARGS / 2;
+                let chunks: Vec<&[(String, HlsExpr)]> = if props.len() <= pairs_per_call {
+                    vec![&props[..]]
+                } else {
+                    props.chunks(pairs_per_call).collect()
+                };
+                for (n, chunk) in chunks.into_iter().enumerate() {
+                    for (key, val) in chunk {
+                        ctx.instructions
+                            .push(Instruction::Push(serde_json::Value::String(key.clone())));
+                        Self::compile_expr(ctx, val)?;
+                    }
+                    ctx.instructions.push(Instruction::Call {
+                        name: "object".to_string(),
+                        num_args: chunk.len() * 2,
+                    });
+                    if n > 0 {
+                        ctx.instructions.push(Instruction::Call {
+                            name: "$merge".to_string(),
+                            num_args: 2,
+                        });
+                    }
                 }
-                ctx.instructions.push(Instruction::Call {
-                    name: "object".to_string(),
-                    num_args: props.len() * 2,
-                });
             }
             HlsExpr::Reason(query) => {
                 Self::compile_expr(ctx, query)?;
@@ -1050,11 +1110,29 @@ impl Compiler {
                     num_args: 2,
                 });
             }
-            // The parser never produces this one (nothing in the grammar
-            // parses to it); it used to emit nothing, leaving the value its
-            // parent expects missing from the stack.
-            HlsExpr::Ternary { .. } => {
-                return Err(anyhow::anyhow!("ternary expression is not supported"));
+            // `COND ? A : B` is jumps, as an `if` statement is, so only the
+            // chosen branch runs: `cond; JumpIfNot(else); A; Jump(end);
+            // else: B; end:`. Each branch leaves exactly one value, so the
+            // value stack has one more entry at `end` whichever way it went;
+            // the stack is the host's, so a jump target in the middle of an
+            // expression is no problem for the backend's block splitting. The
+            // condition is true by the host's `is_truthy`, as for `if`.
+            HlsExpr::Ternary {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                Self::compile_expr(ctx, condition)?;
+                let jump_else_idx = ctx.instructions.len();
+                ctx.instructions.push(Instruction::JumpIfNot(0)); // Placeholder
+                Self::compile_expr(ctx, then_expr)?;
+                let jump_end_idx = ctx.instructions.len();
+                ctx.instructions.push(Instruction::Jump(0)); // Placeholder
+                let else_start = ctx.instructions.len();
+                Self::compile_expr(ctx, else_expr)?;
+                let end_idx = ctx.instructions.len();
+                ctx.instructions[jump_else_idx] = Instruction::JumpIfNot(else_start);
+                ctx.instructions[jump_end_idx] = Instruction::Jump(end_idx);
             }
         }
         Ok(())
@@ -1393,8 +1471,48 @@ impl Compiler {
                 Self::infer_expr_type(ctx, index)?;
                 Ok(HlsType::Any)
             }
-            HlsExpr::Ternary { then_expr, .. } => Self::infer_expr_type(ctx, then_expr),
+            // Every part is checked. The type is the branches' when they
+            // agree and unknown (`Any`) when they do not: which one runs is
+            // only known at run time.
+            HlsExpr::Ternary {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                Self::infer_expr_type(ctx, condition)?;
+                let then_type = Self::infer_expr_type(ctx, then_expr)?;
+                let else_type = Self::infer_expr_type(ctx, else_expr)?;
+                if then_type == else_type {
+                    Ok(then_type)
+                } else {
+                    Ok(HlsType::Any)
+                }
+            }
             HlsExpr::Reason(expr) => Self::infer_expr_type(ctx, expr),
+        }
+    }
+
+    /// Declare the locals of a function in its type-checking context, as code
+    /// generation will see them: the scope is the whole body (see
+    /// [`Compiler::collect_locals`]), so a name the function declares with
+    /// `let` or `for` later is already its local when an earlier statement
+    /// reads it, and shadows a global of that name. Every local starts as
+    /// `Any` (it may be anything until its `let` is checked, which gives it its
+    /// type); a parameter has its declared type from the start.
+    fn declare_locals(
+        fn_ctx: &mut CompilerContext,
+        params: &[(String, HlsType)],
+        body: &[HlsStatement],
+    ) {
+        for local in Self::collect_locals(params, body) {
+            fn_ctx
+                .variables
+                .insert(local, (HlsType::Any, HlsValue::Null));
+        }
+        for (p_name, p_type) in params {
+            fn_ctx
+                .variables
+                .insert(p_name.clone(), (p_type.clone(), HlsValue::Null));
         }
     }
 
@@ -1478,11 +1596,7 @@ impl Compiler {
                     functions: ctx.functions.clone(),
                     ..Default::default()
                 };
-                for (p_name, p_type) in params {
-                    fn_ctx
-                        .variables
-                        .insert(p_name.clone(), (p_type.clone(), HlsValue::Null));
-                }
+                Self::declare_locals(&mut fn_ctx, params, body);
 
                 let r_type = return_type.clone().unwrap_or(HlsType::Any);
                 ctx.functions.insert(
@@ -1680,11 +1794,7 @@ impl Compiler {
                     functions: ctx.functions.clone(),
                     ..Default::default()
                 };
-                for (p_name, p_type) in params {
-                    fn_ctx
-                        .variables
-                        .insert(p_name.clone(), (p_type.clone(), HlsValue::Null));
-                }
+                Self::declare_locals(&mut fn_ctx, params, body);
                 let r_type = return_type.clone().unwrap_or(HlsType::Any);
 
                 // Check return type consistency
@@ -2100,14 +2210,49 @@ impl Compiler {
         }
     }
 
+    /// True when `body` assigns `name` or declares it with `let`, in any
+    /// block of it (`if`, `while`, element bodies and handlers, and a nested
+    /// `for` unless that `for` has `name` as its own variable, which shadows
+    /// the outer one) but not in a nested `fn`, which has its own scope.
+    fn writes_name(body: &[HlsStatement], name: &str) -> bool {
+        body.iter().any(|stmt| match stmt {
+            HlsStatement::Assign { name: n, .. } | HlsStatement::Let { name: n, .. } => n == name,
+            HlsStatement::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                Self::writes_name(then_branch, name)
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|b| Self::writes_name(b, name))
+            }
+            HlsStatement::While { body, .. } => Self::writes_name(body, name),
+            HlsStatement::For { item, body, .. } => item != name && Self::writes_name(body, name),
+            HlsStatement::Element {
+                children, events, ..
+            } => {
+                Self::writes_name(children, name)
+                    || events.iter().any(|e| Self::writes_name(&e.handler, name))
+            }
+            _ => false,
+        })
+    }
+
     /// True when a call statement to a function with this `body` must stay a
     /// call: the body has a `return` or a nested function definition, declares
-    /// a local (any `let` or `for`), or assigns one of its `params`.
+    /// a local (any `let` or `for`), assigns one of its `params`, or has a
+    /// `while`. Inlining puts each argument expression in place of every use
+    /// of its parameter, so a use inside a loop would evaluate the argument
+    /// once per round (and see what the loop changed), where a call evaluates
+    /// it once, before the body runs. Substitution does reach into a `while`
+    /// (it must, for a `for` variable), so the loop is what stops the inlining.
     fn blocks_inlining(body: &[HlsStatement], params: &[(String, HlsType)]) -> bool {
         let is_param = |name: &String| params.iter().any(|(p, _)| p == name);
         body.iter().any(|stmt| match stmt {
             HlsStatement::Return(_) | HlsStatement::FnDef { .. } => true,
             HlsStatement::Let { .. } | HlsStatement::For { .. } => true,
+            HlsStatement::While { .. } => true,
             HlsStatement::Assign { name, .. } => is_param(name),
             HlsStatement::If {
                 then_branch,
@@ -2119,7 +2264,6 @@ impl Compiler {
                         .as_ref()
                         .is_some_and(|b| Self::blocks_inlining(b, params))
             }
-            HlsStatement::While { body, .. } => Self::blocks_inlining(body, params),
             HlsStatement::Element {
                 children, events, ..
             } => {
@@ -2275,10 +2419,21 @@ impl Compiler {
                 then_expr,
                 else_expr,
             } => {
+                // A constant condition picks its branch now, by the host's
+                // truthiness (false, 0 and "" are false; see `is_truthy`),
+                // and the other branch is dropped unevaluated, as at run time.
                 let cond = Self::optimize_expr(*condition, functions, st);
                 match cond {
                     HlsExpr::BoolLit(true) => Self::optimize_expr(*then_expr, functions, st),
                     HlsExpr::BoolLit(false) => Self::optimize_expr(*else_expr, functions, st),
+                    HlsExpr::NumberLit(n) if n != 0.0 => {
+                        Self::optimize_expr(*then_expr, functions, st)
+                    }
+                    HlsExpr::NumberLit(_) => Self::optimize_expr(*else_expr, functions, st),
+                    HlsExpr::StringLit(s) if !s.is_empty() => {
+                        Self::optimize_expr(*then_expr, functions, st)
+                    }
+                    HlsExpr::StringLit(_) => Self::optimize_expr(*else_expr, functions, st),
                     _ => HlsExpr::Ternary {
                         condition: Box::new(cond),
                         then_expr: Box::new(Self::optimize_expr(*then_expr, functions, st)),
@@ -2392,6 +2547,39 @@ impl Compiler {
                 expr.map(|e| Self::substitute_params_expr(e, param_map)),
             )],
             HlsStatement::Capability(name) => vec![HlsStatement::Capability(name)],
+            HlsStatement::State {
+                name,
+                initial,
+                type_annotation,
+            } => vec![HlsStatement::State {
+                name,
+                initial: Self::substitute_params_expr(initial, param_map),
+                type_annotation,
+            }],
+            HlsStatement::While { condition, body } => vec![HlsStatement::While {
+                condition: Self::substitute_params_expr(condition, param_map),
+                body: Self::substitute_params_internal(body, param_map),
+            }],
+            // The list is outside the inner loop, so it is substituted with
+            // the whole map. The body is not: an inner `for` over the same
+            // name declares a new variable, so inside it the name is the
+            // inner one (which that loop's own unrolling substitutes) and an
+            // outer value must not replace it.
+            HlsStatement::For { item, list, body } => {
+                let list = Self::substitute_params_expr(list, param_map);
+                let body = if param_map.contains_key(&item) {
+                    let mut inner = param_map.clone();
+                    inner.remove(&item);
+                    Self::substitute_params_internal(body, &inner)
+                } else {
+                    Self::substitute_params_internal(body, param_map)
+                };
+                vec![HlsStatement::For { item, list, body }]
+            }
+            // A nested `fn` is not entered: it has no closure over the
+            // enclosing function's variables (a loop variable included), so
+            // its body is left as written.
+            HlsStatement::FnDef { .. } => vec![stmt],
             HlsStatement::Element {
                 tag,
                 attributes,
@@ -2790,6 +2978,8 @@ fn parse_search_stmt(input: &str) -> IResult<&str, HlsStatement> {
 fn parse_return_stmt(input: &str) -> IResult<&str, HlsStatement> {
     let (input, _) = multispace0(input)?;
     let (input, _) = tag("return").parse(input)?;
+    // `return` as a whole word: `returned` is not `return` and a leftover `ed`.
+    let (input, _) = word_boundary(input)?;
     let (input, expr) = opt(preceded(keyword_gap, parse_expr)).parse(input)?;
     Ok((input, HlsStatement::Return(expr)))
 }
@@ -3181,8 +3371,43 @@ fn parse_comment(input: &str) -> IResult<&str, HlsStatement> {
 }
 
 // Expression parser
+
+/// An expression: the conditional `COND ? A : B` at the lowest precedence, or
+/// the `||` level below it.
+///
+/// ```text
+/// expr = or_expr [ "?" expr ":" expr ]
+/// ```
+///
+/// It is right-associative (`a ? b : c ? d : e` is `a ? b : (c ? d : e)`) and
+/// both branches are whole expressions, so a ternary may be the middle of
+/// another. Whitespace and newlines are allowed around `?` and `:`; no
+/// statement starts with either, so nothing after a complete expression is
+/// taken for them by mistake. The `:` of an object literal pair
+/// (`{a: c ? 1 : 2}`) follows the key before the value is parsed, so the two
+/// never meet. A ternary takes one nesting level while its branches are
+/// parsed, so a chain of them is bounded by [`MAX_PARSE_NESTING`].
 fn parse_expr(input: &str) -> IResult<&str, HlsExpr> {
-    parse_or_expr(input)
+    let (input, condition) = parse_or_expr(input)?;
+    let (after_space, _) = multispace0(input)?;
+    let Some(rest) = after_space.strip_prefix('?') else {
+        return Ok((input, condition));
+    };
+    let _guard = DepthGuard::enter(rest)?;
+    let (rest, _) = multispace0(rest)?;
+    let (rest, then_expr) = parse_expr(rest)?;
+    let (rest, _) = multispace0(rest)?;
+    let (rest, _) = nom_char(':').parse(rest)?;
+    let (rest, _) = multispace0(rest)?;
+    let (rest, else_expr) = parse_expr(rest)?;
+    Ok((
+        rest,
+        HlsExpr::Ternary {
+            condition: Box::new(condition),
+            then_expr: Box::new(then_expr),
+            else_expr: Box::new(else_expr),
+        },
+    ))
 }
 
 /// Parse a left-associative chain `operand (op operand)*` iteratively. At
@@ -3543,11 +3768,34 @@ fn parse_number_expr(input: &str) -> IResult<&str, HlsExpr> {
     Ok((input, HlsExpr::NumberLit(num)))
 }
 
+/// Whether `c` can be part of an identifier (see [`parse_identifier`]).
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Succeeds, consuming nothing, when the next character is not part of an
+/// identifier: the end of a keyword, as opposed to the start of a longer name
+/// (`true` against `trueish`).
+fn word_boundary(input: &str) -> IResult<&str, ()> {
+    match input.chars().next() {
+        Some(c) if is_word_char(c) => Err(nom::Err::Error(nom::error::Error::new(
+            input,
+            nom::error::ErrorKind::Tag,
+        ))),
+        _ => Ok((input, ())),
+    }
+}
+
+/// `true` or `false` as a whole word: `trueish` and `false_count` are
+/// identifiers, not a boolean followed by leftover text.
 fn parse_bool_expr(input: &str) -> IResult<&str, HlsExpr> {
-    alt((
-        value(HlsExpr::BoolLit(true), tag("true")),
-        value(HlsExpr::BoolLit(false), tag("false")),
-    ))
+    terminated(
+        alt((
+            value(HlsExpr::BoolLit(true), tag("true")),
+            value(HlsExpr::BoolLit(false), tag("false")),
+        )),
+        word_boundary,
+    )
     .parse(input)
 }
 
@@ -3863,28 +4111,25 @@ mod tests {
     }
 
     #[test]
-    fn test_expressions_the_parser_cannot_make_are_refused() {
-        let lit = || Box::new(HlsExpr::NumberLit(1.0));
+    fn test_a_ternary_built_by_hand_compiles_to_jumps() {
+        let lit = |n: f64| Box::new(HlsExpr::NumberLit(n));
         let expr = HlsExpr::Ternary {
-            condition: Box::new(HlsExpr::BoolLit(true)),
-            then_expr: lit(),
-            else_expr: lit(),
+            condition: Box::new(HlsExpr::Var("c".to_string())),
+            then_expr: lit(1.0),
+            else_expr: lit(2.0),
         };
         let mut ctx = CompilerContext::default();
-        let err = Compiler::compile_expr(&mut ctx, &expr).expect_err("refused");
-        assert_eq!(err.to_string(), "ternary expression is not supported");
-        // Wherever it sits, it is refused too.
-        let mut ctx = CompilerContext::default();
-        let stmt = HlsStatement::Let {
-            name: "v".to_string(),
-            value: HlsExpr::BinOp {
-                left: lit(),
-                op: ProtocolBinOp::Add,
-                right: Box::new(expr),
-            },
-            type_annotation: None,
-        };
-        assert!(Compiler::compile_statement(&mut ctx, &stmt).is_err());
+        Compiler::compile_expr(&mut ctx, &expr).expect("compiles");
+        assert_eq!(
+            ctx.instructions,
+            vec![
+                Instruction::Load("c".to_string()),
+                Instruction::JumpIfNot(4),
+                Instruction::Push(serde_json::json!(1.0)),
+                Instruction::Jump(5),
+                Instruction::Push(serde_json::json!(2.0)),
+            ]
+        );
     }
 
     /// The expression of `let v = SRC`.
@@ -5211,5 +5456,505 @@ mod tests {
         assert!(Compiler::compile("fn f(p) {\n  let q = p + \"x\"\n}").is_ok());
         assert!(Compiler::compile("fn f(p) {\n  let q = p + 1\n}").is_ok());
         assert!(Compiler::compile("fn f(p, r) {\n  let q = p + r\n}").is_ok());
+    }
+
+    // ---- keyword-prefixed identifiers ----------------------------------------
+
+    /// `true` and `false` are words: a name that starts with one is a name.
+    /// Each used to be read as the boolean followed by leftover text.
+    #[test]
+    fn test_a_name_that_starts_with_true_or_false_is_a_variable() {
+        for name in [
+            "trueish",
+            "false_count",
+            "true1",
+            "falsey",
+            "true_",
+            "falsehood",
+        ] {
+            let source = format!("let {name} = 5\nlet y = {name}");
+            let binary = Compiler::compile(&source).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                binary.instructions,
+                vec![
+                    Instruction::Push(serde_json::json!(5.0)),
+                    Instruction::Store(name.to_string()),
+                    Instruction::Load(name.to_string()),
+                    Instruction::Store("y".to_string()),
+                ],
+                "{name}"
+            );
+        }
+        // The booleans themselves are still booleans, before a delimiter too.
+        let binary = Compiler::compile("let a = true\nlet b = (false)\nlet c = [true]").unwrap();
+        assert!(binary
+            .instructions
+            .contains(&Instruction::Push(serde_json::Value::Bool(true))));
+        assert!(binary
+            .instructions
+            .contains(&Instruction::Push(serde_json::Value::Bool(false))));
+        // `trueish` is a name even where an operator follows.
+        assert!(Compiler::compile("let trueish = 1\nlet z = trueish + 1").is_ok());
+    }
+
+    /// Every other keyword needs a gap (whitespace, or `(` for `return` and
+    /// the statement keywords) after it, or is only matched where the parser
+    /// has first tried an assignment or a call to a longer name, so a name
+    /// that starts with one is a name. `return` also checks the word end.
+    #[test]
+    fn test_a_name_that_starts_with_a_keyword_is_a_variable() {
+        for source in [
+            "let letter = 1\nletter = letter + 1",
+            "let iffy = 1\niffy = 2",
+            "let returned = 1\nreturned = 2",
+            "let inner = 1\ninner = 2",
+            "let forest = 1\nforest = 2",
+            "let whiled = 1\nwhiled = 2",
+            "let fnord = 1\nfnord = 2",
+            "let statement = 1\nstatement = 2",
+            "let elementary = 1\nelementary = 2",
+            "let texture = 1\ntexture = 2\nelement Root {\n  text texture\n}",
+            "let navigated = 1\nnavigated = 2",
+            "let searching = 1\nsearching = 2",
+            "let attributes = 1\nattributes = 2",
+            "let capabilities = 1\ncapabilities = 2",
+            "let nullable = 1\nnullable = 2",
+            "let elsewhere = 1\nif elsewhere == 1 {\n  elsewhere = 2\n}\nelsewhere = 3",
+            "let else_count = 1\nif else_count == 1 {\n  else_count = 2\n}\nelse_count = 3",
+            "fn format(a) {\n  let t = a\n  return t\n}\nformat(1)",
+            "fn iffy(a) {\n  let t = a\n  return t\n}\niffy(1)",
+            "fn returned(a) {\n  let t = a\n  return t\n}\nreturned(1)",
+            "fn texture(a) {\n  let t = a\n  return t\n}\ntexture(1)",
+        ] {
+            assert!(Compiler::compile(source).is_ok(), "{source}");
+        }
+        // `format(1)` is a call to the user function, not a `for`.
+        let binary =
+            Compiler::compile("fn format(a) {\n  let t = a\n  return t\n}\nformat(1)").unwrap();
+        assert!(binary
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::CallTarget(_))));
+        // The keywords still work with their gap.
+        assert!(Compiler::compile("let x = 1\nreturn(x)").is_ok());
+        assert!(Compiler::compile("return").is_ok());
+    }
+
+    // ---- list and object literals over the host's argument cap ----------------
+
+    fn host_calls(binary: &SpineBinary) -> Vec<(String, usize)> {
+        binary
+            .instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::Call { name, num_args } => Some((name.clone(), *num_args)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn list_source(n: usize) -> String {
+        let items: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        format!("let xs = [{}]", items.join(", "))
+    }
+
+    #[test]
+    fn test_a_list_that_fits_one_call_is_one_call() {
+        for n in [0, 1, MAX_HOST_CALL_ARGS] {
+            let binary = Compiler::compile(&list_source(n)).unwrap();
+            assert_eq!(host_calls(&binary), vec![("list".to_string(), n)], "{n}");
+        }
+    }
+
+    #[test]
+    fn test_a_longer_list_is_built_in_chunks_and_joined() {
+        let call = |name: &str, n: usize| (name.to_string(), n);
+        let binary = Compiler::compile(&list_source(MAX_HOST_CALL_ARGS + 1)).unwrap();
+        assert_eq!(
+            host_calls(&binary),
+            vec![call("list", 32), call("list", 1), call("$concat", 2)]
+        );
+        let binary = Compiler::compile(&list_source(70)).unwrap();
+        assert_eq!(
+            host_calls(&binary),
+            vec![
+                call("list", 32),
+                call("list", 32),
+                call("$concat", 2),
+                call("list", 6),
+                call("$concat", 2),
+            ]
+        );
+        // The items keep their order: the pushes are 0, 1, 2, ... 69.
+        let pushed: Vec<f64> = binary
+            .instructions
+            .iter()
+            .filter_map(|i| match i {
+                Instruction::Push(v) => v.as_f64(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pushed, (0..70).map(f64::from).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_a_larger_object_is_built_in_chunks_and_merged() {
+        let call = |name: &str, n: usize| (name.to_string(), n);
+        let object = |n: usize| {
+            let pairs: Vec<String> = (0..n).map(|i| format!("k{i}: {i}")).collect();
+            format!("let o = {{{}}}", pairs.join(", "))
+        };
+        let binary = Compiler::compile(&object(16)).unwrap();
+        assert_eq!(host_calls(&binary), vec![call("object", 32)]);
+        let binary = Compiler::compile(&object(40)).unwrap();
+        assert_eq!(
+            host_calls(&binary),
+            vec![
+                call("object", 32),
+                call("object", 32),
+                call("$merge", 2),
+                call("object", 16),
+                call("$merge", 2),
+            ]
+        );
+        assert!(Compiler::compile(&object(MAX_OBJECT_PAIRS)).is_ok());
+        assert_eq!(MAX_OBJECT_PAIRS, 256);
+    }
+
+    #[test]
+    fn test_the_chunk_joiners_cannot_be_named_in_a_program() {
+        assert!(parse_source("let x = $concat([1], [2])").is_err());
+        assert!(parse_source("$merge({}, {})").is_err());
+    }
+
+    // ---- the loop variable of a unrolled `for` --------------------------------
+
+    fn loads(binary: &SpineBinary, name: &str) -> usize {
+        binary
+            .instructions
+            .iter()
+            .filter(|i| matches!(i, Instruction::Load(n) | Instruction::LoadLocal(n) if n == name))
+            .count()
+    }
+
+    fn pushes(binary: &SpineBinary, n: f64) -> usize {
+        binary
+            .instructions
+            .iter()
+            .filter(|i| matches!(i, Instruction::Push(v) if v.as_f64() == Some(n)))
+            .count()
+    }
+
+    #[test]
+    fn test_the_loop_variable_is_substituted_inside_a_while() {
+        let binary =
+            Compiler::compile("let c = false\nfor i in [7, 8] {\n  while c {\n    text i\n  }\n}")
+                .unwrap();
+        assert_eq!(loads(&binary, "i"), 0);
+        assert_eq!(pushes(&binary, 7.0), 1);
+        assert_eq!(pushes(&binary, 8.0), 1);
+    }
+
+    #[test]
+    fn test_the_loop_variable_is_substituted_inside_a_nested_for() {
+        let binary =
+            Compiler::compile("for i in [3, 4] {\n  for j in [5] {\n    text i\n  }\n}").unwrap();
+        assert_eq!(loads(&binary, "i"), 0);
+        assert_eq!(pushes(&binary, 3.0), 1);
+        assert_eq!(pushes(&binary, 4.0), 1);
+        // The inner list is substituted too.
+        let binary =
+            Compiler::compile("for i in [3] {\n  for j in [i] {\n    text j\n  }\n}").unwrap();
+        assert_eq!(loads(&binary, "i"), 0);
+        assert_eq!(loads(&binary, "j"), 0);
+        assert_eq!(pushes(&binary, 3.0), 1);
+    }
+
+    /// An inner `for` over the same name declares a new variable: inside it
+    /// the name is the inner one, not the outer item.
+    #[test]
+    fn test_an_inner_for_with_the_same_name_shadows_the_outer_one() {
+        let binary =
+            Compiler::compile("for i in [1] {\n  for i in [5] {\n    text i\n  }\n}").unwrap();
+        assert_eq!(pushes(&binary, 5.0), 1);
+        assert_eq!(pushes(&binary, 1.0), 0);
+    }
+
+    #[test]
+    fn test_the_loop_variable_is_substituted_in_if_and_element_bodies() {
+        let source = "let c = true
+for i in [9] {
+  if c {
+    text i
+  } else {
+    element e {
+      attribute n i
+      text i
+    }
+  }
+}";
+        let binary = Compiler::compile(source).unwrap();
+        assert_eq!(loads(&binary, "i"), 0);
+        assert_eq!(pushes(&binary, 9.0), 3);
+    }
+
+    /// A nested function does not see the loop variable (no closures): its
+    /// body is left as written, so the name there is a global, not the item.
+    #[test]
+    fn test_a_nested_function_is_not_given_the_loop_variable() {
+        let binary = Compiler::compile("for i in [1] {\n  fn g() {\n    return i\n  }\n}").unwrap();
+        assert_eq!(loads(&binary, "i"), 1);
+    }
+
+    #[test]
+    fn test_assigning_or_redeclaring_the_loop_variable_is_refused() {
+        for source in [
+            "for i in [1, 2] {\n  i = i + 1\n}",
+            "for i in [1, 2] {\n  let i = 5\n}",
+            "let c = false\nfor i in [1] {\n  while c {\n    i = 2\n  }\n}",
+            "let c = false\nfor i in [1] {\n  if c {\n    let i = 2\n  }\n}",
+            "for i in [1] {\n  for j in [2] {\n    i = 3\n  }\n}",
+            "fn f() {\n  for i in [1] {\n    i = 2\n  }\n}",
+        ] {
+            let err = Compiler::compile(source).expect_err(source);
+            assert!(
+                err.to_string().contains("loop variable 'i'"),
+                "{source}: {err}"
+            );
+        }
+        // Writing another variable, or a same-named one in a nested function
+        // (its own scope), is fine.
+        assert!(Compiler::compile("let t = 0\nfor i in [1, 2] {\n  t = t + i\n}").is_ok());
+        assert!(Compiler::compile("for i in [1] {\n  fn g() {\n    i = 2\n  }\n}").is_ok());
+    }
+
+    #[test]
+    fn test_a_function_with_a_while_is_not_inlined() {
+        let binary =
+            Compiler::compile("let c = false\nfn f(n) {\n  while c {\n    text n\n  }\n}\nf(5)")
+                .unwrap();
+        assert!(binary
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::CallTarget(_))));
+        // Nothing else of the old behaviour changes: a small body is inlined.
+        let binary = Compiler::compile("fn g(n) {\n  text n\n}\ng(5)").unwrap();
+        assert!(!binary
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::CallTarget(_))));
+    }
+
+    // ---- the type checker and locals -----------------------------------------
+
+    /// A read of a name the function declares later is its local, as code
+    /// generation sees it, so it is not typed against the global.
+    #[test]
+    fn test_a_read_before_a_later_let_is_typed_as_the_local() {
+        // `x` is a number globally, but here it is the local declared below.
+        let source = "let x = 1\nfn f() {\n  let s: string = x\n  let x = \"hi\"\n  return x\n}";
+        assert!(Compiler::compile(source).is_ok());
+        assert!(Compiler::type_check(source).is_ok());
+        // Assigning a local before its `let` is accepted for the same reason.
+        let source = "fn f() {\n  y = 1\n  let y = 2\n}";
+        assert!(Compiler::compile(source).is_ok());
+        assert!(Compiler::type_check(source).is_ok());
+        // After its `let`, the local has its own type again.
+        let source = "let x = 1\nfn f() {\n  let x = \"hi\"\n  let n: number = x\n}";
+        assert!(Compiler::compile(source).is_err());
+    }
+
+    #[test]
+    fn test_globals_and_parameters_keep_their_types_in_a_function() {
+        // No local of that name: the global's type is used.
+        let source = "let x = 1\nfn f() {\n  let s: string = x\n}";
+        assert!(Compiler::compile(source).is_err());
+        assert!(Compiler::type_check(source).is_err());
+        // A parameter has its declared type from the first statement.
+        let source = "fn f(p: number) {\n  let s: string = p\n}";
+        assert!(Compiler::compile(source).is_err());
+        // A `for` variable of the function is a local too.
+        assert!(Compiler::compile(
+            "let i = 1\nfn f() {\n  let s: string = i\n  for i in [1] {\n    text i\n  }\n}"
+        )
+        .is_ok());
+    }
+
+    // ---- the conditional expression ------------------------------------------
+
+    #[test]
+    fn test_a_ternary_parses_at_the_lowest_precedence_and_to_the_right() {
+        match parse_let_value("a || b ? 1 : 2") {
+            HlsExpr::Ternary { condition, .. } => {
+                assert!(matches!(
+                    *condition,
+                    HlsExpr::BinOp {
+                        op: ProtocolBinOp::Or,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("{other:?}"),
+        }
+        // `a ? 1 : b ? 2 : 3` is `a ? 1 : (b ? 2 : 3)`.
+        match parse_let_value("a ? 1 : b ? 2 : 3") {
+            HlsExpr::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                assert!(matches!(*then_expr, HlsExpr::NumberLit(_)));
+                assert!(matches!(*else_expr, HlsExpr::Ternary { .. }));
+            }
+            other => panic!("{other:?}"),
+        }
+        // A ternary may be the middle branch of another.
+        match parse_let_value("a ? b ? 1 : 2 : 3") {
+            HlsExpr::Ternary { then_expr, .. } => {
+                assert!(matches!(*then_expr, HlsExpr::Ternary { .. }));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Arithmetic and comparison bind tighter.
+        match parse_let_value("a + 1 > 2 ? 1 + 1 : 2 * 3") {
+            HlsExpr::Ternary {
+                condition,
+                then_expr,
+                else_expr,
+            } => {
+                assert!(matches!(*condition, HlsExpr::BinOp { .. }));
+                assert!(matches!(*then_expr, HlsExpr::BinOp { .. }));
+                assert!(matches!(*else_expr, HlsExpr::BinOp { .. }));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Whitespace and newlines around `?` and `:`.
+        assert!(matches!(
+            parse_let_value("a\n  ? 1\n  : 2"),
+            HlsExpr::Ternary { .. }
+        ));
+    }
+
+    #[test]
+    fn test_a_ternary_does_not_collide_with_object_literals() {
+        match parse_let_value("{a: c ? 1 : 2, b: 3}") {
+            HlsExpr::Object(pairs) => {
+                assert_eq!(pairs.len(), 2);
+                assert!(matches!(pairs[0].1, HlsExpr::Ternary { .. }));
+                assert!(matches!(pairs[1].1, HlsExpr::NumberLit(_)));
+            }
+            other => panic!("{other:?}"),
+        }
+        // An object as a branch, and as the whole value of a pair.
+        assert!(matches!(
+            parse_let_value("c ? {a: 1} : {b: 2}"),
+            HlsExpr::Ternary { .. }
+        ));
+        assert!(matches!(
+            parse_let_value("{a: c ? {x: 1} : {y: 2}}"),
+            HlsExpr::Object(_)
+        ));
+        // And with a type annotation, which also uses `:`.
+        assert!(parse_source("let n: number = c ? 1 : 2").is_ok());
+    }
+
+    #[test]
+    fn test_a_ternary_needs_both_branches() {
+        for source in [
+            "let v = c ? 1",
+            "let v = c ? 1 :",
+            "let v = c ? : 2",
+            "let v = c ?",
+        ] {
+            assert!(parse_source(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn test_a_chain_of_ternaries_is_bounded_by_the_nesting_limit() {
+        let chain = |n: usize| format!("let v = {}1", "c ? 1 : ".repeat(n));
+        assert!(parse_source(&chain(10)).is_ok());
+        let err = parse_source(&chain(100)).expect_err("too deep");
+        assert!(err.contains("exceeds limit"), "{err}");
+    }
+
+    #[test]
+    fn test_a_ternary_compiles_to_jumps_and_runs_only_one_branch() {
+        let binary = Compiler::compile("let c = true\nlet x = c ? 1 : 2").unwrap();
+        assert_eq!(
+            binary.instructions,
+            vec![
+                Instruction::Push(serde_json::Value::Bool(true)),
+                Instruction::Store("c".to_string()),
+                Instruction::Load("c".to_string()),
+                Instruction::JumpIfNot(6),
+                Instruction::Push(serde_json::json!(1.0)),
+                Instruction::Jump(7),
+                Instruction::Push(serde_json::json!(2.0)),
+                Instruction::Store("x".to_string()),
+            ]
+        );
+        // Nested in the else branch.
+        let binary = Compiler::compile("let c = true\nlet x = c ? 1 : c ? 2 : 3").unwrap();
+        let jumps = binary
+            .instructions
+            .iter()
+            .filter(|i| matches!(i, Instruction::JumpIfNot(_)))
+            .count();
+        assert_eq!(jumps, 2);
+    }
+
+    #[test]
+    fn test_a_ternary_with_a_constant_condition_is_folded() {
+        let only = |source: &str, n: f64| {
+            let binary = Compiler::compile(source).unwrap();
+            assert_eq!(
+                binary.instructions,
+                vec![
+                    Instruction::Push(serde_json::json!(n)),
+                    Instruction::Store("x".to_string()),
+                ],
+                "{source}"
+            );
+        };
+        only("let x = true ? 1 : 2", 1.0);
+        only("let x = false ? 1 : 2", 2.0);
+        only("let x = 5 ? 1 : 2", 1.0);
+        only("let x = 0 ? 1 : 2", 2.0);
+        only("let x = \"a\" ? 1 : 2", 1.0);
+        only("let x = \"\" ? 1 : 2", 2.0);
+        only("let x = 1 < 2 ? 1 : 2", 1.0);
+    }
+
+    #[test]
+    fn test_ternary_types() {
+        // The same type on both branches is that type.
+        assert!(Compiler::compile("let c = true\nlet a: number = c ? 1 : 2").is_ok());
+        assert!(Compiler::compile("let c = true\nlet a: string = c ? 1 : 2").is_err());
+        // Different types are unknown, which any annotation accepts.
+        assert!(Compiler::compile("let c = true\nlet a: string = c ? 1 : \"x\"").is_ok());
+        assert!(Compiler::compile("let c = true\nlet a: number = c ? 1 : \"x\"").is_ok());
+        // Every part is checked: an undefined name in a branch is an error.
+        assert!(Compiler::compile("let c = true\nlet a = c ? 1 : nope").is_err());
+        assert!(Compiler::compile("let c = true\nlet a = c ? nope : 1").is_err());
+        assert!(Compiler::compile("let a = nope ? 1 : 2").is_err());
+        // `+` of a string and a number inside a branch is still refused.
+        assert!(Compiler::compile("let c = true\nlet a = c ? \"a\" + 1 : 2").is_err());
+    }
+
+    #[test]
+    fn test_the_parameter_of_a_function_is_substituted_in_a_ternary() {
+        // Inlined, the argument replaces the parameter in every position (the
+        // definition itself keeps its own `LoadLocal`s, so count the pushes).
+        let binary = Compiler::compile(
+            "let c = true\nfn pick(a, b) { return c ? a : b }\nlet r = pick(1, 2)",
+        )
+        .unwrap();
+        assert_eq!(pushes(&binary, 1.0), 1);
+        assert_eq!(pushes(&binary, 2.0), 1);
+        assert!(!binary
+            .instructions
+            .iter()
+            .any(|i| matches!(i, Instruction::CallTarget(_))));
     }
 }

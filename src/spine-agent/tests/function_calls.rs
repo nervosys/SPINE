@@ -597,15 +597,9 @@ fn a_for_over_a_list_that_is_not_a_literal_does_not_compile() {
 }
 
 #[test]
-fn the_ternary_and_assignment_to_an_access_do_not_parse() {
-    // The grammar has no syntax for a ternary, so it never reaches the
-    // compiler (which also refuses it if built by hand: a unit test there).
+fn assignment_to_an_access_does_not_parse() {
     // Values are immutable: an access cannot be assigned to.
-    for source in [
-        "let x = true ? 1 : 2",
-        "let o = {a: 1}\no.a = 2",
-        "let xs = [1]\nxs[0] = 2",
-    ] {
+    for source in ["let o = {a: 1}\no.a = 2", "let xs = [1]\nxs[0] = 2"] {
         compile_error(source);
     }
 }
@@ -777,9 +771,14 @@ fn an_object_literal_of_the_most_pairs_runs_and_one_more_does_not_compile() {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let setup = format!("let o = {{{}}}", pairs(16));
-    assert_eq!(numbers(&show(&setup, "o.k15")), [15.0]);
-    let msg = compile_error(&format!("let o = {{{}}}", pairs(17)));
+    let most = spine_compiler::MAX_OBJECT_PAIRS;
+    let setup = format!("let o = {{{}}}", pairs(most));
+    assert_eq!(
+        numbers(&show(&setup, &format!("o.k{}", most - 1))),
+        [(most - 1) as f64]
+    );
+    assert_eq!(numbers(&show(&setup, "o.k0")), [0.0]);
+    let msg = compile_error(&format!("let o = {{{}}}", pairs(most + 1)));
     assert!(msg.contains("exceeds limit"), "{msg}");
 }
 
@@ -891,4 +890,395 @@ fn a_sum_of_two_untyped_parameters_is_a_string_when_they_are() {
     // `join` has a `return`, so it is a real call and not inlined.
     let result = run("fn join(a, b) {\n  let t = a\n  return t + b\n}\nstate s = join(\"x\", \"y\") + \"z\"\nfn render() {\n  element Root {\n    text s\n  }\n}\n");
     assert_eq!(texts(&result), ["xyz"]);
+}
+
+// ---- keyword-prefixed identifiers ---------------------------------------------
+
+#[test]
+fn a_variable_may_start_with_true_or_false() {
+    let setup = "let trueish = 5\nlet false_count = 6\nstate falsey = 7";
+    assert_eq!(numbers(&show(setup, "trueish")), [5.0]);
+    assert_eq!(numbers(&show(setup, "false_count")), [6.0]);
+    assert_eq!(numbers(&show(setup, "falsey")), [7.0]);
+    assert_eq!(numbers(&show(setup, "trueish + false_count")), [11.0]);
+    // As a local of a function, and next to the real booleans.
+    let setup = "fn f() {\n  let true_value = 3\n  return true_value\n}\nlet r = f()";
+    assert_eq!(numbers(&show(setup, "r")), [3.0]);
+    assert_eq!(texts(&show("", "str(true)")), ["true"]);
+    assert_eq!(texts(&show("", "str(false)")), ["false"]);
+}
+
+#[test]
+fn a_variable_may_start_with_any_keyword() {
+    let setup = "let letter = 1
+letter = letter + 1
+let iffy = 2
+let returned = 3
+let inner = 4
+let forest = 5
+let texture = 6
+let elsewhere = 7
+if elsewhere == 7 {
+  elsewhere = 8
+}
+elsewhere = elsewhere + 1";
+    assert_eq!(
+        numbers(&show(
+            setup,
+            "letter + iffy + returned + inner + forest + texture"
+        )),
+        [22.0]
+    );
+    assert_eq!(numbers(&show(setup, "elsewhere")), [9.0]);
+}
+
+// ---- list and object literals over the host's argument cap ---------------------
+
+/// `n` items that are not constants, so nothing can fold them into one value.
+fn list_items(n: usize) -> String {
+    (0..n)
+        .map(|i| format!("k + {i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[test]
+fn the_compiler_and_the_host_agree_on_the_argument_cap() {
+    assert_eq!(
+        spine_wasm::MAX_CALL_ARGS,
+        spine_compiler::MAX_HOST_CALL_ARGS
+    );
+}
+
+#[test]
+fn a_list_literal_longer_than_the_host_argument_cap_runs() {
+    for n in [31usize, 32, 33, 64, 65, 100, 200] {
+        let setup = format!("state k = 1000\nlet xs = [{}]", list_items(n));
+        assert_eq!(numbers(&show(&setup, "len(xs)")), [n as f64], "{n}");
+        for i in [0, 1, 31, 32, 63, 64, 65, n - 1] {
+            if i < n {
+                assert_eq!(
+                    numbers(&show(&setup, &format!("xs[{i}]"))),
+                    [1000.0 + i as f64],
+                    "n {n}, item {i}"
+                );
+            }
+        }
+        assert_eq!(
+            texts(&show(&setup, &format!("str(xs[{n}])"))),
+            ["null"],
+            "{n}"
+        );
+    }
+    // In an argument, and as the item of another list.
+    let setup = "state k = 1";
+    assert_eq!(
+        numbers(&show(setup, &format!("len([{}])", list_items(70)))),
+        [70.0]
+    );
+    assert_eq!(
+        numbers(&show(
+            setup,
+            &format!("len([[{}], [{}]])", list_items(40), list_items(50))
+        )),
+        [2.0]
+    );
+    assert_eq!(
+        numbers(&show(
+            setup,
+            &format!("[[{}], [{}]][1][49]", list_items(40), list_items(50))
+        )),
+        [50.0]
+    );
+}
+
+#[test]
+fn an_object_literal_of_more_than_sixteen_pairs_runs() {
+    let pairs: Vec<String> = (0..40).map(|i| format!("k{i}: k + {i}")).collect();
+    let setup = format!("state k = 100\nlet o = {{{}}}", pairs.join(", "));
+    assert_eq!(numbers(&show(&setup, "len(o)")), [40.0]);
+    for i in [0, 15, 16, 17, 31, 32, 39] {
+        assert_eq!(
+            numbers(&show(&setup, &format!("o.k{i}"))),
+            [100.0 + i as f64],
+            "key k{i}"
+        );
+    }
+    // A key repeated in a later chunk: the last value wins, as inside one.
+    let plain: Vec<String> = (0..30).map(|i| format!("k{i}: {i}")).collect();
+    let setup = format!("let o = {{a: 1, {}, a: 2}}", plain.join(", "));
+    assert_eq!(numbers(&show(&setup, "o.a")), [2.0]);
+    assert_eq!(numbers(&show(&setup, "len(o)")), [31.0]);
+}
+
+#[test]
+fn the_chunk_joiners_are_not_nameable_and_a_plain_concat_is_a_null_call() {
+    compile_error("let x = $concat([1], [2])");
+    compile_error("let x = $merge({}, {})");
+    assert_eq!(texts(&show("", "str(concat([1], [2]))")), ["null"]);
+}
+
+// ---- the loop variable of an unrolled `for` -----------------------------------
+
+#[test]
+fn a_for_variable_is_seen_inside_a_nested_while_and_if() {
+    let result = run("fn render() {
+  let c = 0
+  for i in [10, 20] {
+    c = 0
+    while c < 2 {
+      if c == 0 {
+        text i
+      } else {
+        text i + c
+      }
+      c = c + 1
+    }
+  }
+}
+");
+    assert_eq!(numbers(&result), [10.0, 11.0, 20.0, 21.0]);
+}
+
+#[test]
+fn a_for_variable_is_seen_inside_a_nested_for() {
+    let result = run("fn render() {
+  for i in [1, 2] {
+    for j in [10, 20] {
+      text i * j
+    }
+  }
+}
+");
+    assert_eq!(numbers(&result), [10.0, 20.0, 20.0, 40.0]);
+    // The inner list may use the outer variable.
+    let result = run("fn render() {
+  for i in [1, 2] {
+    for j in [i, i + 10] {
+      text j
+    }
+  }
+}
+");
+    assert_eq!(numbers(&result), [1.0, 11.0, 2.0, 12.0]);
+    // An inner `for` of the same name is its own variable.
+    let result = run("fn render() {
+  for i in [1, 2] {
+    for i in [5] {
+      text i
+    }
+  }
+}
+");
+    assert_eq!(numbers(&result), [5.0, 5.0]);
+}
+
+#[test]
+fn assigning_a_for_variable_does_not_compile() {
+    for body in ["i = i + 1", "let i = 3"] {
+        let msg = compile_error(&format!(
+            "fn render() {{\n  for i in [1, 2] {{\n    {body}\n  }}\n}}\n"
+        ));
+        assert!(msg.contains("loop variable 'i'"), "{body}: {msg}");
+    }
+}
+
+#[test]
+fn a_function_with_a_while_that_reads_a_parameter_runs_as_a_call() {
+    // Inlined, `limit` would be `n + 3` again in every round and the loop
+    // would not end; a call evaluates the argument once.
+    let result = run("state n = 0
+state seen = 0
+fn count(limit) {
+  while n < limit {
+    n = n + 1
+    seen = seen + limit
+  }
+}
+count(n + 3)
+fn render() {
+  element Root {
+    text seen
+  }
+}
+");
+    assert_eq!(numbers(&result), [9.0]);
+}
+
+// ---- the type checker and locals ------------------------------------------------
+
+#[test]
+fn a_name_the_function_declares_later_is_its_local_for_typing_and_for_running() {
+    let setup = "let x = 1
+fn f() {
+  let s: string = x
+  let x = \"hi\"
+  return x
+}
+fn g() {
+  let seen = str(x)
+  let x = 7
+  return seen
+}";
+    assert_eq!(texts(&show(setup, "f()")), ["hi"]);
+    assert_eq!(texts(&show(setup, "g()")), ["null"]);
+    // The global is untouched.
+    assert_eq!(numbers(&show(setup, "x")), [1.0]);
+}
+
+// ---- the conditional expression -------------------------------------------------
+
+/// Two globals, each bumped by one function: the state shows which ran.
+fn ternary_setup(c: &str, d: &str) -> String {
+    format!(
+        "state a = 0
+state b = 0
+state c = {c}
+state d = {d}
+fn left() {{
+  a = a + 1
+  return 1
+}}
+fn right() {{
+  b = b + 1
+  return 2
+}}
+"
+    )
+}
+
+#[test]
+fn a_ternary_runs_only_the_branch_it_picks() {
+    for (c, left) in [
+        ("1", true),
+        ("\"x\"", true),
+        ("true", true),
+        ("0", false),
+        ("\"\"", false),
+        ("false", false),
+    ] {
+        let setup = format!("{}let r = c ? left() : right()", ternary_setup(c, "0"));
+        let (a, b, r) = if left {
+            (1.0, 0.0, 1.0)
+        } else {
+            (0.0, 1.0, 2.0)
+        };
+        assert_eq!(numbers(&show(&setup, "a")), [a], "c = {c}");
+        assert_eq!(numbers(&show(&setup, "b")), [b], "c = {c}");
+        assert_eq!(numbers(&show(&setup, "r")), [r], "c = {c}");
+    }
+}
+
+#[test]
+fn nested_ternaries_pick_one_value_and_run_one_leaf() {
+    let value = |c: &str, d: &str, expr: &str| {
+        let setup = format!("{}let r = {expr}", ternary_setup(c, d));
+        numbers(&show(&setup, "r"))
+    };
+    // Right-associative: `c ? left() : (d ? right() : 3)`.
+    let chain = "c ? left() : d ? right() : 3";
+    assert_eq!(value("1", "1", chain), [1.0]);
+    assert_eq!(value("0", "1", chain), [2.0]);
+    assert_eq!(value("0", "0", chain), [3.0]);
+    // A ternary in the middle branch.
+    let middle = "c ? d ? left() : right() : 3";
+    assert_eq!(value("1", "1", middle), [1.0]);
+    assert_eq!(value("1", "0", middle), [2.0]);
+    assert_eq!(value("0", "1", middle), [3.0]);
+    // Exactly one of the leaves ran.
+    let setup = format!(
+        "{}let r = c ? d ? left() : right() : 3",
+        ternary_setup("1", "0")
+    );
+    assert_eq!(numbers(&show(&setup, "a")), [0.0]);
+    assert_eq!(numbers(&show(&setup, "b")), [1.0]);
+}
+
+#[test]
+fn a_ternary_is_an_argument_an_object_value_an_attribute_and_a_return_value() {
+    // An argument of a host call and of a user function.
+    assert_eq!(
+        texts(&show("state c = 1", "str(c ? \"yes\" : \"no\")")),
+        ["yes"]
+    );
+    assert_eq!(
+        texts(&show("state c = 0", "str(c ? \"yes\" : \"no\")")),
+        ["no"]
+    );
+    let setup = "state c = 1\nfn id(x) {\n  let t = x\n  return t\n}";
+    assert_eq!(numbers(&show(setup, "id(c ? 5 : 6)")), [5.0]);
+    // A value on the stack below the jumps survives them.
+    assert_eq!(
+        texts(&show(
+            "state c = 1",
+            "str(1) + (c ? \"a\" : \"b\") + str(2)"
+        )),
+        ["1a2"]
+    );
+    // An object value (the `:` of the pair and of the ternary).
+    let setup = "state c = 1\nlet o = {v: c ? 1 : 2, w: 3}";
+    assert_eq!(numbers(&show(setup, "o.v")), [1.0]);
+    assert_eq!(numbers(&show(setup, "o.w")), [3.0]);
+    let setup = "state c = 0\nlet o = {v: c ? 1 : 2, w: 3}";
+    assert_eq!(numbers(&show(setup, "o.v")), [2.0]);
+    // An attribute value.
+    for (c, class) in [(1, "on"), (0, "off")] {
+        let result = run(&format!(
+            "state c = {c}
+fn render() {{
+  element Root {{
+    attribute class c ? \"on\" : \"off\"
+    text \"x\"
+  }}
+}}
+"
+        ));
+        assert_eq!(result.elements[0].attributes["class"].as_str(), class);
+    }
+    // A return value.
+    let setup = "fn size(n) {\n  return n > 1 ? \"big\" : \"small\"\n}";
+    assert_eq!(texts(&show(setup, "size(3)")), ["big"]);
+    assert_eq!(texts(&show(setup, "size(0)")), ["small"]);
+}
+
+#[test]
+fn a_ternary_in_a_function_with_locals() {
+    let setup = "fn g(p) {
+  let t = p * 2
+  return t > 5 ? t : 0 - t
+}
+fn h(p) {
+  let t = p
+  return t ? \"y\" : \"n\"
+}
+fn fact(n) {
+  let m = n
+  return m <= 1 ? 1 : m * fact(m - 1)
+}";
+    assert_eq!(numbers(&show(setup, "g(3)")), [6.0]);
+    assert_eq!(numbers(&show(setup, "g(1)")), [-2.0]);
+    assert_eq!(texts(&show(setup, "h(0)")), ["n"]);
+    assert_eq!(texts(&show(setup, "h(2)")), ["y"]);
+    assert_eq!(texts(&show(setup, "h(\"\")")), ["n"]);
+    assert_eq!(texts(&show(setup, "h(\"s\")")), ["y"]);
+    // The recursive branch is not evaluated at the base case, or this would
+    // never end: only one branch runs.
+    assert_eq!(numbers(&show(setup, "fact(5)")), [120.0]);
+}
+
+#[test]
+fn a_ternary_inside_a_loop() {
+    let setup = "state s = 0
+state i = 0
+while i < 3 {
+  s = s + (i % 2 ? 1 : 10)
+  i = i + 1
+}";
+    assert_eq!(numbers(&show(setup, "s")), [21.0]);
+}
+
+#[test]
+fn a_ternary_with_a_missing_branch_does_not_compile() {
+    compile_error("let x = true ? 1");
+    compile_error("let x = true ? 1 :");
 }

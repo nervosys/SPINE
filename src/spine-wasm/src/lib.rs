@@ -640,7 +640,13 @@ impl HostState {
     /// | `reason(query)`     | 1                   | null                                     | a `Reason` action; `query` must be a string |
     /// | `remember(key, value)` | 2                | null                                     | a `StoreKnowledge` action tagged `hls`; `key` must be a string |
     /// | `query_memory(query)` | 1                 | null                                     | a `QueryKnowledge` action (no tags, limit 5); `query` must be a string |
+    /// | `$concat(a, b)`     | 2                   | the items of list `a` then those of list `b` as one list; null if either is not a list | none |
+    /// | `$merge(a, b)`      | 2                   | the pairs of object `a` with those of object `b` added, `b` winning on a repeated key; null if either is not an object | none |
     /// | any other name      | any                 | null                                     | none (the arguments are dropped) |
+    ///
+    /// `$concat` and `$merge` are the compiler's: the name starts with `$`, so
+    /// no identifier of a program is one, and the compiler uses them to join
+    /// the chunks of a list or object literal longer than [`MAX_CALL_ARGS`].
     ///
     /// A known name with another number of arguments, or an argument of the
     /// wrong type where the table says it must be a string, gives null and no
@@ -669,6 +675,33 @@ impl HostState {
                     }
                 }
                 return Ok(Value::Object(map));
+            }
+            // The two built-ins the compiler uses to build a list or object
+            // literal larger than one call can carry (see the table above).
+            // Each result is sized by the caller's `push_val`, and each input
+            // was a live value of at most `MAX_VALUE_BYTES`, so the result
+            // is at most twice that before it is refused.
+            "$concat" => {
+                let mut items = args.into_iter();
+                return Ok(match (items.next(), items.next(), items.next()) {
+                    (Some(Value::Array(mut left)), Some(Value::Array(right)), None) => {
+                        left.extend(right);
+                        Value::Array(left)
+                    }
+                    _ => Value::Null,
+                });
+            }
+            "$merge" => {
+                let mut items = args.into_iter();
+                return Ok(match (items.next(), items.next(), items.next()) {
+                    (Some(Value::Object(mut left)), Some(Value::Object(right)), None) => {
+                        for (key, val) in right {
+                            left.insert(key, val);
+                        }
+                        Value::Object(left)
+                    }
+                    _ => Value::Null,
+                });
             }
             _ => {}
         }
@@ -4467,6 +4500,29 @@ mod tests {
         assert_eq!(g(serde_json::json!(true), serde_json::json!("a")), "null");
         assert_eq!(builtin("get", vec![serde_json::json!([1])]), "null");
         assert_eq!(builtin("get", vec![]), "null");
+    }
+
+    #[test]
+    fn test_concat_and_merge_join_chunks() {
+        use serde_json::json as j;
+        assert_eq!(
+            builtin("$concat", vec![j!([1, "a"]), j!([[2], 3])]),
+            "[1,\"a\",[2],3]"
+        );
+        assert_eq!(builtin("$concat", vec![j!([]), j!([])]), "[]");
+        // Not two lists, or not two arguments: null.
+        assert_eq!(builtin("$concat", vec![j!([1]), j!("x")]), "null");
+        assert_eq!(builtin("$concat", vec![j!({"a": 1}), j!([1])]), "null");
+        assert_eq!(builtin("$concat", vec![j!([1])]), "null");
+        assert_eq!(builtin("$concat", vec![j!([1]), j!([2]), j!([3])]), "null");
+        // The later object wins on a repeated key.
+        assert_eq!(
+            builtin("$merge", vec![j!({"a": 1, "b": 2}), j!({"b": 3, "c": 4})]),
+            "{\"a\":1,\"b\":3,\"c\":4}"
+        );
+        assert_eq!(builtin("$merge", vec![j!({}), j!({})]), "{}");
+        assert_eq!(builtin("$merge", vec![j!({"a": 1}), j!([1])]), "null");
+        assert_eq!(builtin("$merge", vec![j!({"a": 1})]), "null");
     }
 
     #[test]
