@@ -492,6 +492,13 @@ pub fn render_metrics(m: &MetricsSnapshot) -> String {
     ] {
         counter(out, name, help, value);
     }
+    counter_family(
+        out,
+        "outbound_calls_failed_by_code_total",
+        "Failed outbound calls by error code, a closed set of fixed codes.",
+        "code",
+        &f.failed_by_code,
+    );
     gauge(
         out,
         "execute_permits_in_use",
@@ -765,6 +772,7 @@ mod tests {
             timed_out: 1,
             response_limit_failures: 1,
             bytes_received: 99,
+            failed_by_code: vec![("outbound_timeout", 1), ("outbound_busy", 0)],
         }
     }
 
@@ -889,6 +897,8 @@ mod tests {
             "# HELP spine_native_connections_active Open native connections, including unfinished handshakes.\n# TYPE spine_native_connections_active gauge\nspine_native_connections_active 1\n",
             "# TYPE spine_native_connections_rejected_global_total counter\nspine_native_connections_rejected_global_total 3\n",
             "spine_outbound_calls_started_total 10\n",
+            "# TYPE spine_outbound_calls_failed_by_code_total counter\nspine_outbound_calls_failed_by_code_total{code=\"outbound_timeout\"} 1\n",
+            "spine_outbound_calls_failed_by_code_total{code=\"outbound_busy\"} 0\n",
             "spine_execute_permits_in_use 1\n",
             "spine_resource_store_available 1\n",
             "spine_resource_store_bytes 1024\n",

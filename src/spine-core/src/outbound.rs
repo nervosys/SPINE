@@ -215,8 +215,37 @@ fn public_address(ip: IpAddr) -> bool {
     }
 }
 
+/// Every code a [`FetchError`] can carry: the closed set behind the `code`
+/// label of `spine_outbound_calls_failed_by_code_total`. A test checks that it
+/// holds every `outbound_*` code in `ALL_ERROR_CODES`.
+const OUTBOUND_CODES: [&str; 21] = [
+    ERR_OUTBOUND_DISABLED,
+    ERR_OUTBOUND_ADDRESS_DENIED,
+    ERR_OUTBOUND_SCHEME_DENIED,
+    ERR_OUTBOUND_CREDENTIALS_DENIED,
+    ERR_OUTBOUND_FRAGMENT_DENIED,
+    ERR_OUTBOUND_REDIRECT_DENIED,
+    ERR_OUTBOUND_ENCODING_DENIED,
+    ERR_OUTBOUND_RESPONSE_LIMIT,
+    ERR_OUTBOUND_BUSY,
+    ERR_OUTBOUND_TIMEOUT,
+    ERR_OUTBOUND_INVALID_URL,
+    ERR_OUTBOUND_INVALID_HOST,
+    ERR_OUTBOUND_INVALID_PORT,
+    ERR_OUTBOUND_DNS_FAILED,
+    ERR_OUTBOUND_CLIENT_FAILED,
+    ERR_OUTBOUND_REQUEST_FAILED,
+    ERR_OUTBOUND_BODY_FAILED,
+    ERR_OUTBOUND_INVALID_UTF8,
+    ERR_OUTBOUND_URL_LIMIT,
+    ERR_OUTBOUND_DNS_LIMIT,
+    ERR_OUTBOUND_HTTP_STATUS,
+];
+
 #[derive(Default)]
 struct FetchCounters {
+    /// Failed calls by code, indexed as [`OUTBOUND_CODES`].
+    failed_by_code: [AtomicU64; 21],
     started: AtomicU64,
     succeeded: AtomicU64,
     failed: AtomicU64,
@@ -242,6 +271,10 @@ pub struct FetchSnapshot {
     pub timed_out: u64,
     pub response_limit_failures: u64,
     pub bytes_received: u64,
+    /// Failed calls by outbound error code, one entry per code in
+    /// [`OUTBOUND_CODES`] (zeros included). Not in the JSON snapshot.
+    #[serde(skip)]
+    pub failed_by_code: Vec<(&'static str, u64)>,
 }
 
 struct CallOutcome {
@@ -253,6 +286,9 @@ impl CallOutcome {
         let c = &self.counters;
         if let Err(error) = result {
             c.failed.fetch_add(1, Ordering::Relaxed);
+            if let Some(i) = OUTBOUND_CODES.iter().position(|code| *code == error.code()) {
+                c.failed_by_code[i].fetch_add(1, Ordering::Relaxed);
+            }
             match error.code() {
                 ERR_OUTBOUND_BUSY => {
                     c.busy.fetch_add(1, Ordering::Relaxed);
@@ -402,6 +438,11 @@ impl Fetcher {
             timed_out: c.timed_out.load(Ordering::Relaxed),
             response_limit_failures: c.response_limit_failures.load(Ordering::Relaxed),
             bytes_received: c.bytes_received.load(Ordering::Relaxed),
+            failed_by_code: OUTBOUND_CODES
+                .iter()
+                .zip(&c.failed_by_code)
+                .map(|(code, n)| (*code, n.load(Ordering::Relaxed)))
+                .collect(),
         }
     }
 
@@ -546,6 +587,19 @@ impl Fetcher {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn the_by_code_set_holds_every_outbound_code() {
+        for code in spine_protocol::body::ALL_ERROR_CODES {
+            if code.starts_with("outbound_") {
+                assert!(OUTBOUND_CODES.contains(code), "{code} is not counted");
+            }
+        }
+        let mut sorted = OUTBOUND_CODES.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), OUTBOUND_CODES.len());
+    }
 
     #[test]
     fn address_policy_and_exact_origins() {
