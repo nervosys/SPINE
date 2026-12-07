@@ -1974,6 +1974,13 @@ impl Compiler {
                     }
                 }
             }
+            // A `return` value is checked as `check_types` checks it, so an
+            // undefined name in it is reported here too.
+            HlsStatement::Return(Some(ret_expr)) => {
+                if let Err(err) = Self::infer_expr_type(ctx, ret_expr) {
+                    errors.push(TypeError::new(err.to_string(), Span::default()));
+                }
+            }
             _ => {}
         }
     }
@@ -5274,7 +5281,7 @@ mod tests {
     /// A nested function does not see the locals of the one around it.
     #[test]
     fn test_a_nested_function_does_not_see_the_locals_of_its_enclosing_function() {
-        let source = "fn outer() {\n  let v = 1\n  fn inner() {\n    return v\n  }\n  return 2\n}";
+        let source = "let v = 0\nfn outer() {\n  let v = 1\n  fn inner() {\n    return v\n  }\n  return 2\n}";
         let binary = Compiler::compile(source).unwrap();
         // `v` is a local of `outer` only: `inner` reads the global `v`.
         assert!(binary.instructions.contains(&store_local("v")));
