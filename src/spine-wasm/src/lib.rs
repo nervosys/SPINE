@@ -91,6 +91,15 @@ pub struct WasmStats {
     /// the instance (one 64 KiB page for generated programs). It does not
     /// include host-side values; those are bounded by `MAX_LIVE_BYTES`.
     pub memory_used_bytes: usize,
+    /// Number of bytecode instructions the guest ran, counted per basic
+    /// block (a block adds its length when it is entered, and every jump,
+    /// call and return ends a block, so a run that leaves through a top-level
+    /// `return` counts it). A straight-line program runs each instruction once
+    /// and reports its length; a loop reports more than the length and a
+    /// skipped branch fewer. It counts the program's own instructions only,
+    /// not the launcher's calls to an event handler or `render`, and it
+    /// saturates at `i32::MAX`. Host calls and wasm instructions are not
+    /// counted. A failed run returns an error, not stats.
     pub instructions_executed: usize,
 }
 
@@ -1090,6 +1099,15 @@ impl ControlPlan {
         }))
     }
 
+    /// Number of instructions of the block that starts at `start`.
+    fn block_len(&self, start: usize) -> usize {
+        let mut end = start + 1;
+        while end < self.len && !self.leader[end] {
+            end += 1;
+        }
+        end - start
+    }
+
     /// WAT that continues at instruction `target` (at most `len`). The end of
     /// the program is the launcher, which is block number `blocks`, or the
     /// exit when there is nothing to launch.
@@ -1119,6 +1137,7 @@ impl ControlPlan {
     fn write_prologue(&self, wat: &mut String) {
         let labels = self.blocks + usize::from(!self.launches.is_empty());
         wat.push_str("    (local $pc i32)\n");
+        wat.push_str("    (local $steps i32)\n");
         if !self.launches.is_empty() {
             wat.push_str("    (local $stage i32)\n");
         }
@@ -1456,8 +1475,17 @@ impl HlbToWatCompiler {
         for (index, instruction) in binary.instructions.iter().enumerate() {
             // The first instruction of a basic block follows the `end` of the
             // `block` that a `br_table` arm leaves.
-            if plan.as_ref().is_some_and(|p| p.leader[index]) {
+            if let Some(p) = plan.as_ref().filter(|p| p.leader[index]) {
                 wat.push_str("    end\n");
+                // Entering a block runs all of it: a jump, call or return is
+                // the last instruction of its block. The count saturates.
+                wat.push_str(&format!(
+                    "    (local.set $steps (i32.add (local.get $steps) (i32.const {})))\n",
+                    p.block_len(index)
+                ));
+                wat.push_str(
+                    "    (if (i32.lt_s (local.get $steps) (i32.const 0)) (then (local.set $steps (i32.const 2147483647))))\n",
+                );
             }
             match instruction {
                 Instruction::DefineElement { id, tag } => {
@@ -1835,8 +1863,13 @@ impl HlbToWatCompiler {
             wat.push_str("    end ;; $exit\n");
         }
 
-        // Return number of instructions executed
-        wat.push_str(&format!("    (i32.const {})\n", binary.instructions.len()));
+        // Return number of instructions executed: the program's length when
+        // it is straight-line, else the count of the blocks that ran.
+        if plan.is_some() {
+            wat.push_str("    (local.get $steps)\n");
+        } else {
+            wat.push_str(&format!("    (i32.const {})\n", binary.instructions.len()));
+        }
         wat.push_str("  )\n");
         wat.push_str(")\n");
 
@@ -4046,6 +4079,53 @@ mod tests {
             event_names(&result),
             ["tick", "tick", "tick", "tick", "tick", "done"]
         );
+    }
+
+    /// The count of executed instructions follows the path taken: the program
+    /// is 13 instructions, the loop runs its 4-instruction test 6 times and
+    /// its 6-instruction body 5 times, plus the 2 before it and the last 1.
+    #[test]
+    fn test_instructions_executed_counts_a_loop_per_round() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![
+            Instruction::Push(serde_json::json!(0.0)),
+            Instruction::Store("i".to_string()),
+            Instruction::Load("i".to_string()),
+            Instruction::Push(serde_json::json!(5.0)),
+            Instruction::BinOp(spine_protocol::ProtocolBinOp::Lt),
+            Instruction::JumpIfNot(12),
+            event("tick"),
+            Instruction::Load("i".to_string()),
+            Instruction::Push(serde_json::json!(1.0)),
+            Instruction::BinOp(spine_protocol::ProtocolBinOp::Add),
+            Instruction::Store("i".to_string()),
+            Instruction::Jump(2),
+            event("done"),
+        ]);
+        let result = runtime.execute(&binary).unwrap();
+        assert!(result.stats.instructions_executed > binary.instructions.len());
+        assert_eq!(result.stats.instructions_executed, 2 + 6 * 4 + 5 * 6 + 1);
+    }
+
+    /// An `if` runs fewer instructions than the program has when a branch is
+    /// skipped: of 6, the true path runs 4 and the false path 5.
+    #[test]
+    fn test_instructions_executed_skips_a_branch_not_taken() {
+        let runtime = WasmRuntime::new().unwrap();
+        let taken = runtime.execute(&if_program(true)).unwrap();
+        assert_eq!(taken.stats.instructions_executed, 4);
+        let other = runtime.execute(&if_program(false)).unwrap();
+        assert_eq!(other.stats.instructions_executed, 5);
+    }
+
+    /// A top-level `return` ends the run: what follows it is not counted.
+    #[test]
+    fn test_instructions_executed_stops_at_a_top_level_return() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = empty_binary(vec![event("a"), Instruction::Return, event("b")]);
+        let result = runtime.execute(&binary).unwrap();
+        assert_eq!(event_names(&result), ["a"]);
+        assert_eq!(result.stats.instructions_executed, 2);
     }
 
     /// `fn f() { "body" }`, `f()`, `"mid"`, `f()`, `"end"`: the definition is
