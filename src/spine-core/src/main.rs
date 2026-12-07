@@ -3460,6 +3460,41 @@ mod tests {
         state.sessions.get(id).expect("session").cached_ur.is_some()
     }
 
+    /// The two buckets the cluster fills (`cluster_shared` for synced
+    /// knowledge, `cluster_consensus` for committed proposals) go through
+    /// `append_knowledge` like a session's own knowledge: the entry cap, the
+    /// entry size and the daemon-wide byte budget all apply.
+    #[test]
+    fn the_cluster_buckets_are_bounded_like_a_session() {
+        let state = test_state();
+        let entry = |value: serde_json::Value| KnowledgeEntry {
+            key: "k".to_string(),
+            value,
+            tags: Vec::new(),
+            timestamp_ns: 0,
+        };
+        for bucket in ["cluster_shared", "cluster_consensus"] {
+            for _ in 0..MAX_KNOWLEDGE_ENTRIES_PER_SESSION {
+                state
+                    .append_knowledge(bucket, entry(serde_json::json!(1)))
+                    .expect("under the cap");
+            }
+            let refused = state
+                .append_knowledge(bucket, entry(serde_json::json!(1)))
+                .expect_err("over the entry cap");
+            assert_eq!(refused.code(), ERR_KNOWLEDGE_CAPACITY, "{bucket}");
+            let huge =
+                serde_json::json!("x".repeat(spine_core::knowledge::MAX_KNOWLEDGE_ENTRY_BYTES));
+            let refused = state
+                .append_knowledge(bucket, entry(huge))
+                .expect_err("over the entry size");
+            assert_ne!(refused.code(), ERR_KNOWLEDGE_CAPACITY, "{bucket}");
+        }
+        // Both buckets drew on the one budget.
+        assert!(state.knowledge_budget.used() > 0);
+        assert!(state.knowledge_budget.used() <= spine_core::knowledge::MAX_KNOWLEDGE_BYTES);
+    }
+
     #[tokio::test]
     async fn get_ur_unknown_session_is_not_found() {
         let state = test_state();
