@@ -67,6 +67,7 @@ pub async fn serve(config: SpineConfig) -> anyhow::Result<()> {
             "PORT",
             "SPINE_PORT",
             "SPINE_HOST",
+            "SPINE_METRICS_HOST",
             "SPINE_METRICS_PORT",
             "SPINE_MAX_SESSIONS",
             "SPINE_TLS",

@@ -6,6 +6,7 @@
 host = "127.0.0.1"
 port = 8080
 metrics_port = 9090
+# metrics_host = "127.0.0.1"  # default; the metrics listener has no authentication, so keep it on loopback
 
 [logging]
 format = "json"

@@ -368,6 +368,12 @@ pub struct ServerConfig {
     pub quic_port_offset: u16,
     /// Metrics/dashboard HTTP port
     pub metrics_port: u16,
+    /// Address the metrics/health/readiness listener binds. Unset means
+    /// loopback (`127.0.0.1`) whatever `host` is: that listener has no
+    /// authentication and no TLS, and mutual TLS on the native listener does
+    /// not cover it. A value that is not loopback needs
+    /// `allow_unauthenticated_remote`.
+    pub metrics_host: Option<String>,
     /// Maximum concurrent sessions
     pub max_sessions: usize,
     /// Global native TCP/WebSocket/QUIC connections, including handshakes.
@@ -460,6 +466,7 @@ impl Default for ServerConfig {
             ws_port_offset: 1,
             quic_port_offset: 2,
             metrics_port: 9090,
+            metrics_host: None,
             max_sessions: 1000,
             max_connections: 256,
             max_connections_per_ip: 50,
@@ -650,6 +657,18 @@ fn host_address(raw: &str) -> Option<String> {
     }
 }
 
+impl ServerConfig {
+    /// The address the metrics listener binds: `metrics_host`, or loopback.
+    pub fn metrics_bind_host(&self) -> &str {
+        self.metrics_host.as_deref().unwrap_or("127.0.0.1")
+    }
+
+    /// Whether the metrics listener is reachable only from this machine.
+    pub fn metrics_is_loopback(&self) -> bool {
+        is_loopback_host(self.metrics_bind_host())
+    }
+}
+
 impl SpineConfig {
     /// Load configuration: spine.toml → env overrides → defaults.
     #[allow(dead_code)] // Compatibility entry point; executables use fallible try_load.
@@ -718,6 +737,14 @@ impl SpineConfig {
              binds the same host with no authentication, which tls.mutual_tls does not cover; \
              use a loopback host or set server.allow_unauthenticated_remote = true"
         );
+        // The metrics listener has no authentication and no TLS either, so it
+        // follows the same rule as the cluster listener above.
+        anyhow::ensure!(
+            self.server.metrics_is_loopback() || self.server.allow_unauthenticated_remote,
+            "server.metrics_host is not loopback: the metrics listener has no authentication \
+             and tls.mutual_tls does not cover it; use a loopback host or set \
+             server.allow_unauthenticated_remote = true"
+        );
         for offset in [
             self.server.ws_port_offset,
             self.server.quic_port_offset,
@@ -758,6 +785,9 @@ impl SpineConfig {
             if let Ok(p) = v.parse() {
                 config.server.port = p;
             }
+        }
+        if let Ok(v) = std::env::var("SPINE_METRICS_HOST") {
+            config.server.metrics_host = if v.is_empty() { None } else { Some(v) };
         }
         if let Ok(v) = std::env::var("SPINE_METRICS_PORT") {
             if let Ok(p) = v.parse() {
@@ -967,6 +997,37 @@ hello_timeout_secs = 3
             ..Default::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn metrics_listener_defaults_to_loopback_whatever_the_server_host() {
+        let config = SpineConfig::default();
+        assert_eq!(config.server.metrics_bind_host(), "127.0.0.1");
+        let config: SpineConfig = toml::from_str(
+            r#"
+[server]
+host = "0.0.0.0"
+allow_unauthenticated_remote = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.server.metrics_bind_host(), "127.0.0.1");
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn metrics_host_is_honoured_and_a_remote_one_needs_the_override() {
+        let config: SpineConfig =
+            toml::from_str("[server]\nmetrics_host = \"localhost\"\n").unwrap();
+        assert_eq!(config.server.metrics_bind_host(), "localhost");
+        assert!(config.validate().is_ok());
+
+        let mut config: SpineConfig =
+            toml::from_str("[server]\nmetrics_host = \"0.0.0.0\"\n").unwrap();
+        assert_eq!(config.server.metrics_bind_host(), "0.0.0.0");
+        assert!(config.validate().is_err());
+        config.server.allow_unauthenticated_remote = true;
+        assert!(config.validate().is_ok());
     }
 
     /// A seed list should accept the namespace's own spelling for an address as

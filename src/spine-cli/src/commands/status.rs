@@ -41,7 +41,7 @@ pub async fn run(addr: String) -> Result<()> {
         }
     } else {
         eprintln!(
-            "{} Cannot reach health endpoint at {}",
+            "{} Cannot reach health endpoint at {} (the metrics listener binds loopback unless `server.metrics_host` is set)",
             "✗".red().bold(),
             health_url
         );

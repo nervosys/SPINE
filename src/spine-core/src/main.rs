@@ -2115,7 +2115,13 @@ async fn main() -> Result<()> {
         }));
 
     let metrics_port = config.server.metrics_port;
-    let metrics_host = config.server.host.clone();
+    let metrics_host = config.server.metrics_bind_host().to_string();
+    if !config.server.metrics_is_loopback() {
+        warn!(
+            "the metrics listener has no authentication and is bound to {}",
+            metrics_host
+        );
+    }
     tokio::spawn(async move {
         let addr: std::net::SocketAddr = match format!("{}:{}", metrics_host, metrics_port).parse()
         {

@@ -79,8 +79,10 @@ which states that the network itself is trusted. In a build with the
 authentication, and mutual TLS does not cover it, so there a non-loopback host
 is refused unless `server.allow_unauthenticated_remote = true`. TLS is the
 only source of confidentiality and authentication on the native wire. The
-metrics listener (`metrics_port`) binds `server.host` and has no
-authentication of its own.
+metrics listener (`metrics_port`) binds `server.metrics_host`, which is
+loopback unless set, and has no authentication of its own: a `metrics_host`
+that is not loopback is refused unless `server.allow_unauthenticated_remote`
+is set.
 
 ## Authority
 
@@ -127,6 +129,7 @@ println!("Listening on {}:{}", config.server.host, config.server.port);
 | `server.allow_unauthenticated_remote` | `false` |
 | `server.max_connections` | `256` |
 | `server.metrics_port` | `9090` |
+| `server.metrics_host` | unset (loopback) |
 | `namespace.enabled` | `false` |
 | `namespace.port` | `9440` |
 | `authority.mode` | `off` |

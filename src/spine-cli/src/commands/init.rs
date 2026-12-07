@@ -17,6 +17,10 @@ port = 8080
 ws_port_offset = 1
 quic_port_offset = 2
 metrics_port = 9090
+# The metrics/health listener binds loopback unless metrics_host is set. It has
+# no authentication, so widen it only for a monitoring network you trust (that
+# also needs allow_unauthenticated_remote = true above).
+# metrics_host = "127.0.0.1"
 max_sessions = 1000
 max_connections_per_ip = 50
 idle_timeout_secs = 300
@@ -45,12 +49,13 @@ const DEFAULT_SPINE_TOML_TLS: &str = r#"# SPINE Server Configuration (TLS enable
 
 [server]
 # Loopback, so a new node is reached only from this machine. The health and
-# metrics listener (`metrics_port`) binds this same host and has no
-# authentication of its own. To accept remote clients, set host = "0.0.0.0"
+# metrics listener (`metrics_port`) binds loopback whatever `host` is, and has
+# no authentication of its own: set `metrics_host` to move it, which also needs
+# `allow_unauthenticated_remote = true` when it is not loopback. To accept
+# remote clients, set host = "0.0.0.0"
 # (every interface): that is valid only because `mutual_tls = true` under [tls]
 # identifies each client by a certificate signed by `ca_path`; every native
-# client has full control of this node. Widening it also exposes `metrics_port`,
-# so firewall that port to the monitoring network. Without mutual TLS, a host
+# client has full control of this node. Without mutual TLS, a host
 # that is not loopback is refused at startup unless
 # `allow_unauthenticated_remote = true` is set here, which says the network
 # itself is trusted.
@@ -59,6 +64,7 @@ port = 8443
 ws_port_offset = 1
 quic_port_offset = 2
 metrics_port = 9090
+# metrics_host = "127.0.0.1"  # default; no authentication, keep it on loopback
 max_sessions = 1000
 max_connections_per_ip = 50
 idle_timeout_secs = 300
@@ -309,8 +315,9 @@ mod tests {
     #[test]
     fn the_tls_template_is_mutual_tls_and_does_not_set_the_unauthenticated_flag() {
         let config = parse(DEFAULT_SPINE_TOML_TLS);
-        // Loopback by default: the metrics listener binds the same host.
+        // Loopback by default, and so is the metrics listener.
         assert_eq!(config.server.host, "127.0.0.1");
+        assert_eq!(config.server.metrics_bind_host(), "127.0.0.1");
         assert!(config.tls.enabled && config.tls.mutual_tls);
         assert!(!config.server.allow_unauthenticated_remote);
         config.validate().unwrap();

@@ -24,7 +24,8 @@ pub async fn run(config_path: PathBuf, port: Option<u16>, host: Option<String>) 
     }
     eprintln!(
         "  Metrics:    http://{}:{}",
-        config.server.host, config.server.metrics_port
+        config.server.metrics_bind_host(),
+        config.server.metrics_port
     );
     eprintln!(
         "  WebSocket:  port {}",

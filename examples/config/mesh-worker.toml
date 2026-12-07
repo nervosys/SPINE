@@ -3,6 +3,7 @@
 host = "127.0.0.1"
 port = 8180
 metrics_port = 9190
+# metrics_host = "127.0.0.1"  # default; the metrics listener has no authentication, so keep it on loopback
 max_sessions = 100
 max_connections_per_ip = 20
 
