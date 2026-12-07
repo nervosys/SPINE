@@ -14,9 +14,12 @@
 //! The gateway is a binary-only crate, so `CARGO_BIN_EXE_spine-core` does not
 //! exist here. The daemon is looked up next to the test executable instead
 //! (`target[/<triple>]/<profile>/spine-core`). CI's `test` job builds the
-//! workspace before it runs the tests, so the binary is there; the jobs that do
-//! not build it (`coverage`, `research-feature-tests`) skip the test with
-//! one `SKIPPED:` line on stderr.
+//! workspace before it runs the tests, and the `coverage` job's `--tests` run
+//! builds the binary for `spine-core`'s own integration tests, so the binary is
+//! there in both and both set `SPINE_E2E_REQUIRE_DAEMON=1` (a skip fails). The
+//! `research-feature-tests` job never compiles this module (see above). Where
+//! the binary is missing and the variable is unset, the test skips with one
+//! `SKIPPED:` line on stderr.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

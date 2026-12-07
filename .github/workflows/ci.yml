@@ -258,6 +258,12 @@ jobs:
           restore-keys: ${{ runner.os }}-coverage-
 
       - name: Generate coverage
+        # `--tests` builds spine-core's binary for its integration tests
+        # (`CARGO_BIN_EXE_spine-core`), into the profile directory above the
+        # gateway's test executable, where the gateway's end-to-end test looks
+        # for it: with this set, a skip is a failure.
+        env:
+          SPINE_E2E_REQUIRE_DAEMON: "1"
         run: cargo llvm-cov --workspace --lib --tests --lcov --output-path lcov.info
 
       - name: Upload to Codecov
