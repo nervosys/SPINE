@@ -1347,7 +1347,9 @@ impl Compiler {
                 }
             }
             HlsExpr::Property { object, property } => {
-                // Simple property access for now
+                // Dead code: `expr_to_json` has no caller, and `compile_expr`
+                // compiles a property access to the host call `get`. This
+                // evaluator returns a placeholder string, not the property.
                 let _obj = Self::eval_expr(ctx, object);
                 HlsValue::String(format!("{{{}.{}}}", "obj", property))
             }

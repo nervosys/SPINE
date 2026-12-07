@@ -2379,7 +2379,8 @@ impl WasmRuntime {
                 let right = state.pop_val().unwrap_or(serde_json::Value::Null);
                 let left = state.pop_val().unwrap_or(serde_json::Value::Null);
 
-                // Simple evaluation for now
+                // Arithmetic and comparison on JSON values; operands of a
+                // type the operation does not take give null (or false).
                 let res = match op_code {
                     0 => {
                         // Add
@@ -2577,7 +2578,8 @@ impl WasmRuntime {
                     })
                     .unwrap_or_default();
 
-                // Text elements are special, for now we'll just create a "text" element
+                // A text node is an element with the tag "text" and its text in
+                // the `content` attribute. Its id is
                 // `len + 1000` when that is free, else a fresh id; nothing
                 // refers to a text node by id, so it has no compile-time id.
                 let wanted = state.elements.len() as u32 + 1000;

@@ -189,8 +189,9 @@ impl<C: TransportBackend + Clone> ConnectionPool<C> {
         .map_err(|_| TransportError::Timeout)?
         .map_err(|_| TransportError::ConnectionClosed)?;
 
-        // Note: In a real implementation, we'd create the connection here
-        // For now, we return an error indicating no connections available
+        // The pool does not create connections: it only holds ones that were
+        // returned to it. With none available the permit is released and the
+        // call fails with `ConnectionClosed`.
         drop(permit);
 
         Err(TransportError::ConnectionClosed)
@@ -255,7 +256,8 @@ impl<C: TransportBackend + Clone> ConnectionPool<C> {
                 continue;
             }
 
-            // Mark as healthy (in real implementation, would ping)
+            // No probe is sent: an unexpired, not-idle connection is kept and
+            // marked healthy without being tested.
             conn.healthy = true;
             healthy.push_back(conn);
         }

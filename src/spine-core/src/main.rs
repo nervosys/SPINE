@@ -1303,7 +1303,8 @@ async fn handle_command(
             for cap in &bin.capabilities {
                 match cap.as_str() {
                     "network" | "storage" | "memory" | "search" => {
-                        // Allowed by default for now
+                        // Allowed with no further check here: a node in mode
+                        // `required` refused a program that declares one above.
                     }
                     _ => {
                         return Err(fail(

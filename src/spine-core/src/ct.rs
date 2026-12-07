@@ -314,7 +314,12 @@ impl CtPolicy {
         })
     }
 
-    /// Verify a list of SCTs against trusted logs
+    /// Check a list of SCTs against trusted logs: the log is known, the
+    /// timestamp is not in the future or too old and the version is 0.
+    ///
+    /// **The SCT signature is not verified**: a result with `valid: true` means
+    /// those structural checks passed and nothing more. Nothing in the daemon
+    /// calls this module (it is compiled with `allow(dead_code)`).
     pub fn verify_scts(
         &self,
         scts: &[SignedCertificateTimestamp],
