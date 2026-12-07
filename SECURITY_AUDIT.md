@@ -1,5 +1,7 @@
 # SPINE Security Audit (internal review, refreshed 2026-11-23)
 
+**What this is.** An internal review written by the project itself from reading the source, not an independent audit and not a third-party assessment; no outside party has reviewed the handshake, the authority crate, the succession design or the wire. Its body was last refreshed 2026-11-23; later changes (the authority work through 2026-12-07) are described in `THREAT_MODEL.md`; that file and `HANDSHAKE-REVIEW.md` are the current statements of the threats and of the handshake. Treat any figure or status in this file that differs from those two, or from the verification log in `COMPLETION_PLAN.md`, as superseded.
+
 **Status of this document.** Refreshed 2026-11-23 from the source at `a4efd03` (branch `completion/agent-web`), for the seven-layer design and the verified behaviour of the code. This is an internal review by the project, not an independent audit. It certifies nothing: no FIPS 140-3, CMMC, SOC or similar claim is made. The previous text carried the title "SPINE v1.2.1 Security Audit", a v1.3.0 "closes every BLOCKER" statement, a CMMC practice table and test counts of 1,072; those were written against code that has since changed (the native wire, the Chameleon layer, the gateway, the crate set) and are replaced or removed here. Findings about code that no longer exists are kept only as short history. Nothing in this document was run: figures marked "log" come from the dated verification log in `COMPLETION_PLAN.md`; everything else was read in the source. Companion document: `THREAT_MODEL.md`, which states the adversary model and the per-threat residuals in full.
 
 ## 0. What is open, stated first
@@ -33,7 +35,7 @@ What the stack crates under `src/` use, from their manifests and code. "Validate
 | Primitive | Where | Crate and version (manifest) | Notes |
 | --- | --- | --- | --- |
 | ML-KEM-768 (FIPS 203) | mesh handshake (`spine-session`) | `ml-kem 0.2` | Ephemeral per connection |
-| Ed25519 | handshake, name records, mesh envelopes, authority grants, invocations, receipts, revocations | `ed25519-dalek 2` | `verify_strict` at `handshake.rs:168`, in `spine-name` records, `spine-mesh` `identity.rs` and throughout `spine-authority` (`grant.rs`, `invocation.rs`, `receipt.rs`, `revocation.rs`) |
+| Ed25519 | handshake, name records, mesh envelopes, authority grants, invocations, receipts, revocations | `ed25519-dalek 3` | `verify_strict` at `handshake.rs:168`, in `spine-name` records, `spine-mesh` `identity.rs` and throughout `spine-authority` (`grant.rs`, `invocation.rs`, `receipt.rs`, `revocation.rs`) |
 | AES-256-GCM | mesh frames | `aes-gcm 0.10` | Counter nonce per direction, counter as AAD (`handshake.rs:483`, `:509`) |
 | HKDF-SHA-256 | handshake key derivation | `hkdf 0.12` | Salt = hash of both handshake messages |
 | SHA-256 | names, resources, authority ids, operation hashes | `sha2 0.10` | |
@@ -151,7 +153,7 @@ Ratings are the reviewer's, not a standard score. "Open" means no change in the 
 
 ## 7. Verification
 
-Most recent CI figures on Linux: **63 suites, 1,593 passed, 0 failed, 3 ignored at `fce11b1`, 2026-11-23** (log). Every job read passed at that commit: lint, docs, MSRV, coverage, `research`, `wire-vectors`, and the tests on Linux, macOS and Windows. These figures were not re-run for this document and are not a statement about `a4efd03`. The earlier "1,072 passed / 0 failed / 5 ignored" figure and the "Build clean on Rust stable" line are replaced by this. What is not established by any job: the Go, Python, JS, browser and fuzz code (nothing builds them), the QUIC listener of the daemon, a research-off peer interoperating with a research-on peer, the formal models (written, not executed as proofs), benchmarks with security modes, Miri or sanitizers on the `unsafe` paths.
+Most recent CI figures on Linux: **68 suites, 2,169 passed, 0 failed, 3 ignored at `b31b86d`, 2026-12-07** (log, updated 2026-12-07; the body of this document was written at `a4efd03` and was not re-read against later code). The log records every job passing at that commit: lint, docs, MSRV, coverage, `research`, `research-feature-tests`, `wire-vectors`, `audit`, `deny`, and the tests on Linux, macOS and Windows. These figures were not re-run for this document. The earlier "1,072 passed / 0 failed / 5 ignored" figure and the "Build clean on Rust stable" line are replaced by this. What is not established by any job: the Go, Python, JS, browser and fuzz code (nothing builds them), the QUIC listener of the daemon, a research-off peer interoperating with a research-on peer, the formal models (written, not executed as proofs), benchmarks with security modes, Miri or sanitizers on the `unsafe` paths.
 
 ## 8. Stub and simulation markers
 
