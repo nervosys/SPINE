@@ -6244,12 +6244,16 @@ for i in [9] {
     // --- Event handlers: `on EVENT HANDLER` in an element body -------------
 
     fn events_of(source: &str) -> Vec<(String, String)> {
-        match &parse_source(source).unwrap()[0] {
-            HlsStatement::Element { events, .. } => events
+        let statements = parse_source(source).unwrap();
+        let element = statements
+            .iter()
+            .find(|s| matches!(s, HlsStatement::Element { .. }));
+        match element {
+            Some(HlsStatement::Element { events, .. }) => events
                 .iter()
                 .map(|e| (e.event_type.clone(), e.handler.clone()))
                 .collect(),
-            other => panic!("expected an element, got {other:?}"),
+            _ => panic!("expected an element in {statements:?}"),
         }
     }
 
