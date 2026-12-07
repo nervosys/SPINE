@@ -18,22 +18,22 @@
 //!
 //! # Usage
 //!
-//! ```ignore
+//! ```
+//! use spine_protocol::replay::{ReplayVerifier, TraceLog};
 //! use spine_protocol::Message;
-//! use spine_protocol::replay::{TraceLog, RecordingHandler, ReplayHandler};
+//! use std::time::Duration;
 //!
-//! // Record
-//! let trace = TraceLog::new();
-//! let mut handler = RecordingHandler::new(connection, trace.clone());
-//! handler.send(msg).await;
+//! // Record what was sent and received, with how long each took.
+//! let mut trace = TraceLog::with_session("example");
+//! trace.record_send(&Message::Ping { timestamp: 1 }, Duration::from_micros(100));
+//! trace.record_recv(&Message::Ping { timestamp: 2 }, Duration::from_micros(200));
 //!
-//! // Save
-//! trace.save("session.trace").unwrap();
-//!
-//! // Replay
-//! let trace = TraceLog::load("session.trace").unwrap();
-//! let replayer = ReplayHandler::new(trace);
-//! replayer.replay_and_verify().await;
+//! // `trace.save(path)` and `TraceLog::load(path)` keep a trace in a file;
+//! // `ReplayVerifier::from_file(path)` checks one from a file.
+//! let verifier = ReplayVerifier::new(trace);
+//! assert!(verifier.verify_serialization().unwrap().iter().all(|r| r.passed));
+//! assert!(verifier.verify_ordering().iter().all(|r| r.passed));
+//! assert_eq!(verifier.summary().total_entries, 2);
 //! ```
 
 use serde::{Deserialize, Serialize};

@@ -22,14 +22,24 @@
 //! # Usage
 //!
 //! Server-side (accepting WebSocket upgrades):
-//! ```rust,ignore
-//! let bridge = WebSocketBridge::accept(ws_stream).await?;
-//! // bridge implements TransportBackend — use directly with HyperTransport
+//! ```no_run
+//! use spine_transport::{TransportResult, WebSocketServerBridge};
+//!
+//! # async fn serve(tcp_stream: tokio::net::TcpStream) -> TransportResult<()> {
+//! // The bridge implements `TransportBackend`.
+//! let _bridge = WebSocketServerBridge::accept(tcp_stream).await?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Client-side (connecting to a WebSocket server):
-//! ```rust,ignore
-//! let bridge = WebSocketBridge::connect("ws://localhost:8083/ws").await?;
+//! ```no_run
+//! use spine_transport::{TransportResult, WebSocketBridge};
+//!
+//! # async fn dial() -> TransportResult<()> {
+//! let _bridge = WebSocketBridge::connect("ws://localhost:8083/ws").await?;
+//! # Ok(())
+//! # }
 //! ```
 
 use bytes::{Bytes, BytesMut};
