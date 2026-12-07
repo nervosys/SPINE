@@ -423,6 +423,20 @@ async fn gateway_authorised_path_against_a_node_in_mode_required() {
                 effect: "read",
             },
         );
+        // `execute_binary` is an irreversible invocation of `node/binaries`
+        // (`classify` in `spine-core/src/authority.rs`; spec 03, the command
+        // table), which `wide` does not cover. `programs` covers it, and a
+        // program of computation only (no `network`, `storage` or `search`).
+        let programs = issue(
+            &node.dir,
+            "programs",
+            &Grant {
+                seed: 5,
+                areas: &["binaries"],
+                actions: "invoke",
+                effect: "irreversible",
+            },
+        );
         let node_key = node_key_hex(NODE_SEED);
 
         // a. The covering chain: the commands reach the node and it answers
@@ -524,6 +538,44 @@ async fn gateway_authorised_path_against_a_node_in_mode_required() {
             .await;
             assert_eq!(status, 403, "{body}");
             assert_eq!(error_of(status, &body), CREDENTIALS_PIN_REFUSED);
+        }
+
+        // f. An HLS program through `POST /api/sessions/{id}/execute`: the
+        // gateway compiles it and sends `execute_binary`, which the `programs`
+        // chain covers, and the node's reply carries the program's result.
+        {
+            let state = gateway_state(&node, settings(&programs, &node_key));
+            let base = serve(state).await;
+            let id = create_session(&base, &node).await;
+            let (status, body) = http(
+                &base,
+                reqwest::Method::POST,
+                &format!("/api/sessions/{id}/execute"),
+                Some(r#"{"script":"text \"shown\"\nreturn 1 + 2\n"}"#),
+            )
+            .await;
+            assert_eq!(status, 200, "execute: {body}");
+            let value: serde_json::Value = serde_json::from_str(&body)
+                .unwrap_or_else(|e| panic!("execute: the body is not JSON ({e}): {body}"));
+            assert_eq!(value["result"]["value"].as_f64(), Some(3.0), "{body}");
+
+            // The `wide` chain does not cover `node/binaries`: the same
+            // request is refused by the node's gate, a 403.
+            let state = gateway_state(&node, settings(&wide, &node_key));
+            let base = serve(state).await;
+            let id = create_session(&base, &node).await;
+            let (status, body) = http(
+                &base,
+                reqwest::Method::POST,
+                &format!("/api/sessions/{id}/execute"),
+                Some(r#"{"script":"return 1\n"}"#),
+            )
+            .await;
+            assert_eq!(status, 403, "execute outside the chain: {body}");
+            assert!(
+                error_of(status, &body).contains("authority_step_"),
+                "execute outside the chain: {body}"
+            );
         }
     })
     .await
