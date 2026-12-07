@@ -116,6 +116,20 @@ struct SessionSnapshot {
     knowledge: std::collections::BTreeMap<String, Vec<KnowledgeEntry>>,
 }
 
+/// The knowledge buckets the cluster fills, which belong to no session:
+/// `cluster_shared` for synced knowledge and `cluster_consensus` for committed
+/// proposals. Both are saved with the snapshot, so both are kept on restore.
+const CLUSTER_KNOWLEDGE_BUCKETS: [&str; 2] = ["cluster_shared", "cluster_consensus"];
+
+/// Drops restored knowledge that belongs to nothing: a bucket that is neither
+/// a cluster bucket nor the knowledge of a session that was kept.
+fn retain_restorable_knowledge(
+    knowledge: &mut std::collections::BTreeMap<String, Vec<KnowledgeEntry>>,
+    has_session: impl Fn(&str) -> bool,
+) {
+    knowledge.retain(|id, _| CLUSTER_KNOWLEDGE_BUCKETS.contains(&id.as_str()) || has_session(id));
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct KnowledgeEntry {
     key: String,
@@ -406,7 +420,8 @@ impl BrowserState {
             "persisted session count exceeds configured limit"
         );
         anyhow::ensure!(
-            snapshot.knowledge.len() <= self.config.server.max_sessions + 1,
+            snapshot.knowledge.len()
+                <= self.config.server.max_sessions + CLUSTER_KNOWLEDGE_BUCKETS.len(),
             "persisted knowledge count exceeds configured limit"
         );
         let now = unix_now();
@@ -427,9 +442,10 @@ impl BrowserState {
             );
             true
         });
-        snapshot
-            .knowledge
-            .retain(|id, _| id == "cluster_shared" || snapshot.sessions.contains_key(id));
+        // The cluster buckets survive a restart like a session's knowledge does;
+        // restored entries are charged to the byte budget below.
+        let sessions = &snapshot.sessions;
+        retain_restorable_knowledge(&mut snapshot.knowledge, |id| sessions.contains_key(id));
         // Commit migration/expiry before exposing state or starting listeners. Fail closed on corruption.
         spine_core::session_store::write(manifest, &snapshot)?;
         for (id, session) in snapshot.sessions {
@@ -3499,6 +3515,25 @@ mod tests {
         // Both buckets drew on the one budget.
         assert!(state.knowledge_budget.used() > 0);
         assert!(state.knowledge_budget.used() <= spine_core::knowledge::MAX_KNOWLEDGE_BYTES);
+    }
+
+    /// Restoring a snapshot keeps both cluster buckets and the knowledge of a
+    /// kept session, and drops knowledge of a session that was not kept.
+    #[test]
+    fn restore_keeps_both_cluster_buckets() {
+        let entry = KnowledgeEntry {
+            key: "k".to_string(),
+            value: serde_json::json!(1),
+            tags: Vec::new(),
+            timestamp_ns: 0,
+        };
+        let mut knowledge = std::collections::BTreeMap::new();
+        for bucket in ["cluster_shared", "cluster_consensus", "kept", "expired"] {
+            knowledge.insert(bucket.to_string(), vec![entry.clone()]);
+        }
+        retain_restorable_knowledge(&mut knowledge, |id| id == "kept");
+        let left: Vec<&str> = knowledge.keys().map(String::as_str).collect();
+        assert_eq!(left, ["cluster_consensus", "cluster_shared", "kept"]);
     }
 
     #[tokio::test]
