@@ -44,13 +44,17 @@ const DEFAULT_SPINE_TOML_TLS: &str = r#"# SPINE Server Configuration (TLS enable
 # See https://github.com/nervosys/SPINE for documentation
 
 [server]
-# Every interface. This is valid only because `mutual_tls = true` under [tls]
+# Loopback, so a new node is reached only from this machine. The health and
+# metrics listener (`metrics_port`) binds this same host and has no
+# authentication of its own. To accept remote clients, set host = "0.0.0.0"
+# (every interface): that is valid only because `mutual_tls = true` under [tls]
 # identifies each client by a certificate signed by `ca_path`; every native
-# client has full control of this node. Without mutual TLS, a host that is not
-# loopback is refused at startup unless `allow_unauthenticated_remote = true`
-# is set here, which says the network itself is trusted. For a node reached
-# only from this machine, use host = "127.0.0.1".
-host = "0.0.0.0"
+# client has full control of this node. Widening it also exposes `metrics_port`,
+# so firewall that port to the monitoring network. Without mutual TLS, a host
+# that is not loopback is refused at startup unless
+# `allow_unauthenticated_remote = true` is set here, which says the network
+# itself is trusted.
+host = "127.0.0.1"
 port = 8443
 ws_port_offset = 1
 quic_port_offset = 2
@@ -305,7 +309,8 @@ mod tests {
     #[test]
     fn the_tls_template_is_mutual_tls_and_does_not_set_the_unauthenticated_flag() {
         let config = parse(DEFAULT_SPINE_TOML_TLS);
-        assert_eq!(config.server.host, "0.0.0.0");
+        // Loopback by default: the metrics listener binds the same host.
+        assert_eq!(config.server.host, "127.0.0.1");
         assert!(config.tls.enabled && config.tls.mutual_tls);
         assert!(!config.server.allow_unauthenticated_remote);
         config.validate().unwrap();
