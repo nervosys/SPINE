@@ -52,3 +52,39 @@ let html = client.get_raw_html().await?;
 Both `get_ur` and `get_raw_html` need a loaded page. Without a prior
 `navigate` the daemon answers `no_page_loaded`; see
 [Connecting](./connecting.md#errors) for how to read the code.
+
+## Labelled content
+
+Content from the network is data, not instructions. Each of these methods has
+a `_labelled` form that returns the content with a label saying where it came
+from and what this client checked. The plain methods are unchanged.
+
+```rust
+// A page: unsigned third-party content from the URL passed to `navigate`.
+client.navigate("https://example.com/").await?;
+let page = client.get_raw_html_labelled().await?;
+println!("{}", page.provenance());
+// UNSIGNED third-party content from https://example.com/, 1,234 bytes, ~309 tokens
+
+// Its parsed form: derived from the page, by spine.html/parse.
+let ur = client.get_ur_labelled().await?;
+
+// A named resource: signed, and verified by this client against the record.
+let doc = client.fetch_resource_labelled("spine://did:.../doc").await?;
+assert!(doc.provenance().is_signed());
+
+// For a model: the content in a data fence, label on the opening line.
+if let Ok(text) = doc.into_text() {
+    prompt.push_str(&text.fenced());
+}
+```
+
+`get_raw_html_labelled` and `get_ur_labelled` need the URL, which the client
+records from its own successful `navigate`; on a connection that has not
+navigated they return an error. The label is computed by the client and is not
+carried on the wire or signed in its own right, so it is not evidence for a
+third party. `approx_tokens` is `ceil(bytes / 4)` for text and independent of
+any model's tokenizer: use it to size things, never for billing or limits. The
+fence is a convention that marks data; it does not stop a model following
+instructions written inside it. See `docs/spec/04-objects.md`, "Content
+provenance label (client-computed)".

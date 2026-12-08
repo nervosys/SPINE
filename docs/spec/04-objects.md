@@ -329,14 +329,66 @@ Observed consequences of the code, for a reader relying on the output:
 
 Schemas are identified by a free-form `name` string held in an in-process registry. They are not content-addressed and not published as objects.
 
+## Content provenance label (client-computed), 2026-12-07
+
+The SDK (`spine-agent`, `src/spine-agent/src/provenance.rs`) attaches a label to content it returns through the `_labelled` methods. Nothing on the native wire changed: no message, command, response, frame or vector is touched, and no mesh message. The label is computed by the client from checks the client itself performed, on data it already held.
+
+### Fields
+
+`Labelled<T>` is the content with its `Provenance`; the content is data and nothing in it is an instruction. `Provenance` has:
+
+| Field | Meaning |
+| --- | --- |
+| `origin` | One of the four variants below. |
+| `size_bytes` | Size of the content in bytes. For derived content, of its JSON form. |
+| `approx_tokens` | `ceil(size_bytes / 4)` when the content is text, else absent. |
+| `verified` | True only for `SignedRecord` and `ContentAddressed`: this client checked the bytes against a hash. |
+
+### When each origin is assigned
+
+- `SignedRecord { name, signer, sequence, content_hash, content_type }`: assigned in `assemble` (`spine-agent/src/resources.rs`), the end of every retrieval (`read_resource_labelled`, `fetch_resource_labelled` and their `_with` and `_with_log` forms). It is reached only after `authorise` judged the record (signature under the key in the name, or under the key the name's succession log makes current), after the record was checked for expiry and post-dating, after every chunk passed the checks of section 3.3, and after `verify_resource` accepted the assembled bytes and content type against the record's signed resource id. The fields are the record's own. `signer` is the key in the name; for a rotated name that is the inception key, and the record was signed by the current key. A failure at any step is the error of the unlabelled call and there is no label.
+- `ContentAddressed { content_hash, content_type }`: defined, not produced. There is no SDK fetch by bare content id (`blob:` names do not resolve, section 2.2).
+- `UnsignedThirdParty { url }`: assigned by `get_raw_html_labelled` (`spine-agent/src/lib.rs`). The URL is the one this client passed to its last successful `navigate`, recorded on the client (`page_url`). The daemon refuses redirects (`outbound_redirect_denied`), so it is also the URL fetched, as far as the node reports; the client cannot verify that. A refused navigation does not change it, as the daemon keeps the previous page. If this connection has not navigated, the URL is unknown and the labelled call is an error. A page the node holds for this connection but that this client did not load is therefore not labelled. `verified` is false.
+- `Derived { from, by }`: assigned by `get_ur_labelled` with `by = "spine.html/parse"` and `from` the page's label. `verified` is false. `execute_hls` has no source content and is left unlabelled.
+
+### Token estimate
+
+`estimate_tokens(content_type, byte_len)` is `ceil(byte_len / 4)` for `text/*`, `application/json`, `application/xml` and types ending `+json` or `+xml` (parameters and case ignored), and absent for everything else. It is an estimate independent of any model's tokenizer, for sizing and display; it must not be used for billing or hard limits.
+
+### What a label is not
+
+A label is not carried on the wire and is not signed as an object in its own right. The plan item "a signed provenance label on every object" is met only in this sense: the signed origin rests on the record signature the client verified. A label is not transferable evidence: a second party who is given one has only the first party's word. `Labelled` cannot be built outside the crate and `Provenance` has no `Deserialize`, so an application cannot mint a signed label; a bare `Provenance` value its holder owns can be edited, and carries no weight for that reason.
+
+### Other surfaces
+
+- `Labelled<String>::fenced` wraps content in a fence whose delimiter is longer than any backtick run in the content and whose first line carries the label, for handing to a model. A convention, not a defence.
+- The gateway adds an optional `provenance` object to the JSON of `GET /api/sessions/{id}/html` and `/ur` (schema `ProvenanceInfo`), with `verified` meaning verified by the gateway. `GET /v1/resources` returns raw bytes and gains nothing (no header was invented). `/api/parse`, which parses HTML the caller sent, and the name routes, which return records, are unchanged.
+- `AgentClient::get_ur` now reads the representation from the `parsed_ur` member of the daemon's `GetUR` answer (it deserialised the whole answer before, which has the other shape in section 6.1).
+
+### Provisional decisions (the owner's to overturn)
+
+1. A label is client-side only. Alternative: carry it on the wire, which is a wire revision.
+2. `signer` is the key in the name, not the key that signed a rotated name's record.
+3. The page URL is the URL the client asked for, and a client that did not navigate gets an error rather than an "unknown" label.
+4. The token estimate is bytes over four.
+5. `Derived` is never `verified`, and `is_third_party` follows a derivation to its source while `is_signed` does not.
+
+### Remaining (not done)
+
+- Wire-carried labels, so a label can survive a transfer to another party.
+- Parser spans tagged with their source object: `UnifiedRepresentation` is a wire type.
+- Labels on tool results inside the node (`spine.html/parse` and the rest, `05-interaction.md`).
+- Schema-typed objects (section 7, first item).
+- A fetch by bare content id, the only producer of `ContentAddressed`.
+
 ## 7. Gaps against the target design
 
 Target: `docs/FIRST_PRINCIPLES.md` line 42. Each item states the as-built position.
 
 - [ ] **Schema-identified typed objects.** Not present. A resource is bytes plus a `content_type` that is bound into the resource id (section 2.6) but is otherwise a free-text label. `NameRecord` has no schema or type identifier field (`record.rs:53-85`). Extraction schemas are named by a local string and are not part of any record (section 6.4).
 - [ ] **Object graph.** Partial. Records carry typed `links` (section 5) and the frontier can traverse them, but links are unauthenticated hints in two fields, the relation set is closed except for `Other`, no relation is checked against content, and `CrawlNames` reads only the local store.
-- [ ] **Provenance label carried to the caller.** Absent. `NameProvenance` describes a lookup, not content (section 3.6). `ResourceChunk`, `RetrievedResource`, `UnifiedRepresentation`, `GetUR` and the `spine.html/parse` result carry no source name, signer, signed-or-unsigned flag or fetch origin (`resource.rs:9-18`, `resources.rs:13-18`, `lib.rs:30-35`, `main.rs:969-977`). `Navigate` stores fetched HTML in the session and returns only `status` and `session_id` (`main.rs:943-948`).
-- [ ] **Declared token size.** Absent. The only declared size is `total_bytes` in bytes, delivered inside chunks after the first request (`resource.rs:13`). The record has no size field and no token estimate.
+- [ ] **Provenance label carried to the caller.** Absent. `NameProvenance` describes a lookup, not content (section 3.6). `ResourceChunk`, `RetrievedResource`, `UnifiedRepresentation`, `GetUR` and the `spine.html/parse` result carry no source name, signer, signed-or-unsigned flag or fetch origin (`resource.rs:9-18`, `resources.rs:13-18`, `lib.rs:30-35`, `main.rs:969-977`). `Navigate` stores fetched HTML in the session and returns only `status` and `session_id` (`main.rs:943-948`). Note (2026-12-07): the SDK now computes a label on the client side and returns it through `_labelled` methods, and the gateway's page routes carry it; it is not on the wire. See "Content provenance label (client-computed), 2026-12-07"; its remaining list is not empty, so this item stays open.
+- [ ] **Declared token size.** Absent. The only declared size is `total_bytes` in bytes, delivered inside chunks after the first request (`resource.rs:13`). The record has no size field and no token estimate. Note (2026-12-07): the client now computes size in bytes and a neutral token estimate for the content it returns (same section); the record still declares neither, and a size is known only after the fetch, so this stays open.
 - [ ] **Budgeted representations.** Absent. A resource has one representation; `ReadResource` has no budget parameter. `Rel::Alternate` exists as a link relation (`link.rs:29-30`) but nothing selects among alternates by size.
 - [ ] **Data cannot instruct (typing).** Absent. The parser emits text, links and `Button` and `Input` elements as ordinary data (`lib.rs:37-85`), with no marker that the content is untrusted data and no span-level source tag. Tool results are untyped JSON (`05-interaction.md`, section 2). Nothing in the type system separates reader-addressed instructions from content.
 - [ ] **Streaming beyond 8 MiB.** Absent. 8 MiB is a hard cap enforced at publish, store and client. Ranged chunking exists. Since 2026-11-21 blobs are stored as bytes and hashed at most once per process per blob, so cost no longer grows with size times chunk count, but a chunk read still loads the whole blob unless it is the most recently read one.
