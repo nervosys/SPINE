@@ -1060,6 +1060,41 @@ async fn discover_fetch_restart_and_renew_over_independent_nodes() {
             }
             other => panic!("resource label is {other:?}"),
         }
+        // Fetch at a budget: a budget below the object is refused with the
+        // typed error and no label; one at the object returns the same bytes
+        // and label. `max_tokens` is ignored for this non-text content.
+        let size = bytes.len() as u64;
+        let refused = agent
+            .fetch_resource_within_with(
+                &name.to_string(),
+                spine_agent::resources::FetchPolicy::allow_private(),
+                spine_agent::FetchBudget::bytes(size - 1),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.downcast_ref::<spine_agent::ResourceError>(),
+            Some(&spine_agent::ResourceError::OverBudget {
+                bytes: size,
+                declared: true,
+                budget_bytes: size - 1,
+            })
+        );
+        let within = agent
+            .fetch_resource_within_with(
+                &name.to_string(),
+                spine_agent::resources::FetchPolicy::allow_private(),
+                spine_agent::FetchBudget {
+                    max_bytes: Some(size),
+                    max_tokens: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(within.content(), &bytes);
+        assert!(within.provenance().is_signed() && within.provenance().verified);
+        assert_eq!(within.provenance().size_bytes, size);
+        assert_eq!(within.provenance().origin, label.origin);
         eprintln!("resource acceptance: remote resource fetched; restarting publisher");
         drop(origin);
         drop(first);

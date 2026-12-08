@@ -1,4 +1,5 @@
 //! Resolution followed by bounded transfer and end-to-end content validation.
+use crate::budget::{FetchBudget, ResourceError};
 use crate::names::combine_logs;
 use crate::provenance::{Labelled, Provenance};
 use crate::AgentClient;
@@ -93,6 +94,38 @@ pub fn is_restricted_destination(ip: IpAddr) -> bool {
 /// check: the id commits to both the type and the bytes.
 fn check_assembled(hash: &[u8; 32], content_type: &str, data: &[u8]) -> Result<()> {
     verify_resource(hash, content_type, data).context("resource integrity check failed")
+}
+
+/// The size of the first chunk request under `budget`. Until the first chunk
+/// names the content type only `max_bytes` can bound it; it asks for no more
+/// than one byte past that bound, which is already enough to refuse. Chunk
+/// sizes on the wire are 1 through `MAX_RESOURCE_CHUNK`.
+fn first_chunk_request(budget: Option<FetchBudget>) -> u32 {
+    budget
+        .and_then(|b| b.byte_bound_untyped())
+        .map_or(MAX_RESOURCE_CHUNK, |bound| {
+            bound
+                .saturating_add(1)
+                .clamp(1, u64::from(MAX_RESOURCE_CHUNK)) as u32
+        })
+}
+
+/// The budget's verdict on a chunk just received: first the total the node
+/// declares, then the bytes received so far. An error ends the read before the
+/// next chunk is requested and before any label can be built.
+fn admit_chunk(
+    budget: Option<FetchBudget>,
+    content_type: &str,
+    declared_total: u64,
+    received: u64,
+) -> Result<(), ResourceError> {
+    match budget {
+        Some(budget) => {
+            budget.check(content_type, declared_total, true)?;
+            budget.check(content_type, received, false)
+        }
+        None => Ok(()),
+    }
 }
 
 /// The end of every retrieval: verify the assembled bytes and content type
@@ -326,7 +359,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
         record: NameRecord,
         log: Option<&SuccessionLog>,
     ) -> Result<RetrievedResource> {
-        Ok(self.read_resource_checked(record, log).await?.0)
+        Ok(self.read_resource_checked(record, log, None).await?.0)
     }
 
     /// [`Self::read_resource`] with a provenance label: the bytes, labelled
@@ -348,7 +381,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
         record: NameRecord,
         log: Option<&SuccessionLog>,
     ) -> Result<Labelled<Vec<u8>>> {
-        let (resource, label) = self.read_resource_checked(record, log).await?;
+        let (resource, label) = self.read_resource_checked(record, log, None).await?;
+        Ok(Labelled::new(resource.data, label))
+    }
+
+    /// [`Self::read_resource_labelled`] within a [`FetchBudget`].
+    ///
+    /// The whole verified object is returned, or an error: there is no
+    /// truncation, because a prefix cannot be verified against the resource id
+    /// and an unverified prefix must not carry a signed label. An object over
+    /// the budget is [`ResourceError::OverBudget`] and there is no label. The
+    /// size is checked against the total the serving node declares in the
+    /// first chunk (the record signs none: it is a claim), so no chunk past
+    /// the first is requested for an object declared over budget, and the
+    /// bytes received are checked too. `max_tokens` applies to text content
+    /// only and is ignored for any other content type.
+    pub async fn read_resource_within(
+        &mut self,
+        record: NameRecord,
+        budget: FetchBudget,
+    ) -> Result<Labelled<Vec<u8>>> {
+        self.read_resource_within_with_log(record, None, budget)
+            .await
+    }
+
+    /// [`Self::read_resource_within`] with the name's succession log, as
+    /// [`Self::read_resource_with_log`].
+    pub async fn read_resource_within_with_log(
+        &mut self,
+        record: NameRecord,
+        log: Option<&SuccessionLog>,
+        budget: FetchBudget,
+    ) -> Result<Labelled<Vec<u8>>> {
+        let (resource, label) = self
+            .read_resource_checked(record, log, Some(budget))
+            .await?;
         Ok(Labelled::new(resource.data, label))
     }
 
@@ -359,6 +426,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
         &mut self,
         record: NameRecord,
         log: Option<&SuccessionLog>,
+        budget: Option<FetchBudget>,
     ) -> Result<(RetrievedResource, Provenance)> {
         let fetched;
         let log = match log {
@@ -383,13 +451,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
         let mut data = Vec::new();
         let mut expected_total = None;
         let mut content_type = None;
+        // Until the first chunk names the content type, only `max_bytes` can
+        // bound the request; the first chunk is asked for no more than one byte
+        // past it, which is already enough to refuse.
+        let first_chunk = first_chunk_request(budget);
         loop {
+            let want = if data.is_empty() {
+                first_chunk
+            } else {
+                MAX_RESOURCE_CHUNK
+            };
             let chunk: ResourceChunk = tokio::time::timeout(
                 Duration::from_secs(30),
                 self.send_request(BrowserCommand::ReadResource {
                     hash,
                     offset: data.len() as u64,
-                    max_bytes: MAX_RESOURCE_CHUNK,
+                    max_bytes: want,
                 }),
             )
             .await
@@ -413,6 +490,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
                     .is_none_or(|t| t == &chunk.content_type),
                 "content type changed during transfer"
             );
+            // The declared total is the node's claim, not signed; it is
+            // refused before any further chunk is requested.
+            admit_chunk(
+                budget,
+                &chunk.content_type,
+                chunk.total_bytes,
+                (data.len() as u64).saturating_add(chunk.data.len() as u64),
+            )?;
             expected_total = Some(chunk.total_bytes);
             content_type = Some(chunk.content_type);
             data.extend_from_slice(&chunk.data);
@@ -490,7 +575,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
         policy: FetchPolicy,
         log: Option<&SuccessionLog>,
     ) -> Result<RetrievedResource> {
-        Ok(self.fetch_resource_checked(name, policy, log).await?.0)
+        Ok(self
+            .fetch_resource_checked(name, policy, log, None)
+            .await?
+            .0)
     }
 
     /// [`Self::fetch_resource`] with a provenance label, as
@@ -519,7 +607,55 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
         policy: FetchPolicy,
         log: Option<&SuccessionLog>,
     ) -> Result<Labelled<Vec<u8>>> {
-        let (resource, label) = self.fetch_resource_checked(name, policy, log).await?;
+        let (resource, label) = self.fetch_resource_checked(name, policy, log, None).await?;
+        Ok(Labelled::new(resource.data, label))
+    }
+
+    /// [`Self::fetch_resource_labelled`] within a [`FetchBudget`], with the
+    /// default destination policy. See [`Self::fetch_resource_within_with_log`].
+    pub async fn fetch_resource_within(
+        &mut self,
+        name: &str,
+        budget: FetchBudget,
+    ) -> Result<Labelled<Vec<u8>>> {
+        self.fetch_resource_within_with(name, FetchPolicy::default(), budget)
+            .await
+    }
+
+    /// [`Self::fetch_resource_within`] with an explicit destination policy.
+    pub async fn fetch_resource_within_with(
+        &mut self,
+        name: &str,
+        policy: FetchPolicy,
+        budget: FetchBudget,
+    ) -> Result<Labelled<Vec<u8>>> {
+        self.fetch_resource_within_with_log(name, policy, None, budget)
+            .await
+    }
+
+    /// [`Self::fetch_resource_labelled_with_log`] within a [`FetchBudget`].
+    ///
+    /// The whole verified object is returned with its `SignedRecord` label, or
+    /// an error; nothing is truncated (a prefix cannot be verified against the
+    /// resource id, and an unverified prefix must not carry a signed label).
+    /// The signed record declares no size or content type, so the budget is
+    /// enforced against the total the origin declares in its first chunk
+    /// (unsigned: a claim) and against the bytes received: an object over
+    /// budget is [`ResourceError::OverBudget`], with no further chunk
+    /// requested after the first. Other origins of the record are still tried,
+    /// since one origin's claimed size says nothing about another's, and the
+    /// over-budget error is the result if none succeeds. `max_tokens` applies
+    /// to text content only and is ignored for other content types.
+    pub async fn fetch_resource_within_with_log(
+        &mut self,
+        name: &str,
+        policy: FetchPolicy,
+        log: Option<&SuccessionLog>,
+        budget: FetchBudget,
+    ) -> Result<Labelled<Vec<u8>>> {
+        let (resource, label) = self
+            .fetch_resource_checked(name, policy, log, Some(budget))
+            .await?;
         Ok(Labelled::new(resource.data, label))
     }
 
@@ -528,10 +664,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
         name: &str,
         policy: FetchPolicy,
         log: Option<&SuccessionLog>,
+        budget: Option<FetchBudget>,
     ) -> Result<(RetrievedResource, Provenance)> {
         tokio::time::timeout(
             FETCH_DEADLINE,
-            self.fetch_resource_unbounded(name, policy, log),
+            self.fetch_resource_unbounded(name, policy, log, budget),
         )
         .await
         .map_err(|_| {
@@ -547,6 +684,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
         name: &str,
         policy: FetchPolicy,
         log: Option<&SuccessionLog>,
+        budget: Option<FetchBudget>,
     ) -> Result<(RetrievedResource, Provenance)> {
         let resolution = self
             .resolve_name_verified(name, None)
@@ -570,6 +708,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
             .validate_not_postdated(now)
             .context("resource binding is post-dated")?;
         let mut failures = Vec::new();
+        let mut over_budget: Option<anyhow::Error> = None;
         for endpoint in record.endpoints_by_priority() {
             if endpoint.transport != "tcp" {
                 continue;
@@ -608,17 +747,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
                 match origin {
                     Ok(Ok(mut origin)) => {
                         match origin
-                            .read_resource_checked(record.clone(), Some(log))
+                            .read_resource_checked(record.clone(), Some(log), budget)
                             .await
                         {
                             Ok(resource) => return Ok(resource),
-                            Err(error) => failures.push(error.to_string()),
+                            Err(error) => {
+                                failures.push(error.to_string());
+                                if over_budget.is_none()
+                                    && error.downcast_ref::<ResourceError>().is_some()
+                                {
+                                    over_budget = Some(error);
+                                }
+                            }
                         }
                     }
                     Ok(Err(_)) => failures.push("origin connection failed".into()),
                     Err(_) => failures.push("origin connection timed out".into()),
                 }
             }
+        }
+        if let Some(error) = over_budget {
+            return Err(error);
         }
         anyhow::bail!("no TCP origin completed transfer: {}", failures.join("; "))
     }
@@ -641,6 +790,61 @@ mod tests {
         assert_eq!(
             err.downcast_ref::<spine_name::NameError>(),
             Some(&spine_name::NameError::InvalidContentType)
+        );
+    }
+
+    #[test]
+    fn an_over_budget_object_is_refused_and_no_label_is_built() {
+        let bytes = vec![1u8; 100];
+        let id = resource_id("application/octet-stream", &bytes).unwrap();
+        // The first chunk declares 100 bytes against a budget of 99: refused on
+        // the declared size, before a second chunk is asked for.
+        let budget = Some(FetchBudget::bytes(99));
+        let refusal = admit_chunk(budget, "application/octet-stream", 100, 64).unwrap_err();
+        assert_eq!(
+            refusal,
+            ResourceError::OverBudget {
+                bytes: 100,
+                declared: true,
+                budget_bytes: 99
+            }
+        );
+        // A node that under-declares and sends more is stopped on the count.
+        let refusal = admit_chunk(budget, "application/octet-stream", 50, 100).unwrap_err();
+        assert!(matches!(
+            refusal,
+            ResourceError::OverBudget {
+                bytes: 100,
+                declared: false,
+                budget_bytes: 99
+            }
+        ));
+        // At the bound, and with no budget, the chunk is admitted and the
+        // object then verifies and is labelled as before.
+        assert!(admit_chunk(Some(FetchBudget::bytes(100)), "text/plain", 100, 100).is_ok());
+        assert!(admit_chunk(None, "text/plain", u64::MAX, u64::MAX).is_ok());
+        // Text tokens: 100 bytes is 25 tokens.
+        assert!(admit_chunk(Some(FetchBudget::tokens(25)), "text/plain", 100, 100).is_ok());
+        assert!(admit_chunk(Some(FetchBudget::tokens(24)), "text/plain", 100, 100).is_err());
+        assert!(admit_chunk(Some(FetchBudget::tokens(1)), "image/png", 100, 100).is_ok());
+        let mut record =
+            NameRecord::new(spine_name::SpineUri::did([7; 32]), 1, 1_700_000_000).unwrap();
+        record.content_hash = Some(id);
+        assert!(assemble(record, id, "application/octet-stream".into(), bytes).is_ok());
+    }
+
+    #[test]
+    fn the_first_chunk_is_never_larger_than_the_budget_allows() {
+        assert_eq!(first_chunk_request(None), MAX_RESOURCE_CHUNK);
+        assert_eq!(
+            first_chunk_request(Some(FetchBudget::tokens(5))),
+            MAX_RESOURCE_CHUNK
+        );
+        assert_eq!(first_chunk_request(Some(FetchBudget::bytes(0))), 1);
+        assert_eq!(first_chunk_request(Some(FetchBudget::bytes(9))), 10);
+        assert_eq!(
+            first_chunk_request(Some(FetchBudget::bytes(u64::MAX))),
+            MAX_RESOURCE_CHUNK
         );
     }
 

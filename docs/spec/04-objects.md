@@ -381,6 +381,43 @@ A label is not carried on the wire and is not signed as an object in its own rig
 - Schema-typed objects (section 7, first item).
 - A fetch by bare content id, the only producer of `ContentAddressed`.
 
+## Fetch at a budget (client-side), 2026-12-07
+
+A caller can bound what one resource fetch costs. Nothing here changes the wire: no message, frame, CBOR body, vector, mesh message or signed byte differs. The code is in `spine-agent` (`budget.rs`, `resources.rs`).
+
+### What is known about size before the bytes
+
+- **Signed:** the resource id in the record (`content_hash`). It is SHA-256 over a domain prefix, the content type, the byte length and the bytes (`resource_id`), so it commits to the exact length and the content type, but it does not state either: nothing in the record or the id can be read as a size or a type without the bytes.
+- **Claimed only, by the serving node:** `total_bytes` and `content_type` in each `ResourceChunk`. The client first sees them in the first chunk, after one request. Nothing checks them until the whole object is assembled and verified against the id. The node can claim a size that is too large (to cause a refusal) or too small (the client already refuses bytes past the declared total, and the id check fails at the end).
+- **Not available:** a size from the name record, from the name resolution, or from the id. So there is no way to refuse before any chunk is requested, and no cheap size call. A `resource_size(name)` was not added because it could only be answered by asking an origin for a chunk, and its answer would be unsigned (`signed: false` always); it adds nothing the first chunk of a budgeted fetch does not.
+
+### API
+
+`FetchBudget { max_bytes: Option<u64>, max_tokens: Option<u64> }` and the labelled variants `read_resource_within`, `read_resource_within_with_log`, `fetch_resource_within`, `fetch_resource_within_with` and `fetch_resource_within_with_log`. The existing methods are unchanged. The refusal is `ResourceError::OverBudget { bytes, declared, budget_bytes }`, found in the returned `anyhow::Error` with `downcast_ref`.
+
+### Rules
+
+1. The first chunk is requested at no more than `max_bytes + 1` bytes (at least 1, at most the usual chunk size) when `max_bytes` is set.
+2. When the first chunk arrives, its declared total is checked against the byte bound for its content type. Over the bound is `OverBudget` with `declared: true`, and no later chunk is requested.
+3. The bytes received are also checked against the bound after every chunk, `declared: false`, so the download stops as soon as it passes the budget and never buffers past it by more than one chunk.
+4. `max_tokens` applies to text content types only, by the definition of `estimate_tokens` (`ceil(bytes / 4)`). It becomes a byte bound of `max_tokens * 4` (saturating) and is enforced as in rules 2 and 3. It cannot be applied before the content type is known, which is at the first chunk. For other content types it is ignored. With both limits set the smaller byte bound applies.
+5. There is no truncation. A truncated object cannot be verified against the resource id, and an unverified prefix must not carry a signed label, so a budgeted fetch returns the whole verified object with its `SignedRecord` label, or an error and no label.
+6. `fetch_resource_within*` tries the record's other origins after an over-budget refusal, since one node's claimed size says nothing about another's, and returns the over-budget error if none succeeds.
+
+### Provisional decisions (the owner's to overturn)
+
+1. The budget is enforced at the first chunk, not before any request, because nothing signed declares a size.
+2. No truncation and no partial result.
+3. `max_tokens` is ignored for non-text content rather than refusing it.
+4. No separate size call (see above).
+5. The error enum is new (`ResourceError`): the SDK had no error enum for resources, only `anyhow` with `NameError` inside.
+
+### Remaining (not done)
+
+- A signed size and content type in the record, so a client can refuse before the first chunk. That changes the signed bytes of a record: a wire revision.
+- A budget on the daemon's own fetches and on the gateway's `/v1/resources`.
+- Selecting among alternate representations by size (section 7).
+
 ## 7. Gaps against the target design
 
 Target: `docs/FIRST_PRINCIPLES.md` line 42. Each item states the as-built position.
@@ -388,8 +425,8 @@ Target: `docs/FIRST_PRINCIPLES.md` line 42. Each item states the as-built positi
 - [ ] **Schema-identified typed objects.** Not present. A resource is bytes plus a `content_type` that is bound into the resource id (section 2.6) but is otherwise a free-text label. `NameRecord` has no schema or type identifier field (`record.rs:53-85`). Extraction schemas are named by a local string and are not part of any record (section 6.4).
 - [ ] **Object graph.** Partial. Records carry typed `links` (section 5) and the frontier can traverse them, but links are unauthenticated hints in two fields, the relation set is closed except for `Other`, no relation is checked against content, and `CrawlNames` reads only the local store.
 - [ ] **Provenance label carried to the caller.** Absent. `NameProvenance` describes a lookup, not content (section 3.6). `ResourceChunk`, `RetrievedResource`, `UnifiedRepresentation`, `GetUR` and the `spine.html/parse` result carry no source name, signer, signed-or-unsigned flag or fetch origin (`resource.rs:9-18`, `resources.rs:13-18`, `lib.rs:30-35`, `main.rs:969-977`). `Navigate` stores fetched HTML in the session and returns only `status` and `session_id` (`main.rs:943-948`). Note (2026-12-07): the SDK now computes a label on the client side and returns it through `_labelled` methods, and the gateway's page routes carry it; it is not on the wire. See "Content provenance label (client-computed), 2026-12-07"; its remaining list is not empty, so this item stays open.
-- [ ] **Declared token size.** Absent. The only declared size is `total_bytes` in bytes, delivered inside chunks after the first request (`resource.rs:13`). The record has no size field and no token estimate. Note (2026-12-07): the client now computes size in bytes and a neutral token estimate for the content it returns (same section); the record still declares neither, and a size is known only after the fetch, so this stays open.
-- [ ] **Budgeted representations.** Absent. A resource has one representation; `ReadResource` has no budget parameter. `Rel::Alternate` exists as a link relation (`link.rs:29-30`) but nothing selects among alternates by size.
+- [ ] **Declared token size.** Absent. The only declared size is `total_bytes` in bytes, delivered inside chunks after the first request (`resource.rs:13`). The record has no size field and no token estimate. Note (2026-12-07): the client now computes size in bytes and a neutral token estimate for the content it returns (same section); the record still declares neither, and a size is known only after the fetch, so this stays open. Note (2026-12-07): a caller can now bound a fetch by bytes or text tokens, enforced at the first chunk against the node's unsigned claim ("Fetch at a budget"); the record still declares no size, so this stays open.
+- [ ] **Budgeted representations.** Absent. A resource has one representation; `ReadResource` has no budget parameter. `Rel::Alternate` exists as a link relation (`link.rs:29-30`) but nothing selects among alternates by size. Note (2026-12-07): the client can refuse an object over a budget but not choose a smaller alternate, and `ReadResource` still has no budget parameter, so this stays open.
 - [ ] **Data cannot instruct (typing).** Absent. The parser emits text, links and `Button` and `Input` elements as ordinary data (`lib.rs:37-85`), with no marker that the content is untrusted data and no span-level source tag. Tool results are untyped JSON (`05-interaction.md`, section 2). Nothing in the type system separates reader-addressed instructions from content.
 - [ ] **Streaming beyond 8 MiB.** Absent. 8 MiB is a hard cap enforced at publish, store and client. Ranged chunking exists. Since 2026-11-21 blobs are stored as bytes and hashed at most once per process per blob, so cost no longer grows with size times chunk count, but a chunk read still loads the whole blob unless it is the most recently read one.
 

@@ -88,3 +88,27 @@ any model's tokenizer: use it to size things, never for billing or limits. The
 fence is a convention that marks data; it does not stop a model following
 instructions written inside it. See `docs/spec/04-objects.md`, "Content
 provenance label (client-computed)".
+
+## Fetch at a budget
+
+```rust
+use spine_agent::{FetchBudget, ResourceError};
+
+let budget = FetchBudget { max_bytes: Some(64 * 1024), max_tokens: Some(8_000) };
+match client.fetch_resource_within("spine://did:.../doc", budget).await {
+    Ok(doc) => { /* the whole verified object, with its label */ }
+    Err(e) => match e.downcast_ref::<ResourceError>() {
+        Some(ResourceError::OverBudget { bytes, budget_bytes, .. }) => { /* too big */ }
+        _ => { /* any other failure */ }
+    },
+}
+```
+
+`read_resource_within` and the `_with` and `_with_log` forms take the same
+budget. `max_tokens` applies to text only (`ceil(bytes / 4)`, so it is a byte
+bound of four times the tokens) and is ignored for other content. A budgeted
+fetch never truncates: it returns the whole verified object, labelled, or an
+error, because a prefix cannot be verified against the resource id. The signed
+record declares no size, so the bound is checked against the total the origin
+claims in its first chunk, and again against the bytes received. See
+`docs/spec/04-objects.md`, "Fetch at a budget".

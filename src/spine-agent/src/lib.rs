@@ -13,10 +13,12 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tracing::instrument;
 pub mod authority;
+pub mod budget;
 pub mod names;
 pub mod provenance;
 pub mod resources;
 
+pub use budget::{FetchBudget, ResourceError};
 pub use provenance::{estimate_tokens, Labelled, Origin, Provenance};
 
 // Re-export the compiler for convenience
