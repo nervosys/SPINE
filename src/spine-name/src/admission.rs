@@ -865,7 +865,7 @@ mod tests {
         let record = stamp_for_key_1().attach(record_for(1, &["web.search"]));
         match check_admission(&record, now_in(EPOCH), MAX_DIFFICULTY_BITS) {
             Err(AdmissionError::Insufficient { got, need }) => {
-                assert!(got >= 2 && got < MAX_DIFFICULTY_BITS);
+                assert!((2..MAX_DIFFICULTY_BITS).contains(&got));
                 assert_eq!(need, MAX_DIFFICULTY_BITS);
             }
             other => panic!("{other:?}"),
