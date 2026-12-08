@@ -514,9 +514,31 @@ Open questions touched (none is resolved): 1 (P8, P19 to P23, P35), 4 (P18 and P
 ## Open questions
 
 1. **Offline revocation.** Is there a staleness bound that is both safe for reversible effects and usable without a reachable authority? Unresolved.
+
+> Not a fact to establish (2026-12-08): this is a decision. The code applies one staleness bound to every effect class: `AuthorityNode::attach_revocations` sets the `read`, `reversible` and `irreversible` bounds of the gate to the same `authority.revocations_max_age_secs` (default 120 seconds, at least `revocations_reload_secs`, default 30, at most 86,400), and `verify` refuses at step 8 with `Denial::RevocationDataStale` when the data is older, or when there is no data. Whether one bound is safe for reversible effects and usable offline is not a property the code can answer. (`src/spine-core/src/authority_audit.rs` `AuthorityNode::attach_revocations`, `src/spine-core/src/config.rs` `AuthorityConfig`, `src/spine-authority/src/verification.rs` `verify`.)
+
 2. **Confused deputy.** A service holding many chains must use the caller's chain, never its own, when acting for a caller. The format allows this; whether the API makes the wrong thing hard is a layer-5 question.
+
+> Not a fact to establish (2026-12-08): this is a decision. What the code does today: an invocation is signed over the connection's `HELLO_ACK.binding` and the hash of the command, and a connection that identified itself with `IDENTIFY` may not present an invocation signed by another key (`RefusalCause::IdentityMismatch`, reported as step 9); nothing in the node stops a service from signing with its own chain,; P67 records the gateway doing so for all its callers in its opt-in credentials mode. (`src/spine-core/src/authority.rs` `RefusalCause::IdentityMismatch`, `src/spine-core/src/authority_audit.rs`.)
+
 3. **Privacy.** A chain reveals the whole delegation path to the recipient. Whether the principal's identity should be hideable from the performing party, while staying auditable later, is undecided.
+
+> Not a fact to establish (2026-12-08): this is a decision. By default today every `AUTH_REQUEST` carries the whole chain, root first, up to eight grants, and the node reads all of it; there is no node-side cache of confirmed grants and no way to hide a principal. (`src/spine-protocol/src/auth.rs` `AuthRequest`, `src/spine-authority/src/verification.rs` `verify`.)
+
 4. **Post-quantum signatures.** Chains multiply signature size. Ed25519 is 64 bytes per link; ML-DSA is kilobytes. The session layer is moving to hybrid key exchange, but signatures on long-lived grants are the more exposed asset.
+
+> Not a fact to establish (2026-12-08): this is a decision. By default today every grant, invocation and receipt is signed with Ed25519 (64-byte `sig`, `ed25519_dalek`), and no ML-DSA or other post-quantum signature crate is a dependency of the root workspace or of `research`. (`src/spine-authority/src/grant.rs`.)
+
 5. **Cost units.** `cost` needs a unit that means the same thing to both sides. Undefined until layer 5 defines declared cost.
+
+> Not a fact to establish (2026-12-08): this is a decision. By default today `cost` is an unsigned integer in an invocation and a grant `limits.cost`, charged against the ledger as given, with no unit: the source comment says "layer-5 units (undefined yet)". (`src/spine-authority/src/grant.rs` `Limits`, `src/spine-authority/src/invocation.rs` `InvocationBody`.)
+
 6. **Human approval.** Where approval of an irreversible action attaches: as a caveat requiring a fresh co-signature from the principal, or as a short-lived grant issued per action. The second is simpler; the first is more flexible.
+
+> Not a fact to establish (2026-12-08): this is a decision. By default today neither mechanism exists: `KNOWN_CAVEATS` is empty, so any caveat fails step 2 (`UnknownCaveat`) and a co-signature caveat cannot be issued; a short-lived grant per action is possible with the existing grant format but nothing issues one on approval. (`src/spine-authority/src/grant.rs` `KNOWN_CAVEATS`.)
+
 7. **Clock trust.** Validity windows assume roughly agreeing clocks. The skew allowance and behaviour for devices without a clock are unspecified.
+
+> Resolved 2026-12-08 for the facts asked, with the design question left open: the skew allowance is specified in code. `VerifyContext::skew_secs` (configured as `authority.skew_secs`, default 0, reduced to at most `MAX_CLOCK_SKEW_SECS`, 300) is added only to the start of a window (a grant's `nbf`) and to an invocation's `time` being in the future, and is never applied to an expiry (`exp` of a grant or an invocation); an invocation older than `max_invocation_age_secs` (default 60) or living longer than that is refused as stale. Nothing handles a device without a clock: the verifier takes `now` as a parameter, and the daemon's `unix_now` returns 0 when the system clock is before the Unix epoch. Whether devices without a clock should be supported is a decision. (`src/spine-authority/src/verification.rs` `verify`, `VerifyContext`; `src/spine-core/src/config.rs` `AuthorityConfig`; `src/spine-core/src/main.rs` `unix_now`.)
+
+Status 2026-12-08: 7 entries; 1 resolved, 6 are decisions, 0 still undetermined.
