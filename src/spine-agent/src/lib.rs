@@ -14,7 +14,10 @@ use tokio_rustls::TlsConnector;
 use tracing::instrument;
 pub mod authority;
 pub mod names;
+pub mod provenance;
 pub mod resources;
+
+pub use provenance::{estimate_tokens, Labelled, Origin, Provenance};
 
 // Re-export the compiler for convenience
 pub use spine_compiler::Compiler;
@@ -53,6 +56,9 @@ pub struct AgentClient<S> {
     connected_at: std::time::Instant,
     /// What the client sends every request with, when the node asks for it.
     credentials: Option<authority::Credentials>,
+    /// The URL of the last `navigate` that succeeded on this connection: what
+    /// the `_labelled` page methods name as the origin of the page.
+    page_url: Option<String>,
 }
 
 impl AgentClient<TcpStream> {
@@ -264,6 +270,7 @@ where
             ping_counter: 0,
             connected_at: std::time::Instant::now(),
             credentials: None,
+            page_url: None,
         })
     }
 
@@ -284,6 +291,7 @@ where
             ping_counter: 0,
             connected_at: std::time::Instant::now(),
             credentials: None,
+            page_url: None,
         })
     }
 
@@ -473,12 +481,68 @@ where
                 url: url.to_string(),
             })
             .await?;
+        // Only a successful navigation changes the page; the daemon keeps the
+        // previous one when a navigation is refused.
+        self.page_url = Some(url.to_string());
         Ok(())
+    }
+
+    /// The URL this client last navigated to successfully, if any. It is the
+    /// URL the client asked the node to fetch, as it was passed to
+    /// [`AgentClient::navigate`].
+    pub fn page_url(&self) -> Option<&str> {
+        self.page_url.as_deref()
+    }
+
+    /// [`AgentClient::get_raw_html`] with a label: unsigned third-party content
+    /// from [`AgentClient::page_url`].
+    ///
+    /// The URL in the label is the one this client asked the node to fetch. The
+    /// daemon refuses redirects, so it is the URL the page came from as far as
+    /// the node reports it; the client does not verify that. If this connection
+    /// has not navigated (the page, if any, was not loaded by this client) the
+    /// URL is unknown and the call is an error. The page is read first, so a
+    /// node with no page answers `no_page_loaded` as it does for
+    /// [`AgentClient::get_raw_html`].
+    pub async fn get_raw_html_labelled(&mut self) -> anyhow::Result<Labelled<String>> {
+        let html = self.get_raw_html().await?;
+        let url = self.page_url.clone().ok_or_else(|| {
+            anyhow::anyhow!("this client has not navigated, so the page's URL is unknown")
+        })?;
+        let size = html.len() as u64;
+        Ok(Labelled::new(
+            html,
+            Provenance::unsigned_third_party_text(url, size),
+        ))
+    }
+
+    /// [`AgentClient::get_ur`] with a label: `Derived` by
+    /// [`provenance::PARSE_TOOL`] from the page's own label (see
+    /// [`AgentClient::get_raw_html_labelled`], whose conditions apply). The
+    /// size is that of the representation serialised as JSON. This makes two
+    /// requests, the page then its representation.
+    pub async fn get_ur_labelled(&mut self) -> anyhow::Result<Labelled<UnifiedRepresentation>> {
+        let page = self.get_raw_html_labelled().await?;
+        let ur = self.get_ur().await?;
+        let size = serde_json::to_vec(&ur)?.len() as u64;
+        let provenance = Provenance::derived(
+            page.provenance().clone(),
+            provenance::PARSE_TOOL,
+            size,
+            estimate_tokens("application/json", size),
+        );
+        Ok(Labelled::new(ur, provenance))
     }
 
     #[instrument(skip(self))]
     pub async fn get_ur(&mut self) -> anyhow::Result<UnifiedRepresentation> {
-        let value: serde_json::Value = self.send_request(BrowserCommand::GetUR).await?;
+        let mut value: serde_json::Value = self.send_request(BrowserCommand::GetUR).await?;
+        // The daemon answers `{parsed_ur, vdom_tree, vdom_ur}`; the
+        // representation is the first member. A bare representation is
+        // accepted too.
+        if let Some(parsed) = value.get_mut("parsed_ur").map(serde_json::Value::take) {
+            value = parsed;
+        }
         let ur: UnifiedRepresentation = serde_json::from_value(value)?;
         Ok(ur)
     }

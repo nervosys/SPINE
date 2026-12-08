@@ -1,5 +1,6 @@
 //! Resolution followed by bounded transfer and end-to-end content validation.
 use crate::names::combine_logs;
+use crate::provenance::{Labelled, Provenance};
 use crate::AgentClient;
 use anyhow::{ensure, Context, Result};
 use spine_name::{
@@ -92,6 +93,42 @@ pub fn is_restricted_destination(ip: IpAddr) -> bool {
 /// check: the id commits to both the type and the bytes.
 fn check_assembled(hash: &[u8; 32], content_type: &str, data: &[u8]) -> Result<()> {
     verify_resource(hash, content_type, data).context("resource integrity check failed")
+}
+
+/// The end of every retrieval: verify the assembled bytes and content type
+/// against the signed resource id, and only then build the result and its
+/// `SignedRecord` label. This is the only place that label is built. It is
+/// reached only after the record's signature was judged (`authorise`) and the
+/// record was checked for expiry, and the label's fields come from that
+/// record, so the label cannot name a signer or a hash that was not checked.
+/// A failed check is the error `check_assembled` gives and there is no label.
+fn assemble(
+    record: NameRecord,
+    hash: [u8; 32],
+    content_type: String,
+    data: Vec<u8>,
+) -> Result<(RetrievedResource, Provenance)> {
+    check_assembled(&hash, &content_type, &data)?;
+    let signer = *record
+        .name
+        .public_key()
+        .context("resource record is not under a did: name")?;
+    let label = Provenance::signed_record(
+        record.name.to_string(),
+        signer,
+        record.seq,
+        hash,
+        &content_type,
+        data.len() as u64,
+    );
+    Ok((
+        RetrievedResource {
+            record,
+            data,
+            content_type,
+        },
+        label,
+    ))
 }
 
 /// Judge a record that comes with no succession log.
@@ -289,6 +326,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
         record: NameRecord,
         log: Option<&SuccessionLog>,
     ) -> Result<RetrievedResource> {
+        Ok(self.read_resource_checked(record, log).await?.0)
+    }
+
+    /// [`Self::read_resource`] with a provenance label: the bytes, labelled
+    /// `SignedRecord` with the name, the key in the name, the record's sequence
+    /// and the resource id. The label exists only when every check of
+    /// `read_resource` passed; on any failure the error is `read_resource`'s
+    /// and there is no label.
+    pub async fn read_resource_labelled(
+        &mut self,
+        record: NameRecord,
+    ) -> Result<Labelled<Vec<u8>>> {
+        self.read_resource_labelled_with_log(record, None).await
+    }
+
+    /// [`Self::read_resource_labelled`] with the name's succession log, as
+    /// [`Self::read_resource_with_log`].
+    pub async fn read_resource_labelled_with_log(
+        &mut self,
+        record: NameRecord,
+        log: Option<&SuccessionLog>,
+    ) -> Result<Labelled<Vec<u8>>> {
+        let (resource, label) = self.read_resource_checked(record, log).await?;
+        Ok(Labelled::new(resource.data, label))
+    }
+
+    /// The one read: the record judged, every chunk checked, and the assembled
+    /// bytes verified against the signed id, with the label built by
+    /// [`assemble`] at the end of those checks.
+    async fn read_resource_checked(
+        &mut self,
+        record: NameRecord,
+        log: Option<&SuccessionLog>,
+    ) -> Result<(RetrievedResource, Provenance)> {
         let fetched;
         let log = match log {
             Some(log) => Some(log),
@@ -361,12 +432,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
         // The id commits to the content type as well as the bytes, so a peer
         // that relabels verified bytes fails here.
         let content_type = content_type.unwrap_or_default();
-        check_assembled(&hash, &content_type, &data)?;
-        Ok(RetrievedResource {
-            record,
-            data,
-            content_type,
-        })
+        assemble(record, hash, content_type, data)
     }
 
     /// The succession log of `record`'s name, from the node this client is
@@ -424,6 +490,45 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
         policy: FetchPolicy,
         log: Option<&SuccessionLog>,
     ) -> Result<RetrievedResource> {
+        Ok(self.fetch_resource_checked(name, policy, log).await?.0)
+    }
+
+    /// [`Self::fetch_resource`] with a provenance label, as
+    /// [`Self::read_resource_labelled`]: `SignedRecord` for the resolved
+    /// record, built only after the record was judged and the bytes verified
+    /// against its id.
+    pub async fn fetch_resource_labelled(&mut self, name: &str) -> Result<Labelled<Vec<u8>>> {
+        self.fetch_resource_labelled_with(name, FetchPolicy::default())
+            .await
+    }
+
+    /// [`Self::fetch_resource_with`] with a provenance label.
+    pub async fn fetch_resource_labelled_with(
+        &mut self,
+        name: &str,
+        policy: FetchPolicy,
+    ) -> Result<Labelled<Vec<u8>>> {
+        self.fetch_resource_labelled_with_log(name, policy, None)
+            .await
+    }
+
+    /// [`Self::fetch_resource_with_log`] with a provenance label.
+    pub async fn fetch_resource_labelled_with_log(
+        &mut self,
+        name: &str,
+        policy: FetchPolicy,
+        log: Option<&SuccessionLog>,
+    ) -> Result<Labelled<Vec<u8>>> {
+        let (resource, label) = self.fetch_resource_checked(name, policy, log).await?;
+        Ok(Labelled::new(resource.data, label))
+    }
+
+    async fn fetch_resource_checked(
+        &mut self,
+        name: &str,
+        policy: FetchPolicy,
+        log: Option<&SuccessionLog>,
+    ) -> Result<(RetrievedResource, Provenance)> {
         tokio::time::timeout(
             FETCH_DEADLINE,
             self.fetch_resource_unbounded(name, policy, log),
@@ -442,7 +547,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
         name: &str,
         policy: FetchPolicy,
         log: Option<&SuccessionLog>,
-    ) -> Result<RetrievedResource> {
+    ) -> Result<(RetrievedResource, Provenance)> {
         let resolution = self
             .resolve_name_verified(name, None)
             .await
@@ -503,7 +608,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
                 match origin {
                     Ok(Ok(mut origin)) => {
                         match origin
-                            .read_resource_with_log(record.clone(), Some(log))
+                            .read_resource_checked(record.clone(), Some(log))
                             .await
                         {
                             Ok(resource) => return Ok(resource),
@@ -537,6 +642,53 @@ mod tests {
             err.downcast_ref::<spine_name::NameError>(),
             Some(&spine_name::NameError::InvalidContentType)
         );
+    }
+
+    #[test]
+    fn a_label_is_built_only_for_bytes_that_verify() {
+        let bytes = b"served bytes".to_vec();
+        let id = resource_id("text/plain", &bytes).unwrap();
+        let mut record =
+            NameRecord::new(spine_name::SpineUri::did([7; 32]), 4, 1_700_000_000).unwrap();
+        record.content_hash = Some(id);
+
+        let (resource, label) =
+            assemble(record.clone(), id, "text/plain".into(), bytes.clone()).unwrap();
+        assert_eq!(resource.data, bytes);
+        assert!(label.is_signed() && label.verified);
+        assert_eq!(label.size_bytes, 12);
+        assert_eq!(label.approx_tokens, Some(3));
+        match &label.origin {
+            crate::Origin::SignedRecord {
+                name,
+                signer,
+                sequence,
+                content_hash,
+                content_type,
+                ..
+            } => {
+                assert_eq!(name, &record.name.to_string());
+                assert_eq!(signer, &[7; 32]);
+                assert_eq!(*sequence, 4);
+                assert_eq!(content_hash, &id);
+                assert_eq!(content_type, "text/plain");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Tampered bytes, a relabelled type or a wrong id: the error of the
+        // plain read, and no label.
+        for (hash, content_type, data) in [
+            (id, "text/plain", b"served byteS".to_vec()),
+            (id, "text/html", bytes.clone()),
+            ([0; 32], "text/plain", bytes.clone()),
+        ] {
+            let error = assemble(record.clone(), hash, content_type.into(), data).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<spine_name::NameError>(),
+                Some(&spine_name::NameError::ResourceIdMismatch)
+            );
+        }
     }
 
     /// An unsigned record of an arbitrary name that claims log position 3. The
