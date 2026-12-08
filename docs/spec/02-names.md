@@ -257,6 +257,8 @@ Payload variants carried in a signed `MeshEnvelope` (mesh.rs:220-224 and builder
 
 Responder behaviour (`NameService::handle_request`, naming.rs:553-584): for `Name`, return the stored record if fresh (`get_fresh`), and the name's succession log, or the two logs of its equivocation proof when it holds one (10.10 decision 51; no record is held for such a name); for `Capability`, return up to K fresh providers; for `Node`, nothing. In every case also return `closer`: up to K nodes from the routing table nearest the target, filtered to those strictly closer to the target than the responder itself, and only those whose mesh identity is known (`as_keyspace_peers`, naming.rs:527). An answer is a response with a record or at least one provider (naming.rs:152).
 
+> Update 2026-12-07: `closer` in a resolve answer, and in a hello ack, now holds only peers this node has itself verified (section "Peer exchange in bootstrap"); the scan is `PEER_LIST_SCAN` entries wide and at most K are kept. `as_keyspace_peers` is still what replica placement and `find_node` use.
+
 ### 4.4 Lookup state machine (`Lookup`, naming.rs:214-421)
 
 - Seeds: the up to K routing-table nodes nearest the target (naming.rs:704). For a `Capability` query the local store's providers are also fed in as a pseudo-response (naming.rs:706-715).
@@ -403,6 +405,40 @@ Plan Stage 10: ranking is computed by the caller's trust policy. Nothing here ch
 4. Records of rotated names are dropped by `find_providers_ranked` for want of a log.
 5. `find_providers_ranked` always asks the node for the full set.
 
+## Peer exchange in bootstrap, 2026-12-07
+
+Plan Stage 10: peer exchange in bounded bootstrap discovery, verifying the identities learned through it. Behaviour only: no message, field, encoding, signed byte or wire vector changed. The code is `spine-mesh/src/naming.rs` (`NameService`) and `naming_mesh.rs` (`MeshNameResolver`).
+
+### What was found before this change
+
+- **Peers learned beyond the seed.** From the seed's `NameHelloAck.closer`: the seed answers with `NameService::peers_for_newcomer`, the up to K (20) peers nearest the newcomer's key. From every `NameResolveResponse.closer` during a lookup, including the self-lookup that ends `MeshNameResolver::bootstrap`: up to K (20) per response. Bounds: K per message (`bound_referrals`), at most `MAX_NODE_ENDPOINTS` (8) endpoints of at most `MAX_ENDPOINT_BYTES` (256) bytes each per peer, `MAX_PEERS` (1,024) identity mappings in total, and the routing table's own limit of 20 per bucket. There was no per-source bound beyond the per-message one: a node that answers many lookups can supply up to K new peers each time.
+- **Checks on a learned peer.** Its `agent_id` must be `AgentId::from_public_key` of its key (`derived_referrals`, `adopt_peer`; a miss is counted in `agent_id_mismatches` and the entry dropped), endpoints are bounded, and the local node is never bucketed. A pair that survives is pinned in the transport's identity table (`NameTransport::learn_peer`, first claim stands), so a dial to it must prove that key and a different one fails with `PinMismatch`. Nothing proved the key to this node before the entry was used.
+- **Passing on.** A resolve answer and a hello ack offered any peer with an identity mapping, whether or not this node had ever contacted it. A liar's claim therefore travelled through every node that heard it.
+- **A hello ack's referrals** were entered with `add_peer`, the call for a peer this node has itself heard from, so they were stamped as freshly observed.
+- **Does bootstrap continue past the seeds?** Yes. After the greetings it ran a self-lookup toward the node's own key, which dials the referred peers and follows what they refer, bounded by `MAX_ROUNDS` (16 waves) of `ALPHA` (3) and one lookup deadline. But it was a lookup for the node's own `did:` name, so a node that held its own record answered it from the local store without walking at all, and a walk that found a record settled at `QUORUM` answers.
+- **On a failed dial** a referred peer was only marked unreachable. A dial that proved another key counted as a pin mismatch in the transport and nowhere in the resolver, and the address, the pinned key and the pooled connection stayed.
+
+### What was added
+
+- **Verified and unverified peers (in memory).** `PeerSlot.verified`. A peer is verified when this node has seen proof it holds its key: a hello or ack verified against the key it carries (and against the connection's key where the transport has one), a registration by the operator (`add_peer`), or a response to a question this node asked, verified against the key recorded for the sender (`NameService::on_response_from_keys`, which `MeshNameResolver` calls only after `authenticate_sender`). A response attributed by agent id alone (`on_response_from`) verifies nobody. A peer named only by a referral is unverified (`NameService::add_referred_peer`, used by `learn_referrals` and by `MeshNameResolver::adopt_referral` for an ack's `closer`). `NameService::is_verified`, `mark_verified`, `verified_peers`.
+- **Unverified peers are dialled but not passed on.** `handle_request` and `peers_for_newcomer` build their lists with `as_verified_peers` over a scan of `PEER_LIST_SCAN` (4 x K = 80) nearest entries, so unverified entries near the target cannot crowd verified ones out; at most K are kept. A peer becomes shareable the first time it answers.
+- **Identity table bound.** An unverified newcomer never evicts a verified peer; at `MAX_PEERS` it replaces only the least recently touched unverified one, or is not remembered (and is then removed from the routing table too, unless it was already there). A verified newcomer evicts an unverified peer first, and otherwise the least recently touched, as before.
+- **A dial that proves another key.** When a send to a peer fails with `NameMeshError::PinMismatch`, the resolver counts it in `ResolverMetrics::peer_identity_mismatches` and marks the peer unreachable for the lookup as before. If the peer was unverified it is also removed outright from the routing table and the identity table (`NameService::forget_peer`) and the transport forgets the address, the pin and the connection (`NameTransport::forget_peer`, implemented by the TCP, QUIC and WebSocket transports; the default does nothing). A verified peer keeps its transport state, because its pin is what refuses the impostor on the next dial. `ResolverMetrics` is an in-memory struct that is not serialised and is not on any wire, and the operations snapshot's rendered metrics do not include the new field.
+- **The bootstrap walk** is a node query for the node's own key (`refresh_self`, `ResolveQuery::Node`), so a locally held record cannot skip it and a found record cannot end it early. Its bounds are the lookup's own, stated once as `BOOTSTRAP_WALK_MAX_CONTACTS` (`MAX_ROUNDS` x `ALPHA` = 48 peers contacted), one `DEFAULT_LOOKUP_TIMEOUT` (10 s unless set), and the end of the walk when no unqueried peer among the K nearest remains. It runs once per `bootstrap` call; nothing retries it. Every bound listed above is unchanged, and none was weakened.
+
+### Constants
+
+`PEER_LIST_SCAN` = 80 (new). `BOOTSTRAP_WALK_MAX_CONTACTS` = 48 (new name for the existing product of `MAX_ROUNDS` and `ALPHA`). Unchanged: `K` = 20, `ALPHA` = 3, `MAX_ROUNDS` = 16, `MAX_PEERS` = 1,024, `MAX_NODE_ENDPOINTS` = 8, `MAX_ENDPOINT_BYTES` = 256, `QUORUM` = 3, `DEFAULT_LOOKUP_TIMEOUT` = 10 s.
+
+### What remains
+
+- **Pins are in memory only.** A restart forgets every key learned from a referral or recorded from a first contact, and the table is not persisted.
+- **First contact with an unconfigured seed is trust on first use.** An address given without `pin_seed` is accepted at its first handshake and its key recorded. A seed given its key is held to it.
+- **No admission cost.** A node that answers is verified whatever it is: one key minted per peer fills the verified set as cheaply as it fills the routing table. Verification shows that a node holds the key it is filed under, not that it is honest or that it is a distinct machine.
+- **A peer is verified only by answering a lookup**, so a referred peer outside the K nearest of every walk this node runs stays unverified, and so unshared, until a later lookup reaches it.
+- **A seed can still choose which peers it names**, and a node that answers a newcomer's hello is adopted as verified; an eclipse by a seed that names only its own sybils is not prevented, only made to cost each sybil one answered request.
+- **Not tested over real sockets:** the unit-level walk bound (an endless run of fabricated peers each nearer than the last) drives `NameService` by hand; the in-process harness answers only for its own honest nodes.
+
 ## 8. Gaps against the target design
 
 Target design reference: docs/FIRST_PRINCIPLES.md layer 2 and layer 6. Each item states what the code does today.
@@ -443,6 +479,8 @@ Resolved for names (3.5, 3.7): record lifetime is capped at 7 days, and an owner
 > Update 2026-12-07: the `last_seen` replacement rule described above no longer exists. `RoutingTable::insert` ignores a referral's `last_seen`, does not touch a node it already holds, and in a full bucket replaces only an entry this node has itself marked unreachable (`RoutingTable::mark_unreachable`). Only `RoutingTable::insert_observed`, called for a node this node has heard from, sets `last_seen`, and it uses the local clock. Referrals remain unauthenticated hints.
 
 > Update 2026-11-21: the open question is answered and the id is now derivable. `AgentId::from_public_key` (first 16 bytes of SHA-256(`"spine-agent-id-v1\0"` || key)) is the id of every identity that signs mesh envelopes, and the resolver drops any `KeyspacePeer` referral, hello, ack or registration whose `agent_id` is not that derivation of its key (`ResolverMetrics::agent_id_mismatches`) before it reaches the peer map, the routing table or a transport. Referrals remain unsigned hints about endpoints; the `last_seen` and unbounded-peer-map observations above are unchanged.
+
+> Update 2026-12-07 (peer exchange): the peer map is bounded (`MAX_PEERS`, 1,024, least recently touched out first), and a referred peer is now unverified until it has answered this node, is never offered on before that, and is dropped if a dial to it proves another key. See "Peer exchange in bootstrap".
 
 ### 8.5 Acknowledged replication: absent
 
