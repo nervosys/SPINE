@@ -67,6 +67,14 @@ use crate::AgentId;
 /// Default time a lookup waits before giving up.
 pub const DEFAULT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Most peers the self-lookup that ends [`MeshNameResolver::bootstrap`] sends a
+/// request to: [`crate::naming::MAX_ROUNDS`] rounds of [`crate::naming::ALPHA`].
+/// Not a new limit, the lookup's existing ones multiplied out, so that the
+/// bound on a walk steered by peers that keep naming fresh peers is stated and
+/// tested in one place. A peer that cannot be dialled costs a round of the
+/// budget but no request.
+pub const BOOTSTRAP_WALK_MAX_CONTACTS: usize = crate::naming::MAX_ROUNDS * crate::naming::ALPHA;
+
 /// How a driver actually puts an envelope on the wire.
 ///
 /// The mesh signs envelopes but does not own a socket, so this is the seam
@@ -141,6 +149,15 @@ pub trait NameTransport: Send + Sync {
         )))
     }
 
+    /// Forget what was learned about `agent` from referrals: its address, the
+    /// key pinned for it, and any pooled connection. Called when a dial to a
+    /// peer that was only referred to this node reached a node proving another
+    /// key ([`NameMeshError::PinMismatch`]), so the claimed address is not used
+    /// again. The default forgets nothing.
+    async fn forget_peer(&self, agent: AgentId) {
+        let _ = agent;
+    }
+
     /// Drop a connection opened by [`NameTransport::send_to`].
     ///
     /// Called once bootstrap has learned the peer's identity, after which the
@@ -212,6 +229,15 @@ pub struct ResolverMetrics {
     /// key under an id it does not derive, or a registration with such a pair.
     /// A hello or ack is counted here as well as in `greetings_rejected`.
     pub agent_id_mismatches: u64,
+    /// Dials to a peer that answered with a different key than the one named for
+    /// it (`NameMeshError::PinMismatch`). Mostly a referral that put a key at an
+    /// address where another node lives. Such a peer that this node had not
+    /// verified is dropped from the routing table and the identity table, and the
+    /// transport forgets the address (`NameTransport::forget_peer`).
+    ///
+    /// Not part of any wire message or of the operations snapshot's rendered
+    /// metrics: a field of this in-memory struct only.
+    pub peer_identity_mismatches: u64,
     /// Succession logs adopted from announcements, lookup responses or the
     /// operator: a name's first log, or a strict extension of the one held.
     pub succession_logs_adopted: u64,
@@ -603,6 +629,36 @@ impl MeshNameResolver {
             .add_peer(NodeInfo::new(key, endpoints, now), agent_id);
     }
 
+    /// Record a peer named by someone else (an ack's `closer`) in both routing
+    /// spaces and the transport's address book, as an *unverified* peer.
+    ///
+    /// The pair must derive (`agent_id_mismatches` otherwise). The transport
+    /// is told only if the service kept the peer, so a referral the tables had
+    /// no room for does not fill the address book either. The entry takes only a
+    /// free slot (see [`NameService::add_referred_peer`]), is stamped by nobody's
+    /// clock but its own table's, and is not offered to other nodes until it has
+    /// answered this node (`NameService::is_verified`).
+    async fn adopt_referral(&self, peer: &KeyspacePeer) {
+        if !peer.agent_id.is_derived_from(peer.info.id.as_bytes()) {
+            self.metrics.lock().await.agent_id_mismatches += 1;
+            return;
+        }
+        let kept = self
+            .service
+            .lock()
+            .await
+            .add_referred_peer(peer.info.clone(), peer.agent_id);
+        if kept {
+            self.transport
+                .learn_peer(
+                    peer.agent_id,
+                    *peer.info.id.as_bytes(),
+                    &peer.info.endpoints,
+                )
+                .await;
+        }
+    }
+
     /// Bound a referral list received from a peer and keep only the entries whose
     /// agent id is derived from the key they name; the rest are counted in
     /// `agent_id_mismatches` and never learned.
@@ -735,13 +791,23 @@ impl MeshNameResolver {
 
     /// Walk the keyspace toward our own position, to fill the nearest buckets.
     ///
-    /// The lookup is expected to find no record — nobody has published one under
-    /// this node's key — and that is fine: the point is the referrals collected
-    /// on the way, which [`NameService::on_response`] absorbs regardless of
-    /// whether the walk answers.
+    /// This is a node query (Kademlia's FIND_NODE) for our own key, not a name
+    /// lookup for our own `did:` name. A name lookup is answered from the local
+    /// store when this node holds its own record (a restarted node usually does)
+    /// and so would skip the walk, and it settles as soon as a quorum has
+    /// returned a record; a node query always runs until the keyspace near us is
+    /// exhausted. The point is the referrals collected on the way, which the
+    /// walk dials (each peer that answers becomes verified, see
+    /// [`NameService::is_verified`]) and absorbs whether or not anything is found.
+    ///
+    /// The walk is bounded by the lookup's own limits: at most
+    /// [`BOOTSTRAP_WALK_MAX_CONTACTS`] peers contacted, in rounds of
+    /// [`crate::naming::ALPHA`], ending when no unqueried peer nearer us is
+    /// known, and within one [`DEFAULT_LOOKUP_TIMEOUT`] (or the timeout set by
+    /// [`MeshNameResolver::with_timeout`]). It runs once per `bootstrap` call and
+    /// is never retried here.
     async fn refresh_self(&self) {
-        let own = SpineUri::did(*self.node.name_key().as_bytes());
-        let _ = self.resolve(&own).await;
+        let _ = self.run_lookup(ResolveQuery::Node(self.local_key())).await;
     }
 
     /// Publish a signed record: store it locally, then place copies at the nodes
@@ -1109,6 +1175,36 @@ impl MeshNameResolver {
         }
     }
 
+    /// Account for dials that reached a node proving another key than the one a
+    /// peer was filed under: count each in `peer_identity_mismatches`, and for
+    /// each that this node had not verified (a name only a referral supplied)
+    /// make the transport forget what the referral taught it. Returns the keys
+    /// of those unverified peers, for the caller to remove from the service
+    /// once it has marked them unreachable.
+    ///
+    /// A verified peer (one that proved its key to this node, or was registered
+    /// by the operator) keeps its transport state: its pinned key is what makes
+    /// the next dial refuse the node now at the address, and forgetting it would
+    /// weaken that to trust on first use.
+    async fn drop_impostors(&self, impostors: &[(NameKey, AgentId)]) -> Vec<NameKey> {
+        if impostors.is_empty() {
+            return Vec::new();
+        }
+        self.metrics.lock().await.peer_identity_mismatches += impostors.len() as u64;
+        let unverified: Vec<(NameKey, AgentId)> = {
+            let service = self.service.lock().await;
+            impostors
+                .iter()
+                .filter(|(key, _)| !service.is_verified(key))
+                .copied()
+                .collect()
+        };
+        for (_, agent) in &unverified {
+            self.transport.forget_peer(*agent).await;
+        }
+        unverified.into_iter().map(|(key, _)| key).collect()
+    }
+
     /// Send a resolution request to each node in a wave.
     async fn dispatch(&self, request_id: u64, wave: Vec<NodeInfo>) {
         // Take the query and every node's mesh identity under one lock, rather
@@ -1149,7 +1245,7 @@ impl MeshNameResolver {
             };
             let transport = self.transport.clone();
             let key = node.id;
-            sends.push(async move { (key, transport.send(envelope).await) });
+            sends.push(async move { (key, agent_id, transport.send(envelope).await) });
         }
 
         // Issue the whole wave concurrently. Kademlia's α exists to overlap
@@ -1157,19 +1253,32 @@ impl MeshNameResolver {
         // parallelism the parameter is for, and let one unreachable peer's
         // connect timeout consume the entire lookup budget.
         let mut delivered = 0;
-        for (key, result) in futures::future::join_all(sends).await {
+        // Peers whose dial reached a node proving another key than the one named
+        // for them, with the identity they were filed under.
+        let mut impostors: Vec<(NameKey, AgentId)> = Vec::new();
+        for (key, agent_id, result) in futures::future::join_all(sends).await {
             match result {
                 Ok(()) => delivered += 1,
+                Err(NameMeshError::PinMismatch { .. }) => {
+                    unreachable.push(key);
+                    impostors.push((key, agent_id));
+                }
                 Err(_) => unreachable.push(key),
             }
         }
 
         if !unreachable.is_empty() {
             self.metrics.lock().await.unroutable_peers += unreachable.len() as u64;
+            let dropped = self.drop_impostors(&impostors).await;
             let follow_up = {
                 let mut service = self.service.lock().await;
                 for id in &unreachable {
                     service.mark_unreachable(request_id, id);
+                }
+                // After the soft mark above: a peer that was only a claim, and
+                // turned out to be someone else, is removed outright.
+                for id in &dropped {
+                    service.forget_peer(id);
                 }
                 service.next_wave(request_id)
             };
@@ -1488,15 +1597,11 @@ impl MeshNameResolver {
                 self.adopt_peer(key, envelope.from, ack_endpoints.clone(), now)
                     .await;
                 // The referrals are as useful as the seed itself: they are what
-                // turns one reachable address into a routing table.
+                // turns one reachable address into a routing table. They are
+                // claims, not contacts: each is dialable but unverified until it
+                // answers this node, and is not passed on before that.
                 for peer in &referrals {
-                    self.adopt_peer(
-                        peer.info.id,
-                        peer.agent_id,
-                        peer.info.endpoints.clone(),
-                        peer.info.last_seen,
-                    )
-                    .await;
+                    self.adopt_referral(peer).await;
                 }
 
                 // Wake whichever bootstrap dial was waiting on this address. The
@@ -1802,9 +1907,23 @@ mod tests {
         /// one thing a real socket knows and an agent id does not: that
         /// *something* answers at an address, before you know what.
         listeners: StdMutex<HashMap<String, AgentId>>,
+        /// Agents whose address is answered by a node proving another key, so a
+        /// send to them fails as a pin mismatch does on an authenticating
+        /// transport.
+        impostors: StdMutex<Vec<AgentId>>,
+        /// Agents the resolver told the transport to forget.
+        forgotten: StdMutex<Vec<AgentId>>,
     }
 
     impl Switchboard {
+        fn impostor(&self, agent: AgentId) {
+            self.impostors.lock().unwrap().push(agent);
+        }
+
+        fn forgotten(&self) -> Vec<AgentId> {
+            self.forgotten.lock().unwrap().clone()
+        }
+
         fn drain(&self, agent: &AgentId) -> Vec<MeshEnvelope> {
             self.queues
                 .lock()
@@ -1845,6 +1964,12 @@ mod tests {
             if self.board.blackholed.lock().unwrap().contains(&target) {
                 return Err(NameMeshError::Transport("unreachable".into()));
             }
+            if self.board.impostors.lock().unwrap().contains(&target) {
+                return Err(NameMeshError::PinMismatch {
+                    expected: "the key named in the referral".into(),
+                    got: "the key the node at the address proved".into(),
+                });
+            }
             self.board
                 .queues
                 .lock()
@@ -1853,6 +1978,10 @@ mod tests {
                 .or_default()
                 .push(envelope);
             Ok(())
+        }
+
+        async fn forget_peer(&self, agent: AgentId) {
+            self.board.forgotten.lock().unwrap().push(agent);
         }
 
         /// Deliver to whoever is listening at `endpoint`, ignoring the
@@ -3167,6 +3296,281 @@ mod tests {
             .await;
         assert_eq!(h.nodes[0].peer_count().await, 0);
         assert_eq!(h.nodes[0].metrics().await.agent_id_mismatches, 1);
+    }
+
+    // ───────────── peer exchange in bootstrap ─────────────
+
+    /// A referral naming `node` at a symbolic address.
+    fn claim_about(h: &Harness, node: usize) -> KeyspacePeer {
+        KeyspacePeer::new(
+            NodeInfo::new(
+                h.nodes[node].local_key(),
+                vec![format!("node{node}:9440")],
+                NOW,
+            ),
+            *h.nodes[node].node.agent_id(),
+        )
+    }
+
+    /// One seed is meant to be worth a routing table that outlives it: the
+    /// newcomer dials the peers the seed named, each answers and so is verified,
+    /// and a lookup then goes through them with the seed gone.
+    #[tokio::test]
+    async fn a_node_that_joined_through_a_seed_can_look_up_after_the_seed_is_gone() {
+        let h = Harness::new(4);
+        h.listen(1, "seed:9440");
+        // The seed knows nodes 2 and 3; the newcomer is told only an address.
+        h.introduce(1, 2).await;
+        h.introduce(1, 3).await;
+        let rec = record(1, &[]);
+        h.nodes[2].publish_local(rec.clone()).await.unwrap();
+
+        let newcomer = h.nodes[0].clone();
+        let run = tokio::spawn(async move { newcomer.bootstrap(&["seed:9440".to_string()]).await });
+        h.pump_until(16).await;
+        let report = tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect("bootstrap hung")
+            .unwrap();
+        assert!(report.is_connected(), "{report:?}");
+        assert_eq!(report.reached[0].referrals, 2, "{report:?}");
+        assert_eq!(h.nodes[0].peer_count().await, 3, "the seed and its two");
+
+        // The self-lookup dialled the referred peers; each answered.
+        {
+            let service = h.nodes[0].service.lock().await;
+            for (i, node) in h.nodes.iter().enumerate().skip(1) {
+                assert!(
+                    service.is_verified(&node.local_key()),
+                    "node {i} answered the walk and must be verified"
+                );
+            }
+        }
+
+        // The seed stops. The record is held by a peer the newcomer only heard
+        // of through the seed.
+        h.board.blackhole(*h.nodes[1].node.agent_id());
+        let seeker = h.nodes[0].clone();
+        let name = rec.name.clone();
+        let lookup = tokio::spawn(async move { seeker.resolve(&name).await });
+        h.pump_until(16).await;
+        let found = tokio::time::timeout(Duration::from_secs(30), lookup)
+            .await
+            .expect("the lookup hung")
+            .unwrap()
+            .expect("a lookup must go through the peers the seed named");
+        assert_eq!(found, rec);
+        assert_eq!(h.nodes[0].metrics().await.peer_identity_mismatches, 0);
+    }
+
+    /// A referral is a claim. A node offers its newcomers only peers it has
+    /// itself seen prove their keys, and a referred peer becomes one by
+    /// answering.
+    #[tokio::test]
+    async fn a_peer_only_referred_to_a_node_is_not_in_the_lists_it_sends() {
+        let h = Harness::new(4);
+        // Node 0 learns node 1 from its ack, and node 2 only from the ack's
+        // referrals. No walk runs: node 2 has never answered node 0.
+        let ack = h.nodes[1]
+            .node
+            .name_hello_ack(
+                *h.nodes[0].node.agent_id(),
+                vec!["node1:9440".into()],
+                vec![claim_about(&h, 2)],
+            )
+            .unwrap();
+        assert!(h.nodes[0].handle_envelope(&ack, NOW).await);
+        {
+            let service = h.nodes[0].service.lock().await;
+            assert!(service.is_verified(&h.nodes[1].local_key()));
+            assert!(!service.is_verified(&h.nodes[2].local_key()));
+            assert!(
+                service.agent_for(&h.nodes[2].local_key()).is_some(),
+                "an unverified peer can be dialled, that is how it is verified"
+            );
+        }
+
+        let newcomer = *h.nodes[3].node.agent_id();
+        let greet = |h: &Harness| {
+            h.nodes[3]
+                .node
+                .name_hello(vec!["node3:9440".into()])
+                .unwrap()
+        };
+        let offered = |answer: MeshEnvelope| -> Vec<NameKey> {
+            match answer.payload {
+                MeshPayload::NameHelloAck(ack) => ack.closer.iter().map(|p| p.key()).collect(),
+                other => panic!("expected an ack, got {other:?}"),
+            }
+        };
+
+        assert!(h.nodes[0].handle_envelope(&greet(&h), NOW).await);
+        let first = offered(next_for(&h, &newcomer).await);
+        assert!(first.contains(&h.nodes[1].local_key()), "{first:?}");
+        assert!(
+            !first.contains(&h.nodes[2].local_key()),
+            "an unverified peer was passed on: {first:?}"
+        );
+
+        // Node 0 asks node 2 something; the answer is signed by node 2's key.
+        let walker = h.nodes[0].clone();
+        let target = h.nodes[2].local_key();
+        let run = tokio::spawn(async move { walker.find_node(target).await });
+        h.pump_until(16).await;
+        tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect("the walk hung")
+            .unwrap();
+        assert!(h.nodes[0]
+            .service
+            .lock()
+            .await
+            .is_verified(&h.nodes[2].local_key()));
+
+        assert!(h.nodes[0].handle_envelope(&greet(&h), NOW).await);
+        let second = offered(next_for(&h, &newcomer).await);
+        assert!(
+            second.contains(&h.nodes[2].local_key()),
+            "a peer that answered is offered: {second:?}"
+        );
+    }
+
+    /// A referral that puts key K at an address where a node proving another key
+    /// answers: the dial fails as a pin mismatch, the claim is dropped and
+    /// counted, the transport forgets it, and it is not passed on. A peer that
+    /// had proved its key (registered) is counted but keeps its transport pin.
+    #[tokio::test]
+    async fn a_referral_whose_node_proves_another_key_is_dropped_and_counted() {
+        let h = Harness::new(4);
+        h.introduce(0, 1).await;
+        let ack = h.nodes[1]
+            .node
+            .name_hello_ack(
+                *h.nodes[0].node.agent_id(),
+                vec!["node1:9440".into()],
+                vec![claim_about(&h, 2)],
+            )
+            .unwrap();
+        assert!(h.nodes[0].handle_envelope(&ack, NOW).await);
+        assert_eq!(h.nodes[0].peer_count().await, 2);
+
+        let claimed = *h.nodes[2].node.agent_id();
+        h.board.impostor(claimed);
+        let target = h.nodes[2].local_key();
+        let walker = h.nodes[0].clone();
+        let run = tokio::spawn(async move { walker.find_node(target).await });
+        h.pump_until(16).await;
+        let found = tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect("the walk hung")
+            .unwrap();
+
+        assert_eq!(h.nodes[0].metrics().await.peer_identity_mismatches, 1);
+        assert_eq!(h.board.forgotten(), vec![claimed]);
+        assert_eq!(h.nodes[0].peer_count().await, 1, "only node 1 is left");
+        assert!(h.nodes[0].service.lock().await.agent_for(&target).is_none());
+        assert!(
+            !found.iter().any(|p| p.key() == target),
+            "a dropped claim is not an answer: {found:?}"
+        );
+
+        // Never passed on: node 3 greets and is offered node 1, not node 2.
+        let hello = h.nodes[3]
+            .node
+            .name_hello(vec!["node3:9440".into()])
+            .unwrap();
+        assert!(h.nodes[0].handle_envelope(&hello, NOW).await);
+        match next_for(&h, h.nodes[3].node.agent_id()).await.payload {
+            MeshPayload::NameHelloAck(ack) => {
+                assert!(ack.closer.iter().all(|p| p.key() != target));
+            }
+            other => panic!("expected an ack, got {other:?}"),
+        }
+
+        // A registered peer is counted when it too is answered by another key,
+        // but its transport pin is kept: that pin is what refuses the impostor.
+        h.introduce(0, 3).await;
+        let proved = *h.nodes[3].node.agent_id();
+        h.board.impostor(proved);
+        let walker = h.nodes[0].clone();
+        let target = h.nodes[3].local_key();
+        let run = tokio::spawn(async move { walker.find_node(target).await });
+        h.pump_until(16).await;
+        tokio::time::timeout(Duration::from_secs(30), run)
+            .await
+            .expect("the second walk hung")
+            .unwrap();
+        assert_eq!(h.nodes[0].metrics().await.peer_identity_mismatches, 2);
+        assert_eq!(
+            h.board.forgotten(),
+            vec![claimed],
+            "a verified peer's transport state is not forgotten"
+        );
+    }
+
+    /// The bound on a walk steered by a peer that keeps naming fresh peers, each
+    /// nearer the target than the last, so that nothing but the caps can end it.
+    /// A unit test of the lookup the bootstrap self-lookup runs, driven by hand:
+    /// the in-process harness answers only for its own honest nodes.
+    #[test]
+    fn a_walk_steered_by_endless_fabricated_peers_stops_at_its_caps() {
+        use crate::naming::{ALPHA, MAX_ROUNDS};
+
+        let own = NameKey::of(b"walker");
+        let mut service = NameService::new(own);
+        service.add_peer(
+            NodeInfo::new(NameKey::of(b"seed"), vec![], NOW),
+            AgentId::new(),
+        );
+
+        // Peer `i` is nearer to `own` than peer `i - 1`: the XOR distance is a
+        // number that falls with `i`.
+        let nearer = |i: u32| {
+            let mut bytes = *own.as_bytes();
+            let mut distance = [0xffu8; 32];
+            distance[..4].copy_from_slice(&(u32::MAX - i).to_be_bytes());
+            for (b, d) in bytes.iter_mut().zip(distance) {
+                *b ^= d;
+            }
+            NameKey::from_bytes(bytes)
+        };
+
+        let (id, wave) = service.start_lookup(ResolveQuery::Node(own));
+        let mut queue: std::collections::VecDeque<NameKey> = wave.iter().map(|n| n.id).collect();
+        let mut contacted = 0usize;
+        let mut fabricated = 0u32;
+        while let Some(asked) = queue.pop_front() {
+            contacted += 1;
+            assert!(
+                contacted <= BOOTSTRAP_WALK_MAX_CONTACTS,
+                "the walk went past its cap"
+            );
+            // Every peer asked answers with three peers nobody has met, each
+            // nearer than any before.
+            let closer = (0..3)
+                .map(|_| {
+                    fabricated += 1;
+                    KeyspacePeer::new(
+                        NodeInfo::new(nearer(fabricated), vec![], NOW),
+                        AgentId::new(),
+                    )
+                })
+                .collect();
+            let response = ResolveResponse {
+                closer,
+                ..ResolveResponse::empty(id)
+            };
+            if let Some(more) = service.on_response_from_keys(&[asked], &response) {
+                queue.extend(more.into_iter().map(|n| n.id));
+            }
+        }
+
+        assert!(contacted > ALPHA, "the walk did follow the referrals");
+        assert!(
+            contacted <= ALPHA * MAX_ROUNDS,
+            "{contacted} peers contacted"
+        );
+        assert!(service.lookup_outcome(id).is_some(), "the walk ended");
     }
 
     /// A request carrying a valid signature and the signer's own key, under an

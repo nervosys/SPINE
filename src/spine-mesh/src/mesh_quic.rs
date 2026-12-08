@@ -609,6 +609,14 @@ impl NameTransport for QuicNameTransport {
         self.pins.set(endpoint, key)
     }
 
+    /// Drop the address, the pinned key and the connection of a peer a referral
+    /// named, after a dial to it met a node proving another key.
+    async fn forget_peer(&self, agent: AgentId) {
+        self.addresses.remove(&agent);
+        self.identities.remove(&agent);
+        self.connections.remove(&agent);
+    }
+
     async fn release(&self, endpoint: &str) {
         self.bootstrap.remove(endpoint);
     }

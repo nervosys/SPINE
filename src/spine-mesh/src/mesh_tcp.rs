@@ -1320,6 +1320,18 @@ impl NameTransport for TcpNameTransport {
         self.pins.set(endpoint, key)
     }
 
+    /// Drop the address, the pinned key and the pooled connection of a peer a
+    /// referral named, after a dial to it met a node proving another key.
+    async fn forget_peer(&self, agent: AgentId) {
+        let _contacts = self
+            .contacts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.addresses.remove(&agent);
+        self.identities.remove(&agent);
+        self.evict(&agent);
+    }
+
     async fn release(&self, endpoint: &str) {
         if let Some((_, path)) = self.bootstrap.remove(endpoint) {
             path.close();
@@ -3233,5 +3245,67 @@ mod secure_tests {
         let metrics = a.resolver.metrics().await;
         assert_eq!(metrics.agent_id_mismatches, 1);
         assert_eq!(metrics.envelopes_unauthenticated, 1);
+    }
+
+    /// A referral can put any key at any address. Over real encrypted
+    /// connections the dial to a referred peer meets whoever listens there, and
+    /// that node's handshake proves its own key, not the one named: the dial is
+    /// refused, the claim is dropped and counted (by the resolver and by the
+    /// transport), its address and pin are forgotten, and it is not dialled
+    /// again.
+    #[tokio::test]
+    async fn a_referral_to_an_address_where_another_key_answers_is_dropped_on_contact() {
+        use crate::naming::KeyspacePeer;
+        use spine_name::NodeInfo;
+
+        let a = spawn_secure(84).await;
+        // The seed that refers, the node that really lives at the address, and
+        // the node whose key the referral names (its listener is never dialled).
+        let b = spawn_secure(85).await;
+        let c = spawn_secure(86).await;
+        let d = spawn_secure(87).await;
+        introduce(&a, &b).await;
+
+        let claim = KeyspacePeer::new(
+            NodeInfo::new(d.resolver.local_key(), vec![c.addr.to_string()], NOW),
+            *d.mesh.agent_id(),
+        );
+        let ack = b
+            .mesh
+            .name_hello_ack(*a.mesh.agent_id(), vec![b.addr.to_string()], vec![claim])
+            .unwrap();
+        assert!(a.resolver.handle_envelope(&ack, NOW).await);
+        assert_eq!(a.resolver.peer_count().await, 2, "the claim was adopted");
+        assert_eq!(
+            a.transport.expected_identity(d.mesh.agent_id()),
+            Some(d.signing.verifying_key().to_bytes()),
+            "the referral pinned the key it named"
+        );
+
+        let wait = Duration::from_secs(20);
+        let target = d.resolver.local_key();
+        let found = tokio::time::timeout(wait, a.resolver.find_node(target))
+            .await
+            .expect("the walk hung");
+        assert_eq!(a.resolver.metrics().await.peer_identity_mismatches, 1);
+        assert_eq!(a.transport.pin_mismatches(), 1);
+        assert!(
+            found.iter().all(|p| p.agent_id != *d.mesh.agent_id()),
+            "a dropped claim is not an answer: {found:?}"
+        );
+        assert_eq!(a.resolver.peer_count().await, 1, "only the seed is left");
+        assert_eq!(
+            a.transport.expected_identity(d.mesh.agent_id()),
+            None,
+            "the pin taken from the referral is cleared"
+        );
+        assert_eq!(a.transport.known_addresses(), 1, "so is its address");
+
+        // Not dialled again.
+        tokio::time::timeout(wait, a.resolver.find_node(target))
+            .await
+            .expect("the second walk hung");
+        assert_eq!(a.transport.pin_mismatches(), 1);
+        assert_eq!(a.resolver.metrics().await.peer_identity_mismatches, 1);
     }
 }

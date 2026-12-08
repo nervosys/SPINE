@@ -47,8 +47,19 @@ pub const MAX_ROUNDS: usize = 16;
 /// transport's contact registries, the budget is fixed so that peers learned
 /// from the network cannot grow it without limit. When it is full, learning a
 /// new peer evicts the one whose mapping was least recently established or
-/// refreshed by this node (and drops it from the routing table too).
+/// refreshed by this node (and drops it from the routing table too). A peer this
+/// node has not verified (see [`NameService::is_verified`]) never evicts a
+/// verified one: at the limit it replaces only the least recently touched
+/// unverified peer, or is not remembered at all.
 pub const MAX_PEERS: usize = 1024;
+
+/// How many of the nearest routing entries are examined when a peer list is
+/// built for another node (a resolve answer, a hello ack), before the ones this
+/// node has not verified are left out and at most [`K`] are kept. Wider than `K`
+/// so that unverified entries sitting nearest the target do not crowd out the
+/// verified ones just behind them; fixed so that the scan stays cheap however
+/// many entries a peer managed to plant.
+pub const PEER_LIST_SCAN: usize = 4 * K;
 
 /// Distinct peers that must have answered a name lookup before it may settle on
 /// the best record seen. One peer holding an old, validly signed record must not
@@ -769,6 +780,13 @@ struct PeerSlot {
     /// Local and strictly increasing, so eviction order is deterministic and
     /// cannot be influenced by anything a peer says.
     touched: u64,
+    /// Whether this node has itself been shown, by a message verified against
+    /// the key, that the peer holds the key it is filed under (a signed hello
+    /// or ack, a signed response to a question it was asked, or a registration
+    /// by the operator). A peer learned only from a referral is `false`: it may
+    /// be dialled, which is how it becomes `true`, but it is never offered to
+    /// anyone else. See [`NameService::is_verified`].
+    verified: bool,
 }
 
 /// What a [`NameService`] has done with succession logs and the records they
@@ -1429,29 +1447,120 @@ impl NameService {
     /// merely referred by someone else: `node.last_seen` must be the caller's
     /// local clock, and it refreshes any existing entry. The identity mapping is
     /// bounded by [`MAX_PEERS`]; see there for the eviction rule.
+    ///
+    /// The peer is *verified* (see [`NameService::is_verified`]): the caller has
+    /// itself seen a message that proves the peer holds the key.
     pub fn add_peer(&mut self, node: NodeInfo, agent_id: AgentId) -> bool {
         let now = node.last_seen;
-        self.remember_peer(node.id, agent_id);
+        self.remember_peer(node.id, agent_id, true);
         self.routing.insert_observed(node, now)
     }
 
-    /// Record `key -> agent`, evicting the least recently touched mapping first
-    /// if a new key would exceed [`MAX_PEERS`].
-    fn remember_peer(&mut self, key: NameKey, agent: AgentId) {
+    /// Learn about a keyspace peer from someone else's say-so, in both routing
+    /// spaces at once, as an *unverified* peer.
+    ///
+    /// This is a referral's rule (see `learn_referrals`): the entry takes a free
+    /// routing slot but never displaces or redirects a contact already known,
+    /// and is remembered by identity only if the routing table kept it and the
+    /// identity table has room for an unverified entry. It can be dialled, but it
+    /// is not offered to other nodes until [`NameService::mark_verified`] is
+    /// called for it. Returns whether the peer is now known.
+    pub fn add_referred_peer(&mut self, node: NodeInfo, agent_id: AgentId) -> bool {
+        let id = node.id;
+        let was_routed = self.routing.contains(&id);
+        if !self.routing.insert(node) {
+            return false;
+        }
+        if self.peers.contains_key(&id) {
+            return true;
+        }
+        if self.remember_peer(id, agent_id, false) {
+            return true;
+        }
+        // No room for its identity: a routing entry that cannot be dialled is
+        // worse than none, unless it was already there for another reason.
+        if !was_routed {
+            self.routing.remove(&id);
+        }
+        false
+    }
+
+    /// Whether this node has itself seen proof that the peer filed under `key`
+    /// holds that key: a hello or ack verified against the key it carries, a
+    /// response to a question this node asked verified against the key recorded
+    /// for the sender ([`NameService::on_response_from_keys`]), or a registration
+    /// ([`NameService::add_peer`]). A peer learned only from a referral is not
+    /// verified, however many nodes referred it. Verification lasts as long as
+    /// the identity mapping: a peer marked unreachable loses both.
+    pub fn is_verified(&self, key: &NameKey) -> bool {
+        self.peers.get(key).is_some_and(|slot| slot.verified)
+    }
+
+    /// Record that `key` has been proven by a verified message. Does nothing for
+    /// a peer this node holds no identity mapping for.
+    pub fn mark_verified(&mut self, key: &NameKey) -> bool {
+        match self.peers.get_mut(key) {
+            Some(slot) => {
+                slot.verified = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Peers with an identity mapping that are verified.
+    pub fn verified_peers(&self) -> usize {
+        self.peers.values().filter(|slot| slot.verified).count()
+    }
+
+    /// Drop a peer from both routing spaces: the entry is removed outright (not
+    /// soft-marked as [`NameService::mark_unreachable`] does), so it is neither
+    /// dialled nor offered again until something names it anew. For a peer that
+    /// turned out to be someone else.
+    pub fn forget_peer(&mut self, key: &NameKey) {
+        self.peers.remove(key);
+        self.routing.remove(key);
+    }
+
+    /// Record `key -> agent`, evicting a mapping first if a new key would exceed
+    /// [`MAX_PEERS`]: the least recently touched unverified one if there is any,
+    /// else, for a verified newcomer only, the least recently touched of all.
+    /// Returns `false` (and remembers nothing) for an unverified newcomer when
+    /// every slot is held by a verified peer.
+    fn remember_peer(&mut self, key: NameKey, agent: AgentId, verified: bool) -> bool {
         self.peer_clock += 1;
         let touched = self.peer_clock;
         if !self.peers.contains_key(&key) && self.peers.len() >= MAX_PEERS {
-            let oldest = self
+            let oldest_unverified = self
                 .peers
                 .iter()
+                .filter(|(_, slot)| !slot.verified)
                 .min_by_key(|(_, slot)| slot.touched)
                 .map(|(k, _)| *k);
-            if let Some(oldest) = oldest {
-                self.peers.remove(&oldest);
-                self.routing.remove(&oldest);
-            }
+            let victim = match oldest_unverified {
+                Some(k) => Some(k),
+                None if verified => self
+                    .peers
+                    .iter()
+                    .min_by_key(|(_, slot)| slot.touched)
+                    .map(|(k, _)| *k),
+                None => None,
+            };
+            let Some(victim) = victim else {
+                return false;
+            };
+            self.peers.remove(&victim);
+            self.routing.remove(&victim);
         }
-        self.peers.insert(key, PeerSlot { agent, touched });
+        self.peers.insert(
+            key,
+            PeerSlot {
+                agent,
+                touched,
+                verified,
+            },
+        );
+        true
     }
 
     /// The mesh identity of a keyspace peer, if this node knows it.
@@ -1477,6 +1586,27 @@ impl NameService {
                     .get(&n.id)
                     .map(|slot| KeyspacePeer::new(n, slot.agent))
             })
+            .collect()
+    }
+
+    /// Like [`NameService::as_keyspace_peers`], for a list this node sends to
+    /// another node: only peers this node has verified, at most `limit`.
+    ///
+    /// A referral is an unsigned claim. Passing on one this node has not itself
+    /// checked would let a single liar's claims travel through every node that
+    /// heard them, so an unverified peer is simply not offered. Honest nodes
+    /// lose nothing lasting by it: a peer becomes verified the first time it
+    /// answers this node.
+    fn as_verified_peers(&self, nodes: Vec<NodeInfo>, limit: usize) -> Vec<KeyspacePeer> {
+        nodes
+            .into_iter()
+            .filter_map(|n| {
+                self.peers
+                    .get(&n.id)
+                    .filter(|slot| slot.verified)
+                    .map(|slot| KeyspacePeer::new(n, slot.agent))
+            })
+            .take(limit)
             .collect()
     }
 
@@ -1529,11 +1659,12 @@ impl NameService {
 
         let closer: Vec<NodeInfo> = self
             .routing
-            .closest_live(&target, K)
+            .closest_live(&target, PEER_LIST_SCAN)
             .into_iter()
             .filter(|n| n.id.distance(&target) < self.local_key.distance(&target))
             .collect();
-        response.closer = self.as_keyspace_peers(closer);
+        // Only peers this node has verified go on to the asker.
+        response.closer = self.as_verified_peers(closer, K);
 
         response
     }
@@ -1568,20 +1699,23 @@ impl NameService {
     /// Answering with the neighbours of *the newcomer's* key rather than a
     /// random sample is what makes a single hello worth a round of Kademlia: the
     /// contacts it gets back are the ones that belong in its own low buckets.
+    ///
+    /// Only peers this node has verified are offered (see
+    /// [`NameService::is_verified`]); a newcomer is told what this node knows,
+    /// not what it has merely heard.
     pub fn peers_for_newcomer(&self, newcomer: &NameKey) -> Vec<KeyspacePeer> {
         let closest = self
             .routing
-            .closest_live(newcomer, K + 1)
+            .closest_live(newcomer, PEER_LIST_SCAN)
             .into_iter()
             // Never refer a node to itself. The newcomer was just added to this
             // table, and it is by definition the closest entry to its own key,
             // so without this it would top every list it asked for — spending a
-            // referral slot, and a dispatch, on a peer it already is. Ask for
-            // K + 1 so dropping it still leaves K.
+            // referral slot, and a dispatch, on a peer it already is. The scan
+            // is wider than K, so dropping it still leaves enough.
             .filter(|n| &n.id != newcomer)
-            .take(K)
             .collect();
-        self.as_keyspace_peers(closest)
+        self.as_verified_peers(closest, K)
     }
 
     /// The `n` addressable peers nearest `key`, nearest-first.
@@ -1738,7 +1872,8 @@ impl NameService {
         response: &ResolveResponse,
     ) -> Option<Vec<NodeInfo>> {
         let keys = self.keys_for_agent(from);
-        self.on_response_from_keys(&keys, response)
+        // Nothing here proves the sender, so nobody becomes verified by it.
+        self.absorb_from_keys(&keys, response, false)
     }
 
     /// Every keyspace position this node has recorded for a mesh identity.
@@ -1757,11 +1892,23 @@ impl NameService {
 
     /// Like [`NameService::on_response_from`], for a response whose sender has
     /// been *proven* to hold each of `keys` (the envelope verified against them).
-    /// Only those keys can satisfy a pending request.
+    /// Only those keys can satisfy a pending request. An accepted response also
+    /// makes each of `keys` a verified peer ([`NameService::is_verified`]).
     pub fn on_response_from_keys(
         &mut self,
         keys: &[NameKey],
         response: &ResolveResponse,
+    ) -> Option<Vec<NodeInfo>> {
+        self.absorb_from_keys(keys, response, true)
+    }
+
+    /// The body of [`NameService::on_response_from_keys`]; `proven` says whether
+    /// the caller verified the sender against `keys`.
+    fn absorb_from_keys(
+        &mut self,
+        keys: &[NameKey],
+        response: &ResolveResponse,
+        proven: bool,
     ) -> Option<Vec<NodeInfo>> {
         let lookup = self.lookups.get_mut(&response.request_id)?;
         if !lookup.would_accept(keys) {
@@ -1785,6 +1932,16 @@ impl NameService {
             return None;
         }
         Self::count_lookup_refusals(&mut self.succession, before, lookup.succession_refusals());
+        // The caller verified the response against these keys, and a request
+        // went to one of them: this node has now seen each hold its key, so a
+        // peer that was only referred is verified.
+        if proven {
+            for key in keys {
+                if let Some(slot) = self.peers.get_mut(key) {
+                    slot.verified = true;
+                }
+            }
+        }
         if fetch {
             // Answered: the entry stays (it paces the next fetch for the name)
             // but no longer owns a lookup to abandon.
@@ -1811,13 +1968,11 @@ impl NameService {
     /// These are referrals, not first-hand contacts: they may fill free
     /// routing slots but never displace or redirect a contact already known,
     /// and only peers the routing table kept get an identity mapping. The list
-    /// is bounded first (see [`bound_referrals`]).
+    /// is bounded first (see [`bound_referrals`]). Every peer learned here is
+    /// unverified (see [`NameService::add_referred_peer`]).
     fn learn_referrals(&mut self, closer: &[KeyspacePeer]) {
         for peer in bound_referrals(closer) {
-            let kept = self.routing.insert(peer.info.clone());
-            if kept && !self.peers.contains_key(&peer.info.id) {
-                self.remember_peer(peer.info.id, peer.agent_id);
-            }
+            self.add_referred_peer(peer.info, peer.agent_id);
         }
     }
 
@@ -2832,6 +2987,129 @@ mod tests {
         assert_eq!(service.agent_for(&key(0)), Some(first));
         assert!(service.agent_for(&key(1)).is_none());
         assert_eq!(service.addressable_peers(), MAX_PEERS);
+    }
+
+    #[test]
+    fn a_referred_peer_is_dialable_but_unverified_and_is_not_offered_on() {
+        let mut svc = NameService::new(NameKey::of(b"local"));
+        svc.add_peer(node(1), agent(1));
+        assert!(svc.add_referred_peer(node(2), agent(2)));
+        assert!(svc.is_verified(&node(1).id));
+        assert!(!svc.is_verified(&node(2).id));
+        assert_eq!(svc.agent_for(&node(2).id), Some(agent(2)), "dialable");
+        assert_eq!(svc.verified_peers(), 1);
+
+        // Neither a hello's answer nor a resolve answer carries it.
+        let offered: Vec<NameKey> = svc
+            .peers_for_newcomer(&NameKey::of(b"newcomer"))
+            .iter()
+            .map(|p| p.key())
+            .collect();
+        assert_eq!(offered, vec![node(1).id]);
+        let ask = ResolveRequest {
+            request_id: 1,
+            query: ResolveQuery::Node(node(2).id),
+        };
+        let answer = svc.handle_request(&ask, 1_000);
+        assert!(
+            answer.closer.iter().all(|p| p.key() != node(2).id),
+            "an unverified peer was passed on: {:?}",
+            answer.closer
+        );
+
+        // Once verified it is offered, nearest first.
+        assert!(svc.mark_verified(&node(2).id));
+        let answer = svc.handle_request(&ask, 1_000);
+        assert_eq!(answer.closer.first().map(|p| p.key()), Some(node(2).id));
+        assert!(!svc.mark_verified(&node(9).id), "an unknown peer");
+    }
+
+    #[test]
+    fn only_a_proven_answer_verifies_a_referred_peer() {
+        let mut svc = NameService::new(NameKey::of(b"local"));
+        svc.add_referred_peer(node(2), agent(2));
+        let query = ResolveQuery::Node(NameKey::of(b"somewhere"));
+
+        // An answer attributed by label alone proves nothing.
+        let (id, wave) = svc.start_lookup(query.clone());
+        assert_eq!(wave.len(), 1);
+        assert!(svc
+            .on_response_from(agent(2), &ResolveResponse::empty(id))
+            .is_some());
+        assert!(!svc.is_verified(&node(2).id), "a label is not proof");
+
+        // One whose sender the caller verified against the key does.
+        let (id, wave) = svc.start_lookup(query);
+        assert_eq!(wave.len(), 1);
+        assert!(svc
+            .on_response_from_keys(&[node(2).id], &ResolveResponse::empty(id))
+            .is_some());
+        assert!(svc.is_verified(&node(2).id));
+
+        // A peer that stops answering loses both its mapping and its standing.
+        let (id, _) = svc.start_lookup(ResolveQuery::Node(NameKey::of(b"elsewhere")));
+        svc.mark_unreachable(id, &node(2).id);
+        assert!(!svc.is_verified(&node(2).id));
+        assert!(svc.agent_for(&node(2).id).is_none());
+    }
+
+    #[test]
+    fn a_forgotten_peer_leaves_both_routing_spaces() {
+        let mut svc = NameService::new(NameKey::of(b"local"));
+        svc.add_referred_peer(node(2), agent(2));
+        assert_eq!(svc.node_count(), 1);
+        svc.forget_peer(&node(2).id);
+        assert_eq!(svc.node_count(), 0);
+        assert!(svc.agent_for(&node(2).id).is_none());
+        assert!(
+            svc.closest_peers(&node(2).id, K).is_empty(),
+            "not offered to lookups or replication either"
+        );
+    }
+
+    #[test]
+    fn referrals_never_displace_verified_peers_from_the_identity_table() {
+        let mut service = NameService::new(NameKey::of(b"registry"));
+        let key = |i: usize| NameKey::of(&(i as u64).to_le_bytes());
+        for i in 0..MAX_PEERS {
+            service.add_peer(NodeInfo::new(key(i), vec![], 100), AgentId::new());
+        }
+        let late = key(MAX_PEERS);
+        assert!(
+            !service
+                .add_referred_peer(NodeInfo::new(late, vec!["x:1".into()], 100), AgentId::new()),
+            "a referral is not remembered while every slot is a verified peer"
+        );
+        assert_eq!(service.addressable_peers(), MAX_PEERS);
+        assert!(service.agent_for(&key(0)).is_some(), "nothing was evicted");
+        assert!(service.agent_for(&late).is_none());
+        assert!(
+            !service.routing.contains(&late),
+            "and not left in the routing table undialable"
+        );
+    }
+
+    #[test]
+    fn an_unverified_peer_makes_room_for_a_verified_one_before_the_oldest_verified_does() {
+        let mut service = NameService::new(NameKey::of(b"registry"));
+        let key = |i: usize| NameKey::of(&(i as u64).to_le_bytes());
+        // One unverified entry, the most recent, in an otherwise full table.
+        for i in 0..MAX_PEERS - 1 {
+            service.add_peer(NodeInfo::new(key(i), vec![], 100), AgentId::new());
+        }
+        service.remember_peer(key(MAX_PEERS), AgentId::new(), false);
+        assert_eq!(service.addressable_peers(), MAX_PEERS);
+
+        service.add_peer(
+            NodeInfo::new(key(MAX_PEERS + 1), vec![], 100),
+            AgentId::new(),
+        );
+        assert_eq!(service.addressable_peers(), MAX_PEERS);
+        assert!(
+            service.agent_for(&key(MAX_PEERS)).is_none(),
+            "the unverified entry went, though it was the newest"
+        );
+        assert!(service.agent_for(&key(0)).is_some());
     }
 
     #[test]
