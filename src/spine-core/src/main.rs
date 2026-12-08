@@ -122,12 +122,40 @@ struct SessionSnapshot {
 const CLUSTER_KNOWLEDGE_BUCKETS: [&str; 2] = ["cluster_shared", "cluster_consensus"];
 
 /// Drops restored knowledge that belongs to nothing: a bucket that is neither
-/// a cluster bucket nor the knowledge of a session that was kept.
+/// a cluster bucket nor the knowledge of a session that was kept. What is
+/// left is held to the bounds the live write path (`append_knowledge`)
+/// applies: an entry over `MAX_KNOWLEDGE_ENTRY_BYTES` is dropped, and a bucket
+/// over `MAX_KNOWLEDGE_ENTRIES_PER_SESSION` entries keeps its first
+/// `MAX_KNOWLEDGE_ENTRIES_PER_SESSION` in stored (insertion) order, the
+/// oldest, and drops the rest. The rule is deterministic: the same snapshot
+/// always restores the same entries. The daemon-wide byte budget is not
+/// applied here; a snapshot past it still loads whole, by design, and is
+/// charged afterwards. A warning gives counts, never contents.
 fn retain_restorable_knowledge(
     knowledge: &mut std::collections::BTreeMap<String, Vec<KnowledgeEntry>>,
     has_session: impl Fn(&str) -> bool,
 ) {
     knowledge.retain(|id, _| CLUSTER_KNOWLEDGE_BUCKETS.contains(&id.as_str()) || has_session(id));
+    for (id, entries) in knowledge.iter_mut() {
+        let before = entries.len();
+        entries.retain(|entry| {
+            spine_core::knowledge::entry_bytes(&entry.key, &entry.value, &entry.tags)
+                <= spine_core::knowledge::MAX_KNOWLEDGE_ENTRY_BYTES
+        });
+        let oversize = before - entries.len();
+        let kept = entries.len();
+        entries.truncate(MAX_KNOWLEDGE_ENTRIES_PER_SESSION);
+        let over_cap = kept - entries.len();
+        if oversize > 0 || over_cap > 0 {
+            warn!(
+                bucket_len = id.len(),
+                oversize_dropped = oversize,
+                over_cap_dropped = over_cap,
+                kept = entries.len(),
+                "Restored knowledge exceeded the live bounds; entries dropped"
+            );
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -3532,6 +3560,74 @@ mod tests {
         retain_restorable_knowledge(&mut knowledge, |id| id == "kept");
         let left: Vec<&str> = knowledge.keys().map(String::as_str).collect();
         assert_eq!(left, ["cluster_consensus", "cluster_shared", "kept"]);
+    }
+
+    fn knowledge_entry(key: &str, value: serde_json::Value) -> KnowledgeEntry {
+        KnowledgeEntry {
+            key: key.to_string(),
+            value,
+            tags: Vec::new(),
+            timestamp_ns: 0,
+        }
+    }
+
+    /// A snapshot within the caps restores unchanged, with the entries at the
+    /// size limit and at the count limit kept.
+    #[test]
+    fn restore_keeps_a_snapshot_within_the_caps() {
+        let at_size = "x".repeat(spine_core::knowledge::MAX_KNOWLEDGE_ENTRY_BYTES - 3);
+        let mut full: Vec<KnowledgeEntry> = (0..MAX_KNOWLEDGE_ENTRIES_PER_SESSION)
+            .map(|i| knowledge_entry(&format!("k{i}"), serde_json::json!(i)))
+            .collect();
+        full[0] = knowledge_entry("k", serde_json::json!(at_size));
+        assert_eq!(
+            spine_core::knowledge::entry_bytes(&full[0].key, &full[0].value, &full[0].tags),
+            spine_core::knowledge::MAX_KNOWLEDGE_ENTRY_BYTES
+        );
+        let mut knowledge = std::collections::BTreeMap::new();
+        knowledge.insert("cluster_shared".to_string(), full);
+        retain_restorable_knowledge(&mut knowledge, |_| false);
+        let held = &knowledge["cluster_shared"];
+        assert_eq!(held.len(), MAX_KNOWLEDGE_ENTRIES_PER_SESSION);
+        assert_eq!(held[0].key, "k");
+        assert_eq!(held[1].key, "k1");
+    }
+
+    /// A bucket over the per-bucket cap keeps its first entries in stored
+    /// order and drops the rest; another bucket is untouched.
+    #[test]
+    fn restore_cuts_an_over_cap_bucket_to_the_first_entries() {
+        let over = MAX_KNOWLEDGE_ENTRIES_PER_SESSION + 5;
+        let entries: Vec<KnowledgeEntry> = (0..over)
+            .map(|i| knowledge_entry(&format!("k{i}"), serde_json::json!(i)))
+            .collect();
+        let mut knowledge = std::collections::BTreeMap::new();
+        knowledge.insert("cluster_consensus".to_string(), entries.clone());
+        knowledge.insert("kept".to_string(), entries[..3].to_vec());
+        retain_restorable_knowledge(&mut knowledge, |id| id == "kept");
+        let held = &knowledge["cluster_consensus"];
+        assert_eq!(held.len(), MAX_KNOWLEDGE_ENTRIES_PER_SESSION);
+        assert!(held.iter().zip(&entries).all(|(a, b)| a.key == b.key));
+        assert_eq!(knowledge["kept"].len(), 3);
+    }
+
+    /// An entry the live path would refuse as too large is dropped; the
+    /// entries around it stay, in order.
+    #[test]
+    fn restore_drops_an_oversize_entry() {
+        let big = "x".repeat(spine_core::knowledge::MAX_KNOWLEDGE_ENTRY_BYTES);
+        let mut knowledge = std::collections::BTreeMap::new();
+        knowledge.insert(
+            "kept".to_string(),
+            vec![
+                knowledge_entry("a", serde_json::json!(1)),
+                knowledge_entry("big", serde_json::json!(big)),
+                knowledge_entry("b", serde_json::json!(2)),
+            ],
+        );
+        retain_restorable_knowledge(&mut knowledge, |id| id == "kept");
+        let keys: Vec<&str> = knowledge["kept"].iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["a", "b"]);
     }
 
     #[tokio::test]
