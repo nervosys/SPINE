@@ -68,6 +68,56 @@ export SPINE_LOG_LEVEL=debug
 
 Others include `SPINE_METRICS_PORT`, `SPINE_MAX_SESSIONS`, `SPINE_TLS_CERT`, `SPINE_TLS_KEY`, `SPINE_TLS_CA`, `SPINE_TLS_CRL`, `SPINE_TLS_AUTO_GENERATE`, `SPINE_LOG_FORMAT`, `SPINE_REGION`, `SPINE_HELLO_TIMEOUT`, `SPINE_IDLE_TIMEOUT`, `SPINE_SHUTDOWN_TIMEOUT`, `SPINE_SEEDS` and `SPINE_ADVERTISE` (comma- or whitespace-separated lists; setting `SPINE_SEEDS` to a non-empty list also enables the namespace) and `SPINE_CONFIG_PATH` (an alternative config file path; it must exist and parse). `PORT` is read before `SPINE_PORT`. See `src/spine-core/src/config.rs` for the full list.
 
+## Capability admission cost (optional)
+
+Minting a name costs one key generation, so nothing makes advertising a
+capability cost anything. A node can ask for a price: a proof of work in the
+record, bound to the publisher's key and the day.
+
+```toml
+[namespace]
+capability_admission_bits = 12   # 0 (the default) asks nothing
+```
+
+The environment variable is `SPINE_CAPABILITY_ADMISSION_BITS` (an integer from
+0 to 32; an unreadable value stops the daemon rather than being ignored).
+
+- **Off, the default.** No stamp is looked at. Records with or without one, even
+  a malformed one, are accepted exactly as before.
+- **On.** A record that advertises at least one capability is refused unless its
+  `meta["spine.pow"]` is a stamp for this publisher key, in the current day, the
+  one before or the one after, with at least that many leading zero bits of an
+  Argon2id hash. A record with no capability is never asked for a stamp. A
+  refusal reaches the client as `record_rejected` with a message starting
+  `capability admission:`. The check is made on the native `publish_name` and
+  `publish_resource`, on mesh announcements and on the node's own mesh
+  publication, and a held record that would not pass now is not announced
+  onward. The daemon logs one line at start that states the requirement.
+- **Unstamped records already held** are not purged when you turn it on. They
+  stay in the local store and are not offered to the mesh (a warning is logged)
+  until owner renewal (`renew_owned_records`) re-stamps them. A renewed record
+  gets a current stamp mined for it at renewal; if that fails nothing is
+  published and an error is logged.
+- **What it costs.** A publisher mines about `2^bits` Argon2id evaluations of
+  19 MiB each, once per key per day, however many records it publishes. The time
+  of one evaluation was not measured, so no seconds figure is given here:
+  12 bits is about 4,100 evaluations and 20 bits about a million. A node checks
+  one evaluation per new stamp, at most two at a time, on a blocking thread; a
+  stamp it has already checked is remembered (4,096 entries). When both slots
+  stay busy a record is refused as `busy` and tried again at the next
+  maintenance pass.
+- **What it does not do.** The price is per node: an open node still stores
+  unstamped records, and nothing makes nodes agree on a price, so a publisher
+  needs the largest one among those it publishes to. It makes minting many
+  publishers dearer, not impossible, and says nothing about honesty.
+
+`/metrics` reports `spine_capability_admission_verified_total`,
+`spine_capability_admission_refused_total{reason}` (`missing`, `malformed`,
+`epoch`, `insufficient_work`, `busy`, `error`),
+`spine_capability_admission_evaluations_total` and
+`spine_capability_admission_cache_hits_total`. The format is in
+`docs/spec/02-names.md`, "Capability admission cost".
+
 ## Exposing the Daemon
 
 With the default `[authority] mode = "off"` the native server has no

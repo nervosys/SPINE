@@ -134,6 +134,14 @@ A record's `--ttl` is at most 604800 seconds (7 days); `create` and `renew`
 refuse more, and every node refuses a record with a longer lifetime or one
 dated more than five minutes ahead of its clock.
 
+`create` and `renew` take `--admission-bits N` (default 0): mine a proof-of-work
+admission stamp of N leading zero bits into the record before it is signed, for
+a node that requires one for capability records
+(`namespace.capability_admission_bits`). Mining takes about 2^N Argon2id
+evaluations of 19 MiB each and is bounded at 2^(N+4); only a record that
+advertises a capability is stamped, and `renew` keeps a stamp that is still
+current and strong enough.
+
 `revoke <record> --key <key> --output <file>` signs a tombstone for the name in
 `<record>`: a record one sequence number higher, with no endpoints or content and
 a 7-day lifetime, which supersedes every lower-sequence record for the name. Like

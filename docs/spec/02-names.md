@@ -439,6 +439,118 @@ Plan Stage 10: peer exchange in bounded bootstrap discovery, verifying the ident
 - **A seed can still choose which peers it names**, and a node that answers a newcomer's hello is adopted as verified; an eclipse by a seed that names only its own sybils is not prevented, only made to cost each sybil one answered request.
 - **Not tested over real sockets:** the unit-level walk bound (an endless run of fabricated peers each nearer than the last) drives `NameService` by hand; the in-process harness answers only for its own honest nodes.
 
+## Capability admission cost (proof of work, optional), 2026-12-07
+
+Plan Stage 10: "an admission cost for publishing a capability (vouch, stake or proof of work). Today it costs one key generation." The owner chose proof of work, optional and required by node configuration, off by default. Nothing here changes a record's fields, `signing_bytes`, a mesh message, a CBOR body or a vector: the stamp is an entry of the signed `meta` map, which section 3.3 already signs and section 3.5 already bounds. Records and vectors that existed before are byte-identical, and a node that does not ask for a stamp treats `spine.pow` as any other metadata. The code is `spine-name/src/admission.rs` (stamp, policy, cache), with enforcement in `spine-name` (`LocalResolver`), `spine-mesh` (`NameService`, `MeshNameResolver`) and `spine-core` (daemon wiring), and the publisher side in `spine-agent/src/admission.rs` and `spine name create|renew --admission-bits`. The whole of it is provisional (the decisions below are the owner's to overturn). It was written without a build; CI is its first compilation and its first test run.
+
+### The stamp
+
+A stamp is a proof of work bound to the publisher's key and a day, not to the record. One stamp therefore admits every record the key publishes that day (renewals and sequence bumps do not re-mine), and it cannot be moved to another key.
+
+```
+epoch   = floor(unix_seconds / EPOCH_SECS)          EPOCH_SECS = 86_400
+input   = "spine-admission-pow-v1" 0x00             (23 bytes: the 22 characters and a NUL)
+       || publisher_public_key                      (32 bytes)
+       || epoch  as u64, big-endian                 (8 bytes)
+       || nonce  as u64, big-endian                 (8 bytes)
+digest  = Argon2id(password = input,
+                   salt     = "spine-admission-pow-v1"      (the 22 characters, no NUL)
+                   m = 19_456 KiB, t = 2, p = 1, version 0x13, no secret, no associated data,
+                   output length 32 bytes)
+valid  iff the digest has at least `difficulty` leading zero bits  (bits counted from the
+          most significant bit of byte 0)
+meta["spine.pow"] = "v1:<epoch in canonical decimal>:<nonce as exactly 16 lowercase hex digits>"
+```
+
+The publisher key is the 32-byte key in the record's `did:` name (`NameRecord::name.public_key()`): the inception key the name is derived from, so a name that has rotated keeps one admission identity, and the stamp is checked against it whichever key signed the record. The text is strict: exactly three fields split on `:`, the first `v1`, an epoch of 1 to 20 ASCII digits with no sign, no leading zero (except the epoch `0` itself) and a value that fits a `u64`, a nonce of exactly 16 characters from `0-9a-f`, no whitespace, at most 40 bytes in all. Anything else carrying the key is malformed. `difficulty` is not in the stamp: the verifier counts the digest's leading zero bits and compares them with its own requirement, so each node sets its own price and one stamp may satisfy several nodes.
+
+The nonce search order is not part of the format: any nonce that makes the digest meet the difficulty is valid. The code tries `0, 1, 2, ...` and gives up after `2^(bits + 4)` attempts (`default_max_attempts`), sixteen times the expected number.
+
+`research/spine-cluster/src/sybil.rs` (`ProofOfWork`) was the starting point: also an Argon2id proof of work over a key-like identity and a nonce. It differs in what it binds and what it costs. That proof binds a node id and has no epoch, so one proof is good for ever, and the price is paid once; this one binds a publisher key and a day, so the price recurs. It counts leading zero *bytes* (a step of 256 in work), this one leading zero *bits* (a step of 2). It derives its salt from the input; this one uses a fixed salt. Its parameters are m = 4,096 KiB, t = 3; these are m = 19,456 KiB (19 MiB, the minimum Argon2id setting OWASP recommends) and t = 2, so one evaluation holds about 19 MiB for a moment. It lives in the research workspace; this one is in `spine-name`, which adds `argon2` 0.5 as a dependency (already in the lock file at 0.5.3, no new package).
+
+### Epoch window
+
+A verifier whose clock reads `now` accepts a stamp whose epoch is the current one (`floor(now / 86_400)`), the one before it, or the one after it. The previous epoch means a stamp does not die in flight at midnight and a publisher has a day to re-mine; the next epoch absorbs a publisher whose clock is ahead of the verifier's. Any other epoch is refused before any hashing (`AdmissionStamp::epoch_acceptable`). The clock is the verifier's own (`now` of the call), never the record's `published_at`.
+
+### Where it is enforced
+
+Only for a record with at least one capability (`!record.capabilities.is_empty()`): a record that advertises none is never asked for a stamp, at any requirement. At every place a node accepts such a record into a store from a client or a peer, after the cheap checks (size, lifetime, signature and succession, sequence and, on the mesh, responsibility) and before the record is stored or re-announced:
+
+| Path | Where | Notes |
+|---|---|---|
+| Native `publish_name` and `publish_resource` | `LocalResolver::publish` (`spine-name/src/resolver.rs`), after the sequence check and before the record is persisted; reached from `handle_command` in `spine-core/src/main.rs`, which first evaluates the stamp on a blocking thread (`admit_publication`, before `publish_resource` stores any bytes) so the verdict is a cache hit | refusal is the wire code `record_rejected` (below) |
+| Gateway `POST /v1/names/publish` | no gate of its own: the route forwards the record to the node (`AgentClient::publish_name`) and relays the refusal, which it answers as 400 | checked, nothing to add |
+| The node's own mesh publication, and the mesh copy of a native publication | `NameService::publish` (`spine-mesh/src/naming.rs`), reached from `MeshNameResolver::publish` and `publish_local` | the evaluation is made by `warm_admission` before the service lock is taken |
+| Mesh announcements and replication | `NameService::accept_announcement_with_log`, after the succession log carried by the announcement is taken and immediately before `RecordStore::put`; the `NameAnnounce` handler of `MeshNameResolver::handle_envelope` first runs `warm_admission` for a record the node is responsible for | a refusal is counted in `announcements_rejected` and nothing is stored |
+| Re-announcement | `MeshNameResolver::replicate`, which `publish` and the maintenance pass use: a held capability record the node would not admit now (its stamp has aged out, or the requirement was raised) is not announced onward | counted as a refusal |
+| Owner renewal | `renew_pass` (`spine-core/src/namespace.rs`): a renewed capability record gets a current stamp (kept if current and strong enough, else mined on a blocking thread, then signed again) before it is published; if no stamp can be made the record is not published and an error is logged | the daemon does not otherwise publish capability records of its own |
+
+Not gated, deliberately: records restored from the durable store at start (`LocalResolver::persistent`; a record already held from before the requirement, or from an earlier day, stays held and is not offered to the mesh, with a warning, until owner renewal re-stamps it); records held when the requirement is raised (nothing is purged; they are withheld from re-announcement, not from the node's own `resolve`); the answers to the node's own lookups (`LocalResolver::cache_record`: they are a cache of a peer's answer to a question this node asked, not a record it was asked to hold); and `RecordStore::put` itself, which is a library and has no clock policy. A node with the requirement on can therefore still return an unstamped capability record found by a lookup it made.
+
+### Refusal on the wire
+
+The refusal reaches the client as the existing code `record_rejected` ("the record failed verification or was refused by policy"), with a message that begins `record rejected: capability admission:` and says which of the five reasons applies (no stamp; malformed; wrong epoch; insufficient work, with the bits found and required; verifier busy). No new code was added: `ALL_ERROR_CODES` lists 64 codes whose count and order are asserted by `00-wire.vectors.json` and by tests, so a new code would change a vector. Callers branch on `record_rejected` and read the message; a program that must tell this refusal apart matches the prefix `capability admission:`, which is a convention and not a wire guarantee.
+
+### Cost to mine (arithmetic only)
+
+Expected work is `2^bits` Argon2id evaluations, of 19 MiB each. The time of one evaluation on any machine was not measured; the table is evaluations only, and the time is that count times the time of one.
+
+| bits | expected evaluations | `max_attempts` of the default bound |
+|---|---|---|
+| 1 | 2 | 32 |
+| 4 | 16 | 256 |
+| 8 | 256 | 4,096 |
+| 12 | 4,096 | 65,536 |
+| 16 | 65,536 | about 1.05 million |
+| 20 | about 1.05 million | about 16.8 million |
+| 24 | about 16.8 million | about 268 million |
+| 32 (the maximum) | about 4.29 billion | about 68.7 billion |
+
+The stamp is mined once per publisher key per day, however many records the key publishes. Mining is single-threaded and sequential in the code; an attacker is not so limited, and Argon2id's memory cost narrows, but does not remove, the advantage of specialised hardware.
+
+### Verifier cost and its bounds
+
+One verification is one Argon2id evaluation: about 19 MiB held for its duration, and CPU time that was not measured. The bounds:
+
+- A record with no capability, a requirement of 0, a missing stamp, a malformed stamp or a wrong epoch is decided before any hashing.
+- A verified stamp is remembered in a bounded map keyed by (key, epoch, nonce) to the bits it earned (`VERIFY_CACHE_CAPACITY` = 4,096, oldest out first). A publisher's renewals within an epoch, from any number of peers, cost one evaluation.
+- At most `VERIFY_PERMITS` = 2 evaluations run at once (so at most about 38 MiB held for this), and one that cannot get a permit within `VERIFY_PERMIT_WAIT` = 250 ms is refused as `busy`, not queued.
+- Evaluation is not made on an async executor thread: the daemon runs it with `tokio::task::spawn_blocking` (`warm_admission`), before the service lock is taken, so the verdict taken under the lock is a cache hit. A synchronous caller that finds the stamp evicted between the two evaluates inline, still behind the permits.
+
+What an attacker who sends junk stamps can cost the node: a stamp that is missing, malformed or in the wrong epoch costs one parse. A well-formed stamp in the window that does not meet the requirement costs one evaluation to find out, because that is the only way to know; the attacker pays almost nothing to make it (any 16 hex digits), and the node pays one evaluation. What bounds that is the permits (two evaluations at a time, whatever the rate of arrival, and everything beyond that refused `busy` after at most 250 ms), the pre-checks, and the existing limits on each path: on the native path, the connection limits (`max_connections`, `max_connections_per_ip`) and the per-session token bucket of 100 commands refilled at 10 a second, which counts each `publish_name` and `publish_resource`; on the mesh, the inbound connection limit (`namespace.connection_limit`, 64), the handshake and frame deadlines, and responsibility (an announcement for a key the node is not responsible for is declined before any stamp is looked at). There is no per-peer rate limit on mesh announcements (section 7), so on the mesh the permits are the bound: a flood can keep the two permits busy, at a cost of at most two cores' worth of hashing and 38 MiB, and honest stamped announcements that arrive meanwhile may be refused `busy` and are re-announced at the next maintenance pass. The cache is not a lever: only a stamp that was evaluated enters it, and an entry costs 32 + 8 + 8 + 1 bytes of data.
+
+### Configuration, metrics and logging
+
+- `namespace.capability_admission_bits` (`spine.toml`), env `SPINE_CAPABILITY_ADMISSION_BITS`: a `u8`, default 0. 0 is off: no stamp is looked at, records with or without one (and a malformed one) are accepted exactly as before. Over `MAX_DIFFICULTY_BITS` = 32 the daemon refuses to start; so does an unreadable value in the environment. When above 0, the daemon logs one line at start that states the requirement.
+- `/metrics`: `spine_capability_admission_verified_total`; `spine_capability_admission_refused_total{reason}` with the fixed reasons `missing`, `malformed`, `epoch`, `insufficient_work`, `busy` and `error`; `spine_capability_admission_evaluations_total`; `spine_capability_admission_cache_hits_total`. All zero when the node asks no cost.
+- Publisher: `spine_agent::admission::with_admission_stamp(record, now, bits)` (and the async `mine_admission_stamp`) before `sign`; `spine name create --admission-bits N` and `spine name renew --admission-bits N`.
+
+### What this does not do
+
+- A rich attacker still buys identities: the cost is per key per day, so an attacker who can afford `2^bits` evaluations per key per day can mint as many capability publishers as it has hardware for. Memory hardness makes that dearer, not impossible.
+- The cost is per key per day, not per record: one stamp admits every record the key publishes that day, with any capabilities, so it does not limit how many capabilities one key advertises (`MAX_CAPABILITIES`, 64, still does).
+- The requirement is per node. An open node (the default) still stores unstamped records, and a record refused by one node is accepted by the next; the mesh as a whole is not protected until its nodes ask for it, and nothing makes them agree.
+- Mesh-wide agreement on the difficulty is not specified: a stamp mined for a low price is refused by a node that asks for more, and a publisher needs the largest price among the nodes it publishes to, which nothing tells it.
+- There is no vouching and no stake; the two other mechanisms of the plan item are not built.
+- A stamp says nothing about honesty: it shows that someone spent the work for this key on this day, not that the capability is real, the endpoint serves it, or the publisher is distinct from another.
+- Verifying costs the node memory and CPU that an attacker spends almost nothing to cause, up to the bounds above.
+- The stamp is a `meta` entry, and `meta` holds at most `MAX_META_ENTRIES` (64) entries of at most `MAX_FIELD_BYTES` (1,024) bytes per key and per value (section 3.5): the stamp uses one entry, the key `spine.pow` (9 bytes) and a value of at most 40 bytes. A record that already has 64 entries has no room for it.
+
+### Provisional decisions (the owner's to overturn)
+
+1. The cost is a proof of work. Vouching and stake are not built.
+2. It is optional per node and off by default (`capability_admission_bits` = 0); with 0 a malformed stamp is ignored, like any other metadata.
+3. The stamp binds the publisher key and the epoch, not the record, so renewals do not re-mine.
+4. The key is the one in the `did:` name (the inception key), so a rotated name keeps one admission identity.
+5. An epoch is a day (86,400 seconds); the window is the current epoch, the one before and the one after, by the verifier's clock.
+6. Argon2id with m = 19,456 KiB, t = 2, p = 1, a fixed salt and 32 output bytes; the difficulty counts leading zero bits and is not in the stamp.
+7. The stamp lives in `meta["spine.pow"]` as `v1:<epoch>:<16 hex>`; no field, message or wire code was added; the refusal is `record_rejected` with a message prefix.
+8. Only a record that advertises a capability is asked for a stamp.
+9. The maximum difficulty is 32 bits; a larger configuration is refused.
+10. The verification cache holds 4,096 entries, oldest out; two evaluations run at once; a third waits at most 250 ms and is then refused as `busy`.
+11. A stamp already held or restored is not purged when the requirement is turned on; it is withheld from re-announcement, and owner renewal re-stamps it.
+12. Owner renewal re-mines a node's own capability record when its stamp is out of the window or too weak, and does not publish a record it could not stamp.
+
 ## 8. Gaps against the target design
 
 Target design reference: docs/FIRST_PRINCIPLES.md layer 2 and layer 6. Each item states what the code does today.
@@ -464,7 +576,9 @@ Resolved for names (3.5, 3.7): record lifetime is capped at 7 days, and an owner
 - The namespace has four authority kinds, none of which is a label (uri.rs:36-50). The only free text is `meta` (signed but self-asserted, record.rs:80-81), `Link.title` (signed since layout v2, link.rs: `Link`) and `cap:` terms (record.rs:68).
 - No attestation object, no verifier of third-party claims, no petname or label-to-key binding exists. Searched for attest: the only hits are `is_attested`, which means "has a signature that verifies" (record.rs:144-146, resolver.rs:68-70), a different concept.
 
-### 8.4 Sybil and admission cost for `cap:` publishing: absent
+### 8.4 Sybil and admission cost for `cap:` publishing: absent (proof of work built, optional and off by default, 2026-12-07; vouch and stake absent)
+
+> Update 2026-12-07 (admission cost): the statements below describe the code as it was read; an optional proof-of-work admission cost for a record that advertises a capability now exists ("Capability admission cost (proof of work, optional)"). It is off by default, so a node that does not set `namespace.capability_admission_bits` is as described here; a node that sets it refuses a capability record without a stamp, bound to the publisher's key and the day, of the difficulty it asks. It does not remove the gap: the cost is per key per day, the requirement is per node, and there is still no vouch, stake or reputation field.
 
 - Any `did:` key can publish a record claiming any capability terms and any number of them. The code states the premise itself: minting a `did:` name costs one keygen (store.rs:35-38, naming.rs:478-487).
 - The only bounds are store capacity (10,000 records, store.rs:39) with distance-based eviction (store.rs:89-145), proximity filtering of announcements (naming.rs:488-496, 792-800), and the 20-provider cap on a lookup (naming.rs:367). None is an admission cost. With an empty routing table every key counts as "near" (naming.rs:792-800).

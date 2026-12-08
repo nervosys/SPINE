@@ -109,6 +109,33 @@ content hashes end to end (`publish_resource` and `read_resource` are the
 `publish_resource` and `read_resource` wire commands). The public `conn` field is
 the underlying `Connection<S>` for direct frame access.
 
+## Publishing to a node that asks for an admission stamp
+
+A node can require a proof of work in every record that advertises a capability
+(`namespace.capability_admission_bits`). The stamp is bound to your key and the
+day, not to the record, so mine it once and sign every record of the day with it.
+It is part of the signed `meta`, so attach it before you sign:
+
+```rust
+use spine_agent::admission::{mine_admission_stamp, with_admission_stamp};
+
+// Blocking: about 2^16 Argon2id evaluations of 19 MiB each on average.
+let record = with_admission_stamp(record, now_secs, 16)?;
+// or, from async code, on a blocking thread:
+// let record = mine_admission_stamp(record, now_secs, 16).await?;
+let mut record = record;
+record.sign(&key)?;
+client.publish_name(serde_json::to_value(&record)?).await?;
+```
+
+A stamp the record already carries is kept while it is current and strong
+enough. A record with no capability, and a difficulty of 0, are returned as they
+are; more than 32 is an error. A node that refuses answers `record_rejected`
+with a message beginning `capability admission:`; the node's own price is not in
+its answer to you, so mine for the largest price among the nodes you publish to.
+`spine name create --admission-bits N` and `spine name renew --admission-bits N`
+do the same from the command line. The time of one evaluation was not measured.
+
 ## Ranking providers by your own trust policy
 
 `find_providers` returns the node's answer, which the node orders by the number
