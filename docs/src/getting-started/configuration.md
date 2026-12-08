@@ -51,6 +51,8 @@ records_path = "spine-names.sqlite"
 mode = "off"
 ```
 
+With `namespace.records_path` set, a node keeps across a restart the names it published, the succession logs it learned, and (since 2026-12-08) the records other nodes announced to it, revocation tombstones included, in the same file. At start each stored replica is checked again as an incoming announcement would be (signature, succession log, expiry, size, capacity); a row that fails is dropped and counted in `spine_namespace_replica_rows_dropped_total`, never trusted because it was on disk. A tombstone is kept until it lapses (7 days after it was published), and at most half of the store's capacity may be tombstones: more are refused and counted in `spine_namespace_tombstones_refused_total`. If the file cannot be written the record stays in memory only and `spine_namespace_replica_store_failures_total` rises. This is local durability only: no other node acknowledges storing a record, so a publish answer still reports `durable: false`. Without `records_path` all of this is memory only and a restart forgets it, revocations included.
+
 ## Environment Variables
 
 Common settings can be overridden with environment variables:
