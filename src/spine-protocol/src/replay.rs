@@ -18,22 +18,22 @@
 //!
 //! # Usage
 //!
-//! ```ignore
-//! use spine_protocol::{Message, ProtocolHandler};
-//! use spine_protocol::replay::{TraceLog, RecordingHandler, ReplayHandler};
+//! ```
+//! use spine_protocol::replay::{ReplayVerifier, TraceLog};
+//! use spine_protocol::Message;
+//! use std::time::Duration;
 //!
-//! // Record
-//! let trace = TraceLog::new();
-//! let mut handler = RecordingHandler::new(protocol_handler, trace.clone());
-//! handler.send(msg).await;
+//! // Record what was sent and received, with how long each took.
+//! let mut trace = TraceLog::with_session("example");
+//! trace.record_send(&Message::Ping { timestamp: 1 }, Duration::from_micros(100));
+//! trace.record_recv(&Message::Ping { timestamp: 2 }, Duration::from_micros(200));
 //!
-//! // Save
-//! trace.save("session.trace").unwrap();
-//!
-//! // Replay
-//! let trace = TraceLog::load("session.trace").unwrap();
-//! let replayer = ReplayHandler::new(trace);
-//! replayer.replay_and_verify().await;
+//! // `trace.save(path)` and `TraceLog::load(path)` keep a trace in a file;
+//! // `ReplayVerifier::from_file(path)` checks one from a file.
+//! let verifier = ReplayVerifier::new(trace);
+//! assert!(verifier.verify_serialization().unwrap().iter().all(|r| r.passed));
+//! assert!(verifier.verify_ordering().iter().all(|r| r.passed));
+//! assert_eq!(verifier.summary().total_entries, 2);
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -349,39 +349,6 @@ impl ReplayVerifier {
             prev_ts = entry.timestamp_us;
         }
         results
-    }
-
-    /// Replay against a live ProtocolHandler, comparing received messages
-    /// to what was recorded.
-    pub async fn replay_sends<S>(
-        &self,
-        handler: &mut crate::ProtocolHandler<S>,
-    ) -> anyhow::Result<Vec<VerifyResult>>
-    where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
-    {
-        let mut results = Vec::new();
-
-        for entry in &self.trace.entries {
-            if entry.direction == Direction::Send {
-                let start = std::time::Instant::now();
-                let send_result = handler.send_message_raw(&entry.message).await;
-                let dur = start.elapsed();
-
-                results.push(VerifyResult {
-                    seq: entry.seq,
-                    direction: Direction::Send,
-                    passed: send_result.is_ok(),
-                    detail: format!(
-                        "replay send: {:?} (original: {}μs, replay: {}μs)",
-                        send_result.is_ok(),
-                        entry.duration_us,
-                        dur.as_micros()
-                    ),
-                });
-            }
-        }
-        Ok(results)
     }
 
     /// Summary statistics

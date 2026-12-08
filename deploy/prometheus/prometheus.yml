@@ -5,6 +5,11 @@ global:
   scrape_interval: 15s
   evaluation_interval: 15s
 
+# The daemon's metrics listener binds loopback unless `server.metrics_host` is
+# set. Scraping `spine-core:9090` from another host or container therefore needs
+# `metrics_host = "0.0.0.0"` (or the container's address) in the node's
+# spine.toml, together with `allow_unauthenticated_remote = true`; the listener
+# has no authentication, so keep that port on a private network.
 scrape_configs:
   - job_name: 'spine-core'
     static_configs:

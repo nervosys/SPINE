@@ -1,7 +1,7 @@
 //! # SPINE Gateway
 //!
 //! OpenAPI REST gateway exposing SPINE agentic web APIs to non-Rust clients.
-//! Provides session management, navigation, search, HLS execution, and health
+//! Provides session management, navigation, HLS execution, and health
 //! endpoints with auto-generated Swagger UI.
 //!
 //! Also bridges SPINE's native agentic frame types
@@ -11,21 +11,29 @@
 
 mod agentic_sse;
 mod auth;
+mod bounded_json;
+mod credentials;
+// The end-to-end test needs a daemon in mode `required`; a `research` daemon refuses it.
+#[cfg(all(test, not(feature = "research")))]
+mod e2e_required;
+mod gateway_route;
+mod model;
 mod names;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::StatusCode;
-use axum::response::{Json, Response};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
 use axum::Router;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi, ToSchema};
 use utoipa_swagger_ui::SwaggerUi;
@@ -49,7 +57,6 @@ use tracing::instrument;
         navigate,
         get_ur,
         get_html,
-        search,
         execute_hls,
         ping_session,
         parse_html_endpoint,
@@ -62,16 +69,18 @@ use tracing::instrument;
         names::publish_name,
         names::fetch_name,
         names::crawl_names,
+        names::upload_resource,
+        names::download_resource,
     ),
     components(schemas(
-        CreateSessionReq, SessionInfo, NavigateReq, SearchReq,
+        CreateSessionReq, SessionInfo, NavigateReq,
         ExecuteHlsReq, ParseHtmlReq, CompileReq,
-        UrResponse, HtmlResponse, SearchResponse,
+        UrResponse, HtmlResponse, ProvenanceInfo,
         ExecResponse, PingResponse, ParseResponse,
         CompileResponse, HealthResponse, ReadyResponse,
         ErrorResponse,
         names::ResolveNamesReq, names::PublishReq,
-        names::ResolvedResponse, names::ResolveBatchResponse,
+        names::ResolvedResponse, names::ResolveBatchResponse, names::NameOutcomeResponse,
     )),
     modifiers(&SecurityAddon),
     tags(
@@ -105,9 +114,30 @@ impl Modify for SecurityAddon {
 // App state
 // ---------------------------------------------------------------------------
 
-type Session = Arc<Mutex<AgentClient<TcpStream>>>;
+/// One gateway session: the connection to the origin and when it was last used.
+struct SessionEntry {
+    client: Mutex<AgentClient<TcpStream>>,
+    /// Seconds since `AppState::start_time` at the last use (see `get_session`).
+    last_used: AtomicU64,
+}
+
+impl SessionEntry {
+    fn new(client: AgentClient<TcpStream>, now_secs: u64) -> Self {
+        Self {
+            client: Mutex::new(client),
+            last_used: AtomicU64::new(now_secs),
+        }
+    }
+
+    fn touch(&self, now_secs: u64) {
+        self.last_used.store(now_secs, Ordering::Relaxed);
+    }
+}
+
+type Session = Arc<SessionEntry>;
 
 struct AppState {
+    chat_backend: model::ChatBackend,
     sessions: DashMap<Uuid, Session>,
     backend_addr: String,
     start_time: Instant,
@@ -118,11 +148,78 @@ struct AppState {
     errors_total: AtomicU64,
     /// Idle origin connections kept for the stateless namespace endpoints.
     origin_pool: names::OriginPool,
+    /// `SPINE_GATEWAY_ALLOW_BACKEND_OVERRIDE=1`, read once at startup in `main`.
+    /// When false (the default) `POST /api/sessions` refuses any `backend_addr`
+    /// other than the configured one.
+    allow_backend_override: bool,
+    /// Bounds the CPU-heavy stateless endpoints (`/api/compile`, `/api/parse`).
+    cpu_permits: Arc<Semaphore>,
+    /// Serialises the capacity check and the insert in `create_session`.
+    session_insert_lock: std::sync::Mutex<()>,
+    /// Bounds the requests in flight on the routes that take large JSON bodies
+    /// (see `limit_large_json`).
+    json_permits: Arc<Semaphore>,
+    /// Idle time after which a session is reaped. `SPINE_GATEWAY_SESSION_IDLE_SECS`,
+    /// read once at startup in `main`.
+    session_idle_secs: u64,
+    /// The gateway's own authority credentials for its calls to the backend,
+    /// from `SPINE_GATEWAY_AUTH_CHAIN`, `_KEY` and `_NODE_KEY` (see
+    /// `credentials.rs`), read once at startup in `main`. `None` (the default):
+    /// no credentials are attached and nothing changes. `Some`: every command
+    /// the gateway sends to the backend is signed with them, so anyone holding
+    /// the gateway's bearer token can do what the chain grants.
+    credentials: Option<spine_agent::authority::Credentials>,
+    /// When the credentials' chain stops being valid, Unix seconds (the
+    /// earliest `exp` across its grants); `None` without credentials. Set once
+    /// at startup in `main`.
+    credentials_expires_at: Option<u64>,
 }
 
+/// Concurrent requests the gateway will take on the large-JSON routes.
+const JSON_BODY_PERMITS: usize = 8;
+/// A session unused for this long is closed (default).
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// How often the reaper looks for idle sessions.
+const SESSION_REAP_INTERVAL: Duration = Duration::from_secs(60);
+/// Env variable that overrides `SESSION_IDLE_TIMEOUT`, in seconds.
+const SESSION_IDLE_ENV: &str = "SPINE_GATEWAY_SESSION_IDLE_SECS";
+/// Accepted range of `SPINE_GATEWAY_SESSION_IDLE_SECS`.
+const SESSION_IDLE_MIN_SECS: u64 = 60;
+const SESSION_IDLE_MAX_SECS: u64 = 86_400;
+/// Concurrent compile/parse jobs the gateway will run at once.
+const CPU_JOB_PERMITS: usize = 4;
+/// How long a caller waits for a compile/parse job.
+const CPU_JOB_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest HLS source accepted by `/api/compile` and `/api/sessions/{id}/execute`.
+const MAX_HLS_SOURCE_BYTES: usize = 262_144;
+/// Largest HTML document accepted by `/api/parse`.
+const MAX_PARSE_HTML_BYTES: usize = 2 * 1024 * 1024;
+/// Gateway-side deadline for every call to the origin, including connect.
+const BACKEND_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// What a caller is told when the connect in `create_session` fails.
+const BACKEND_CONNECT_FAILED: &str = "backend connection failed";
+
+type ApiError = (StatusCode, Json<ErrorResponse>);
+
 impl AppState {
+    /// The expiry of the credentials' chain when `now` is at or past it.
+    fn credentials_expired_at(&self, now: u64) -> Option<u64> {
+        self.credentials_expires_at
+            .filter(|expires| now >= *expires)
+    }
+
+    /// [`backend_error`] for this gateway's credentials and clock.
+    fn backend_error(&self, error: &anyhow::Error) -> ApiError {
+        backend_error(
+            self.credentials.is_some(),
+            self.credentials_expired_at(credentials::now()),
+            error,
+        )
+    }
+
     fn new(config: &SpineConfig) -> Self {
         Self {
+            chat_backend: model::ChatBackend::Disabled,
             sessions: DashMap::new(),
             backend_addr: format!("{}:{}", config.server.host, config.server.port),
             start_time: Instant::now(),
@@ -131,6 +228,13 @@ impl AppState {
             requests_total: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
             origin_pool: names::OriginPool::default(),
+            allow_backend_override: false,
+            cpu_permits: Arc::new(Semaphore::new(CPU_JOB_PERMITS)),
+            session_insert_lock: std::sync::Mutex::new(()),
+            json_permits: Arc::new(Semaphore::new(JSON_BODY_PERMITS)),
+            session_idle_secs: SESSION_IDLE_TIMEOUT.as_secs(),
+            credentials: None,
+            credentials_expires_at: None,
         }
     }
 }
@@ -158,11 +262,6 @@ struct NavigateReq {
 }
 
 #[derive(Deserialize, ToSchema)]
-struct SearchReq {
-    query: String,
-}
-
-#[derive(Deserialize, ToSchema)]
 struct ExecuteHlsReq {
     script: String,
 }
@@ -183,16 +282,121 @@ struct UrResponse {
     element_count: usize,
     metadata: std::collections::HashMap<String, String>,
     raw: serde_json::Value,
+    /// Where the page came from and what was checked. Absent when the gateway
+    /// does not know the page's URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<ProvenanceInfo>,
 }
 
 #[derive(Serialize, ToSchema)]
 struct HtmlResponse {
     html: String,
+    /// Where the page came from and what was checked. Absent when the gateway
+    /// does not know the page's URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<ProvenanceInfo>,
 }
 
+/// A provenance label for content in a response. The gateway is itself an SDK
+/// client: it computes the label from what it checked, and a caller of the
+/// gateway cannot check it again. Content is data, not instructions.
 #[derive(Serialize, ToSchema)]
-struct SearchResponse {
-    results: serde_json::Value,
+struct ProvenanceInfo {
+    /// `signed_record`, `content_addressed`, `unsigned_third_party` or
+    /// `derived`.
+    origin: String,
+    /// For `signed_record`: the name of the record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// For `signed_record`: the key in the name, hex.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signer: Option<String>,
+    /// For `signed_record`: the record's sequence number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequence: Option<u64>,
+    /// For `signed_record` and `content_addressed`: the resource id, hex.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_type: Option<String>,
+    /// For `unsigned_third_party`: the URL the gateway asked the node to
+    /// fetch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    /// For `derived`: what computed the content.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    derived_by: Option<String>,
+    /// For `derived`: the label of the content it was computed from, in this
+    /// same shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    derived_from: Option<serde_json::Value>,
+    /// Size of the content in bytes.
+    size_bytes: u64,
+    /// Approximate tokens, `ceil(bytes / 4)` for text; independent of any
+    /// model's tokenizer, not for billing or limits. Absent for non-text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approx_tokens: Option<u64>,
+    /// True when the bytes were checked against a hash by the gateway. It is
+    /// the gateway's check; the caller of this API did not make it.
+    verified: bool,
+}
+
+impl From<&spine_agent::Provenance> for ProvenanceInfo {
+    fn from(label: &spine_agent::Provenance) -> Self {
+        use spine_agent::Origin;
+        let mut info = ProvenanceInfo {
+            origin: label.origin.kind().to_string(),
+            name: None,
+            signer: None,
+            sequence: None,
+            content_hash: None,
+            content_type: None,
+            url: None,
+            derived_by: None,
+            derived_from: None,
+            size_bytes: label.size_bytes,
+            approx_tokens: label.approx_tokens,
+            verified: label.verified,
+        };
+        match &label.origin {
+            Origin::SignedRecord {
+                name,
+                signer,
+                sequence,
+                content_hash,
+                content_type,
+                ..
+            } => {
+                info.name = Some(name.clone());
+                info.signer = Some(hex_string(signer));
+                info.sequence = Some(*sequence);
+                info.content_hash = Some(hex_string(content_hash));
+                info.content_type = Some(content_type.clone());
+            }
+            Origin::ContentAddressed {
+                content_hash,
+                content_type,
+                ..
+            } => {
+                info.content_hash = Some(hex_string(content_hash));
+                info.content_type = Some(content_type.clone());
+            }
+            Origin::UnsignedThirdParty { url, .. } => info.url = Some(url.clone()),
+            Origin::Derived { from, by, .. } => {
+                info.derived_by = Some(by.clone());
+                info.derived_from = serde_json::to_value(ProvenanceInfo::from(&**from)).ok();
+            }
+        }
+        info
+    }
+}
+
+fn hex_string(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
 }
 
 #[derive(Serialize, ToSchema)]
@@ -225,6 +429,10 @@ struct HealthResponse {
     status: String,
     uptime_secs: u64,
     active_sessions: usize,
+    /// When the gateway's own authority chain stops being valid, Unix seconds.
+    /// Absent unless the gateway holds credentials (P67).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    credentials_expires_at: Option<u64>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -251,12 +459,266 @@ fn err(status: StatusCode, msg: impl ToString) -> (StatusCode, Json<ErrorRespons
     )
 }
 
+/// Look a session up and mark it used now, so every handler that touches a
+/// session keeps it from being reaped as idle.
 fn get_session(state: &AppState, id: Uuid) -> Result<Session, (StatusCode, Json<ErrorResponse>)> {
-    state
+    let session = state
         .sessions
         .get(&id)
         .map(|s| Arc::clone(s.value()))
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "session not found"))
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "session not found"))?;
+    session.touch(state.start_time.elapsed().as_secs());
+    Ok(session)
+}
+
+/// Which sessions are idle: the ids whose last use is more than `idle_secs`
+/// before `now` (all values in seconds on the same clock).
+fn expired_session_ids(now: u64, idle_secs: u64, last_used: &[(Uuid, u64)]) -> Vec<Uuid> {
+    last_used
+        .iter()
+        .filter(|(_, last)| now.saturating_sub(*last) > idle_secs)
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Parse `SPINE_GATEWAY_SESSION_IDLE_SECS`. Unset gives the default; a value
+/// that is not a whole number, or is outside 60..=86400, is an error.
+fn parse_session_idle_secs(value: Option<&str>) -> anyhow::Result<u64> {
+    let Some(raw) = value else {
+        return Ok(SESSION_IDLE_TIMEOUT.as_secs());
+    };
+    let secs: u64 = raw.trim().parse().map_err(|_| {
+        anyhow::anyhow!("{SESSION_IDLE_ENV} must be a whole number of seconds, got {raw:?}")
+    })?;
+    if !(SESSION_IDLE_MIN_SECS..=SESSION_IDLE_MAX_SECS).contains(&secs) {
+        anyhow::bail!(
+            "{SESSION_IDLE_ENV} must be between {SESSION_IDLE_MIN_SECS} and \
+             {SESSION_IDLE_MAX_SECS} seconds, got {secs}"
+        );
+    }
+    Ok(secs)
+}
+
+/// Remove the sessions that have been idle longer than `state.session_idle_secs`.
+/// Returns how many were removed.
+fn reap_idle_sessions(state: &AppState) -> usize {
+    let now = state.start_time.elapsed().as_secs();
+    let snapshot: Vec<(Uuid, u64)> = state
+        .sessions
+        .iter()
+        .map(|e| (*e.key(), e.value().last_used.load(Ordering::Relaxed)))
+        .collect();
+    let mut reaped = 0;
+    for id in expired_session_ids(now, state.session_idle_secs, &snapshot) {
+        // Decided under the entry's shard lock, so a concurrent `get_session`
+        // either refreshed the timestamp before this check (kept) or is handed
+        // an entry that is already being removed.
+        //
+        // `try_lock` rather than only the timestamp: a handler holds the mutex
+        // for the whole origin call (up to `BACKEND_CALL_TIMEOUT`), and the
+        // timestamp was taken before the call began. A locked mutex means a call
+        // is in flight, so the session is in use: keep it and count it as used
+        // now, which also makes the idle time run from the end of the call.
+        // `try_lock` never waits, so nothing blocks inside the shard lock.
+        let removed = state.sessions.remove_if(&id, |_, entry| {
+            if entry.client.try_lock().is_err() {
+                entry.touch(now);
+                return false;
+            }
+            now.saturating_sub(entry.last_used.load(Ordering::Relaxed)) > state.session_idle_secs
+        });
+        if removed.is_some() {
+            reaped += 1;
+        }
+    }
+    reaped
+}
+
+/// Background task: every `SESSION_REAP_INTERVAL`, close idle sessions.
+async fn session_reaper(state: Arc<AppState>) {
+    let mut tick = tokio::time::interval(SESSION_REAP_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let reaped = reap_idle_sessions(&state);
+        if reaped > 0 {
+            tracing::info!(reaped, "closed idle sessions");
+        }
+    }
+}
+
+/// Middleware for the routes that take large JSON bodies. It takes one of
+/// `JSON_BODY_PERMITS` permits before the body is read (the `Json` extractor
+/// runs inside `next`) and answers 503 when none is free. The permit is held
+/// until `next` has produced the response; a streamed response body is not
+/// covered, only the work up to the response head.
+async fn limit_large_json(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Ok(permit) = Arc::clone(&state.json_permits).try_acquire_owned() else {
+        return err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server busy, try again later",
+        )
+        .into_response();
+    };
+    let response = next.run(req).await;
+    drop(permit);
+    response
+}
+
+/// Whether the operator's `SPINE_GATEWAY_ALLOW_BACKEND_OVERRIDE` value turns the
+/// override on. Only the exact value `1` does.
+fn backend_override_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Pick the address `create_session` connects to. No address, or the configured
+/// one, is always allowed; any other address only when the operator allowed
+/// overrides. `None` means refuse.
+fn select_backend_addr<'a>(
+    requested: Option<&'a str>,
+    configured: &'a str,
+    allow_override: bool,
+) -> Option<&'a str> {
+    match requested {
+        None => Some(configured),
+        Some(a) if a == configured => Some(a),
+        Some(a) if allow_override => Some(a),
+        Some(_) => None,
+    }
+}
+
+/// What a caller is told when it asks for another backend and overrides are off.
+const OVERRIDE_REFUSED: &str = "backend_addr override is not permitted";
+/// What a caller is told when it asks for another backend while the gateway
+/// holds authority credentials.
+const CREDENTIALS_PIN_REFUSED: &str = "backend_addr override is not permitted while the gateway \
+     holds authority credentials: they are bound to the configured node";
+
+/// [`select_backend_addr`] with the credentials taken into account. The
+/// gateway's credentials name one node's key, so with them configured a session
+/// may use only the configured address, whatever `allow_override` says: an
+/// invocation signed for one node must not be addressed to another, and signed
+/// invocations must not be sent to an address a caller chose. Both refusals are
+/// 403.
+fn select_backend_addr_for<'a>(
+    requested: Option<&'a str>,
+    configured: &'a str,
+    allow_override: bool,
+    credentials_on: bool,
+) -> Result<&'a str, &'static str> {
+    if credentials_on {
+        return match requested {
+            None => Ok(configured),
+            Some(a) if a == configured => Ok(a),
+            Some(_) => Err(CREDENTIALS_PIN_REFUSED),
+        };
+    }
+    select_backend_addr(requested, configured, allow_override).ok_or(OVERRIDE_REFUSED)
+}
+
+/// The HTTP answer for a failed call to the backend.
+///
+/// With credentials configured, the node's refusal for lack of authority
+/// (`authority_step_N`: the gateway's chain does not cover the command, has
+/// expired or was revoked) is 403 and is never retried. Every other failure,
+/// and every failure without credentials, is 502: a connection that failed, a
+/// node that is not in mode `required` (the client refuses before it signs), a
+/// receipt that does not verify, a command that failed for its own reasons.
+///
+/// `expired_at` is the time the credentials' chain ran out when the gateway
+/// knows that has passed: the 403 then says so, so the operator sees that the
+/// gateway needs a fresh chain and not a wider one.
+fn backend_error(credentials_on: bool, expired_at: Option<u64>, error: &anyhow::Error) -> ApiError {
+    if credentials_on && credentials::is_authority_refusal(error) {
+        match expired_at {
+            Some(expired_at) => err(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "the gateway's authority credentials have expired (the chain ran out at Unix \
+                     time {expired_at}); restart the gateway with a fresh chain: {error}"
+                ),
+            ),
+            None => err(StatusCode::FORBIDDEN, error),
+        }
+    } else {
+        err(StatusCode::BAD_GATEWAY, error)
+    }
+}
+
+/// Refuse an oversized input with 413 (checked before any permit is taken).
+fn check_size(len: usize, max: usize, what: &str) -> Result<(), ApiError> {
+    if len > max {
+        Err(err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("{what} exceeds {max} bytes"),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Run CPU-bound work on the blocking pool behind the shared semaphore.
+///
+/// With no free permit this answers 503 at once. The permit moves into the
+/// blocking closure, so it is released when the work really ends. The 10 s
+/// timeout only stops the caller waiting (504): `spawn_blocking` work cannot be
+/// cancelled, so the blocking thread keeps running to completion and it is the
+/// permit that bounds how many such threads exist. A panic in the job is a 500.
+async fn run_cpu_job<T, F>(state: &AppState, job: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permit = Arc::clone(&state.cpu_permits)
+        .try_acquire_owned()
+        .map_err(|_| {
+            err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server busy, try again later",
+            )
+        })?;
+    let handle = tokio::task::spawn_blocking(move || {
+        let out = job();
+        drop(permit);
+        out
+    });
+    match tokio::time::timeout(CPU_JOB_TIMEOUT, handle).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => {
+            tracing::error!("blocking job failed: {e}");
+            Err(err(StatusCode::INTERNAL_SERVER_ERROR, "internal error"))
+        }
+        Err(_) => Err(err(StatusCode::GATEWAY_TIMEOUT, "processing timed out")),
+    }
+}
+
+/// Await one call to the origin with the gateway-side deadline: 502 with the
+/// backend's error (403 for an authority refusal when credentials are
+/// configured, see `backend_error`), or 504 when `BACKEND_CALL_TIMEOUT` passes.
+///
+/// A call abandoned at the deadline leaves its request on the connection and
+/// its reply unread, so the client is no longer in step with the origin. The
+/// session is removed; the connection closes when the caller lets go of it.
+async fn backend_call<T>(
+    state: &AppState,
+    id: Uuid,
+    fut: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> Result<T, ApiError> {
+    match tokio::time::timeout(BACKEND_CALL_TIMEOUT, fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(state.backend_error(&e)),
+        Err(_) => {
+            state.sessions.remove(&id);
+            Err(err(
+                StatusCode::GATEWAY_TIMEOUT,
+                "backend timed out; the session was closed",
+            ))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -270,6 +732,8 @@ fn get_session(state: &AppState, id: Uuid) -> Result<Session, (StatusCode, Json<
     request_body = CreateSessionReq,
     responses(
         (status = 201, description = "Session created", body = SessionInfo),
+        (status = 403, description = "backend_addr override not permitted (always, while the gateway holds authority credentials)", body = ErrorResponse),
+        (status = 502, description = "Backend connection failed", body = ErrorResponse),
         (status = 503, description = "Capacity exceeded", body = ErrorResponse),
     )
 )]
@@ -278,16 +742,63 @@ async fn create_session(
     Json(req): Json<CreateSessionReq>,
 ) -> Result<(StatusCode, Json<SessionInfo>), (StatusCode, Json<ErrorResponse>)> {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
+    let addr = match select_backend_addr_for(
+        req.backend_addr.as_deref(),
+        &state.backend_addr,
+        state.allow_backend_override,
+        state.credentials.is_some(),
+    ) {
+        Ok(addr) => addr,
+        Err(message) => {
+            state.errors_total.fetch_add(1, Ordering::Relaxed);
+            return Err(err(StatusCode::FORBIDDEN, message));
+        }
+    };
     if state.sessions.len() >= state.max_sessions {
         state.errors_total.fetch_add(1, Ordering::Relaxed);
         return Err(err(StatusCode::SERVICE_UNAVAILABLE, "max sessions reached"));
     }
-    let addr = req.backend_addr.as_deref().unwrap_or(&state.backend_addr);
-    let client = AgentClient::connect(addr)
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, format!("connect failed: {e}")))?;
+    // The caller only ever sees one fixed message; refused, timed out and
+    // unresolved are not distinguishable from outside.
+    let client = match tokio::time::timeout(BACKEND_CALL_TIMEOUT, AgentClient::connect(addr)).await
+    {
+        Ok(Ok(c)) => credentials::attach(state.credentials.as_ref(), c),
+        Ok(Err(e)) => {
+            tracing::warn!(backend = %addr, "backend connect failed: {e}");
+            state.errors_total.fetch_add(1, Ordering::Relaxed);
+            return Err(err(StatusCode::BAD_GATEWAY, BACKEND_CONNECT_FAILED));
+        }
+        Err(_) => {
+            tracing::warn!(backend = %addr, "backend connect timed out");
+            state.errors_total.fetch_add(1, Ordering::Relaxed);
+            return Err(err(StatusCode::BAD_GATEWAY, BACKEND_CONNECT_FAILED));
+        }
+    };
+    // The check above ran before the await, so concurrent creates can all have
+    // passed it. Re-check and insert together under a lock.
     let id = Uuid::new_v4();
-    state.sessions.insert(id, Arc::new(Mutex::new(client)));
+    let inserted = {
+        let _guard = state
+            .session_insert_lock
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if state.sessions.len() >= state.max_sessions {
+            false
+        } else {
+            state.sessions.insert(
+                id,
+                Arc::new(SessionEntry::new(
+                    client,
+                    state.start_time.elapsed().as_secs(),
+                )),
+            );
+            true
+        }
+    };
+    if !inserted {
+        state.errors_total.fetch_add(1, Ordering::Relaxed);
+        return Err(err(StatusCode::SERVICE_UNAVAILABLE, "max sessions reached"));
+    }
     Ok((
         StatusCode::CREATED,
         Json(SessionInfo {
@@ -338,11 +849,8 @@ async fn navigate(
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
     let session = get_session(&state, id)?;
-    let mut client = session.lock().await;
-    client
-        .navigate(&req.url)
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    let mut client = session.client.lock().await;
+    backend_call(&state, id, client.navigate(&req.url)).await?;
     Ok(StatusCode::OK)
 }
 
@@ -362,16 +870,22 @@ async fn get_ur(
     Path(id): Path<Uuid>,
 ) -> Result<Json<UrResponse>, (StatusCode, Json<ErrorResponse>)> {
     let session = get_session(&state, id)?;
-    let mut client = session.lock().await;
-    let ur = client
-        .get_ur()
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    let mut client = session.client.lock().await;
+    // A session that has not navigated has no URL to label the page with, and
+    // no page either: it is answered as before, without a label.
+    let (ur, provenance) = if client.page_url().is_some() {
+        let labelled = backend_call(&state, id, client.get_ur_labelled()).await?;
+        let (ur, label) = labelled.into_parts();
+        (ur, Some(ProvenanceInfo::from(&label)))
+    } else {
+        (backend_call(&state, id, client.get_ur()).await?, None)
+    };
     Ok(Json(UrResponse {
         title: ur.title.clone(),
         element_count: ur.elements.len(),
         metadata: ur.metadata.clone(),
         raw: serde_json::to_value(&ur).unwrap_or_default(),
+        provenance,
     }))
 }
 
@@ -391,40 +905,21 @@ async fn get_html(
     Path(id): Path<Uuid>,
 ) -> Result<Json<HtmlResponse>, (StatusCode, Json<ErrorResponse>)> {
     let session = get_session(&state, id)?;
-    let mut client = session.lock().await;
-    let html = client
-        .get_raw_html()
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
-    Ok(Json(HtmlResponse { html }))
-}
-
-/// Search across the web
-#[utoipa::path(
-    post, path = "/api/sessions/{id}/search",
-    tag = "browse",
-    params(("id" = Uuid, Path, description = "Session UUID")),
-    request_body = SearchReq,
-    responses(
-        (status = 200, body = SearchResponse),
-        (status = 404, body = ErrorResponse),
-        (status = 502, body = ErrorResponse),
-    )
-)]
-#[instrument(skip_all, fields(id = %id))]
-async fn search(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<Uuid>,
-    Json(req): Json<SearchReq>,
-) -> Result<Json<SearchResponse>, (StatusCode, Json<ErrorResponse>)> {
-    state.requests_total.fetch_add(1, Ordering::Relaxed);
-    let session = get_session(&state, id)?;
-    let mut client = session.lock().await;
-    let results = client
-        .search(&req.query)
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
-    Ok(Json(SearchResponse { results }))
+    let mut client = session.client.lock().await;
+    // As in `get_ur`: with no navigation there is no URL and no label.
+    if client.page_url().is_some() {
+        let labelled = backend_call(&state, id, client.get_raw_html_labelled()).await?;
+        let (html, label) = labelled.into_parts();
+        return Ok(Json(HtmlResponse {
+            html,
+            provenance: Some(ProvenanceInfo::from(&label)),
+        }));
+    }
+    let html = backend_call(&state, id, client.get_raw_html()).await?;
+    Ok(Json(HtmlResponse {
+        html,
+        provenance: None,
+    }))
 }
 
 /// Execute an HLS script
@@ -446,12 +941,11 @@ async fn execute_hls(
     Json(req): Json<ExecuteHlsReq>,
 ) -> Result<Json<ExecResponse>, (StatusCode, Json<ErrorResponse>)> {
     state.requests_total.fetch_add(1, Ordering::Relaxed);
+    // The client compiles the script while the session mutex is held.
+    check_size(req.script.len(), MAX_HLS_SOURCE_BYTES, "script")?;
     let session = get_session(&state, id)?;
-    let mut client = session.lock().await;
-    let result = client
-        .execute_hls(&req.script)
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    let mut client = session.client.lock().await;
+    let result = backend_call(&state, id, client.execute_hls(&req.script)).await?;
     Ok(Json(ExecResponse {
         result: serde_json::to_value(&result).unwrap_or_default(),
     }))
@@ -473,11 +967,8 @@ async fn ping_session(
     Path(id): Path<Uuid>,
 ) -> Result<Json<PingResponse>, (StatusCode, Json<ErrorResponse>)> {
     let session = get_session(&state, id)?;
-    let mut client = session.lock().await;
-    let ms = client
-        .ping()
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    let mut client = session.client.lock().await;
+    let ms = backend_call(&state, id, client.ping()).await?;
     Ok(Json(PingResponse { round_trip_ms: ms }))
 }
 
@@ -489,12 +980,20 @@ async fn ping_session(
     responses(
         (status = 200, body = ParseResponse),
         (status = 400, body = ErrorResponse),
+        (status = 413, body = ErrorResponse),
+        (status = 503, body = ErrorResponse),
+        (status = 504, body = ErrorResponse),
     )
 )]
 async fn parse_html_endpoint(
+    State(state): State<Arc<AppState>>,
     Json(req): Json<ParseHtmlReq>,
 ) -> Result<Json<ParseResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let ur = parse_html(&req.html).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    check_size(req.html.len(), MAX_PARSE_HTML_BYTES, "html")?;
+    let html = req.html;
+    let ur = run_cpu_job(&state, move || parse_html(&html))
+        .await?
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(ParseResponse {
         title: ur.title,
         element_count: ur.elements.len(),
@@ -510,12 +1009,20 @@ async fn parse_html_endpoint(
     responses(
         (status = 200, body = CompileResponse),
         (status = 400, body = ErrorResponse),
+        (status = 413, body = ErrorResponse),
+        (status = 503, body = ErrorResponse),
+        (status = 504, body = ErrorResponse),
     )
 )]
 async fn compile_hls(
+    State(state): State<Arc<AppState>>,
     Json(req): Json<CompileReq>,
 ) -> Result<Json<CompileResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let binary = Compiler::compile(&req.source).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    check_size(req.source.len(), MAX_HLS_SOURCE_BYTES, "source")?;
+    let source = req.source;
+    let binary = run_cpu_job(&state, move || Compiler::compile(&source))
+        .await?
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(CompileResponse {
         instruction_count: binary.instructions.len(),
         data_bytes: binary.data.len(),
@@ -535,6 +1042,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
         status: "ok".into(),
         uptime_secs: state.start_time.elapsed().as_secs(),
         active_sessions: state.sessions.len(),
+        credentials_expires_at: state.credentials_expires_at,
     })
 }
 
@@ -620,20 +1128,21 @@ fn install_fips_provider() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    env_logger::init();
-
-    // Install the FIPS provider before anything else touches rustls —
-    // CryptoProvider can only be installed once per process and must
-    // happen before the first TLS handshake.
-    install_fips_provider()?;
-
-    let config = SpineConfig::load();
-    let gateway_port = config.server.metrics_port + 1; // 9091
-
-    let state = Arc::new(AppState::new(&config));
-
+/// Assemble the gateway's router: routes, Swagger UI, body limits, the
+/// large-JSON concurrency limit and (outermost) bearer auth.
+///
+/// Layer order, outermost first (a later `.layer` wraps everything added before it):
+///
+/// 1. bearer auth (`auth::require_bearer`; absent in `Unauthenticated` mode),
+///    so an unauthenticated request is refused before anything below runs;
+/// 2. `DefaultBodyLimit` 8 MiB for every route;
+/// 3. on the large-JSON routes only: `DefaultBodyLimit` 40 MiB (`/v1/resources`
+///    only, overriding 2.), then `limit_large_json`, which takes a permit;
+/// 4. the handler, whose `Json` or `BoundedJson` extractor is the first thing to read the body.
+///
+/// So a request takes a permit only after it passed auth, and before its body is read.
+fn build_router(state: Arc<AppState>, mode: auth::AuthMode) -> Router {
+    let big_json = || axum::middleware::from_fn_with_state(Arc::clone(&state), limit_large_json);
     let app = Router::new()
         // Session management
         .route("/api/sessions", post(create_session))
@@ -642,7 +1151,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/sessions/{id}/navigate", post(navigate))
         .route("/api/sessions/{id}/ur", get(get_ur))
         .route("/api/sessions/{id}/html", get(get_html))
-        .route("/api/sessions/{id}/search", post(search))
         .route("/api/sessions/{id}/ping", get(ping_session))
         // Compute
         .route("/api/sessions/{id}/execute", post(execute_hls))
@@ -652,22 +1160,35 @@ async fn main() -> anyhow::Result<()> {
         // discovery. Bridges SPINE StreamToken frames to SSE.
         .route(
             "/v1/chat/completions",
-            post(agentic_sse::chat_completions_stream),
+            post(model::chat_completions).layer(big_json()),
         )
         .route("/v1/agentic/capabilities", get(agentic_sse::capabilities))
         // Neural encoder-decoder protocols — embeddings + codec catalog.
-        .route("/v1/embeddings", post(agentic_sse::embeddings))
+        .route(
+            "/v1/embeddings",
+            post(agentic_sse::embeddings).layer(big_json()),
+        )
         .route("/v1/agentic/codecs", get(agentic_sse::codecs))
         // Namespace — spine:// resolution for clients that speak only HTTP.
         // Stateless, so deliberately not under /api/sessions/{id}.
         .route(
             "/v1/names/resolve",
-            get(names::resolve_name).post(names::resolve_names),
+            get(names::resolve_name).merge(post(names::resolve_names).layer(big_json())),
         )
         .route("/v1/names/providers", get(names::find_providers))
-        .route("/v1/names/publish", post(names::publish_name))
+        .route(
+            "/v1/names/publish",
+            post(names::publish_name).layer(big_json()),
+        )
         .route("/v1/names/endpoints", get(names::fetch_name))
         .route("/v1/names/crawl", get(names::crawl_names))
+        .route(
+            "/v1/resources",
+            get(names::download_resource)
+                .post(names::upload_resource)
+                .layer::<_, std::convert::Infallible>(big_json())
+                .layer(DefaultBodyLimit::max(40 * 1024 * 1024)),
+        )
         // Ops
         .route("/health", get(health))
         .route("/ready", get(ready))
@@ -680,7 +1201,86 @@ async fn main() -> anyhow::Result<()> {
         // moderately-sized HLS programs; deployments that need larger
         // bodies should override per-route.
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
-        .with_state(state);
+        .with_state(Arc::clone(&state));
+
+    match mode {
+        auth::AuthMode::Bearer(cfg) => {
+            tracing::info!("Bearer-token auth ENABLED (SPINE_GATEWAY_BEARER_TOKEN set)");
+            app.layer(axum::middleware::from_fn(move |req, next| {
+                let cfg = cfg.clone();
+                async move { auth::require_bearer(cfg, req, next).await }
+            }))
+        }
+        auth::AuthMode::Unauthenticated => {
+            tracing::warn!(
+                "Bearer-token auth DISABLED via SPINE_GATEWAY_ALLOW_UNAUTH=1. \
+                 Public exposure without auth is appropriate ONLY for local \
+                 dev or when an upstream proxy authenticates."
+            );
+            app
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    env_logger::init();
+
+    // Install the FIPS provider before anything else touches rustls —
+    // CryptoProvider can only be installed once per process and must
+    // happen before the first TLS handshake.
+    install_fips_provider()?;
+
+    let config = SpineConfig::try_load()?;
+    let gateway_port = config.server.metrics_port + 1; // 9091
+
+    let mut state = AppState::new(&config);
+    state.chat_backend = model::ChatBackend::from_env()?;
+    state.allow_backend_override = backend_override_enabled(
+        std::env::var("SPINE_GATEWAY_ALLOW_BACKEND_OVERRIDE")
+            .ok()
+            .as_deref(),
+    );
+    if state.allow_backend_override {
+        tracing::warn!(
+            "SPINE_GATEWAY_ALLOW_BACKEND_OVERRIDE=1: POST /api/sessions will connect \
+             to any backend_addr a caller supplies. Every gateway user can then make \
+             the gateway open TCP connections to arbitrary hosts."
+        );
+    }
+    state.session_idle_secs =
+        parse_session_idle_secs(std::env::var(SESSION_IDLE_ENV).ok().as_deref())?;
+    // Opt-in authority credentials. A bad or partial setting is an error here,
+    // before anything listens: the gateway never falls back to calling the
+    // backend without the credentials it was told to use.
+    state.credentials = credentials::credentials_from_env()?;
+    if let Some(credentials) = &state.credentials {
+        // The chain's own window: an expired chain can do nothing, so refuse to
+        // start; a chain about to expire is the operator's to renew.
+        let window = credentials::chain_window(credentials)?;
+        if let Some(warning) = credentials::check_window(window, credentials::now())? {
+            tracing::warn!("{warning}");
+        }
+        state.credentials_expires_at = Some(window.expires);
+        tracing::warn!(
+            node = %spine_core::authority_files::to_hex(&credentials.node()),
+            "Authority credentials ENABLED ({}, {}, {}): the gateway signs every command it \
+             sends to the backend. Anyone who holds the gateway's bearer token can now do \
+             everything the gateway's chain grants. Keep the chain narrow and short-lived; \
+             per-caller authority is not implemented.",
+            credentials::CHAIN_ENV,
+            credentials::KEY_ENV,
+            credentials::NODE_KEY_ENV,
+        );
+        if state.allow_backend_override {
+            tracing::warn!(
+                "SPINE_GATEWAY_ALLOW_BACKEND_OVERRIDE=1 is ignored while authority credentials \
+                 are configured: sessions use the configured backend only"
+            );
+        }
+    }
+    let state = Arc::new(state);
+    tokio::spawn(session_reaper(Arc::clone(&state)));
 
     // v1.3.0 secure-by-default auth contract: the gateway refuses to
     // start unless the deployer has made an explicit choice via
@@ -696,28 +1296,12 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(2);
         }
     };
-    let app = match mode {
-        auth::AuthMode::Bearer(cfg) => {
-            tracing::info!("Bearer-token auth ENABLED (SPINE_GATEWAY_BEARER_TOKEN set)");
-            let cfg = cfg.clone();
-            app.layer(axum::middleware::from_fn(move |req, next| {
-                let cfg = cfg.clone();
-                async move { auth::require_bearer(cfg, req, next).await }
-            }))
-        }
-        auth::AuthMode::Unauthenticated => {
-            tracing::warn!(
-                "Bearer-token auth DISABLED via SPINE_GATEWAY_ALLOW_UNAUTH=1. \
-                 Public exposure without auth is appropriate ONLY for local \
-                 dev or when an upstream proxy authenticates."
-            );
-            app
-        }
-    };
+    let app = build_router(state, mode);
 
-    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{gateway_port}")).await?;
-    tracing::info!("SPINE Gateway listening on http://0.0.0.0:{gateway_port}");
-    tracing::info!("Swagger UI: http://0.0.0.0:{gateway_port}/swagger-ui/");
+    let gateway_addr = format!("{}:{gateway_port}", config.server.host);
+    let listener = tokio::net::TcpListener::bind(&gateway_addr).await?;
+    tracing::info!("SPINE Gateway listening on http://{gateway_addr}");
+    tracing::info!("Swagger UI: http://{gateway_addr}/swagger-ui/");
     tracing::info!("Backend: {}:{}", config.server.host, config.server.port);
 
     axum::serve(listener, app)
@@ -756,14 +1340,22 @@ mod tests {
             status: "ok".into(),
             uptime_secs: 42,
             active_sessions: 3,
+            credentials_expires_at: None,
         };
         let json = serde_json::to_string(&h).unwrap();
         assert!(json.contains("\"status\":\"ok\""));
+        assert!(!json.contains("credentials_expires_at"));
+        let h = HealthResponse {
+            credentials_expires_at: Some(1_700_000_000),
+            ..h
+        };
+        let json = serde_json::to_string(&h).unwrap();
+        assert!(json.contains("\"credentials_expires_at\":1700000000"));
     }
 
     #[test]
     fn test_compile_hls_offline() {
-        let binary = Compiler::compile("let x = 1 + 2; x").unwrap();
+        let binary = Compiler::compile("let x = 1 + 2").unwrap();
         assert!(!binary.instructions.is_empty());
     }
 
@@ -816,13 +1408,6 @@ mod tests {
     }
 
     #[test]
-    fn test_search_req_deserialization() {
-        let json = r#"{"query":"rust programming"}"#;
-        let req: SearchReq = serde_json::from_str(json).unwrap();
-        assert_eq!(req.query, "rust programming");
-    }
-
-    #[test]
     fn test_execute_hls_req_deserialization() {
         let json = r#"{"script":"let x = 1 + 2"}"#;
         let req: ExecuteHlsReq = serde_json::from_str(json).unwrap();
@@ -850,10 +1435,58 @@ mod tests {
             element_count: 5,
             metadata: std::collections::HashMap::new(),
             raw: serde_json::json!({"elements": []}),
+            provenance: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"title\":\"Test\""));
         assert!(json.contains("\"element_count\":5"));
+        // No label, no field: existing clients see the response they had.
+        assert!(!json.contains("provenance"));
+    }
+
+    #[test]
+    fn test_html_response_carries_an_optional_provenance_label() {
+        let bare = serde_json::to_value(HtmlResponse {
+            html: "<p>x</p>".into(),
+            provenance: None,
+        })
+        .unwrap();
+        assert_eq!(bare, serde_json::json!({"html": "<p>x</p>"}));
+        let labelled = serde_json::to_value(HtmlResponse {
+            html: "<p>x</p>".into(),
+            provenance: Some(ProvenanceInfo {
+                origin: "unsigned_third_party".into(),
+                name: None,
+                signer: None,
+                sequence: None,
+                content_hash: None,
+                content_type: None,
+                url: Some("https://example.com/".into()),
+                derived_by: None,
+                derived_from: None,
+                size_bytes: 8,
+                approx_tokens: Some(2),
+                verified: false,
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            labelled["provenance"],
+            serde_json::json!({
+                "origin": "unsigned_third_party",
+                "url": "https://example.com/",
+                "size_bytes": 8,
+                "approx_tokens": 2,
+                "verified": false,
+            })
+        );
+        assert_eq!(hex_string(&[0x0a, 0xff]), "0aff");
+    }
+
+    #[test]
+    fn test_openapi_registers_the_provenance_schema() {
+        let json = serde_json::to_string(&ApiDoc::openapi()).unwrap();
+        assert!(json.contains("ProvenanceInfo"));
     }
 
     #[test]
@@ -922,10 +1555,460 @@ mod tests {
     }
 
     #[test]
+    fn test_select_backend_addr() {
+        let cfg = "127.0.0.1:9000";
+        // no address given
+        assert_eq!(select_backend_addr(None, cfg, false), Some(cfg));
+        assert_eq!(select_backend_addr(None, cfg, true), Some(cfg));
+        // same address
+        assert_eq!(select_backend_addr(Some(cfg), cfg, false), Some(cfg));
+        // different address, flag off: refused
+        assert_eq!(select_backend_addr(Some("10.0.0.1:22"), cfg, false), None);
+        // different address, flag on
+        assert_eq!(
+            select_backend_addr(Some("10.0.0.1:22"), cfg, true),
+            Some("10.0.0.1:22")
+        );
+    }
+
+    #[test]
+    fn test_select_backend_addr_for_without_credentials_is_unchanged() {
+        let cfg = "127.0.0.1:9000";
+        assert_eq!(select_backend_addr_for(None, cfg, false, false), Ok(cfg));
+        assert_eq!(
+            select_backend_addr_for(Some("10.0.0.1:22"), cfg, false, false),
+            Err(OVERRIDE_REFUSED)
+        );
+        assert_eq!(
+            select_backend_addr_for(Some("10.0.0.1:22"), cfg, true, false),
+            Ok("10.0.0.1:22")
+        );
+    }
+
+    #[test]
+    fn test_select_backend_addr_for_with_credentials_pins_the_node() {
+        let cfg = "127.0.0.1:9000";
+        for allow_override in [false, true] {
+            assert_eq!(
+                select_backend_addr_for(None, cfg, allow_override, true),
+                Ok(cfg)
+            );
+            assert_eq!(
+                select_backend_addr_for(Some(cfg), cfg, allow_override, true),
+                Ok(cfg)
+            );
+            let refused = select_backend_addr_for(Some("10.0.0.1:22"), cfg, allow_override, true);
+            assert_eq!(refused, Err(CREDENTIALS_PIN_REFUSED));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_session_refuses_another_backend_with_credentials() {
+        // The refusal comes before any connection is tried, so this needs no
+        // backend. The credentials are built from files by the tests in
+        // `credentials.rs`; here only the state's choice matters.
+        let mut state = AppState::new(&SpineConfig::default());
+        state.allow_backend_override = true;
+        state.credentials = Some(test_credentials());
+        let state = Arc::new(state);
+        let result = create_session(
+            State(Arc::clone(&state)),
+            Json(CreateSessionReq {
+                backend_addr: Some("10.0.0.1:22".to_string()),
+            }),
+        )
+        .await;
+        let (status, body) = result.err().expect("the override must be refused");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(
+            body.0.error.contains("authority credentials"),
+            "{:?}",
+            body.0
+        );
+        assert_eq!(state.errors_total.load(Ordering::Relaxed), 1);
+        assert!(state.sessions.is_empty());
+    }
+
+    /// Credentials for a state that never connects: a one-grant chain made in
+    /// memory with the same functions the CLI uses.
+    fn test_credentials() -> spine_agent::authority::Credentials {
+        use spine_agent::authority::{Action, Effect};
+        use spine_core::authority_files as files;
+        let node = spine_protocol::identify::SigningKey::from_bytes(&[9; 32]);
+        let gateway = spine_protocol::identify::SigningKey::from_bytes(&[3; 32]);
+        let request = files::GrantRequest {
+            audience: gateway.verifying_key().to_bytes(),
+            role: "service".to_string(),
+            areas: vec!["names".to_string()],
+            actions: vec![Action::Invoke],
+            effect: Effect::Reversible,
+            delegable: 0,
+            limits: files::limits(None, None, None, None),
+            now: files::unix_now(),
+            ttl_secs: 3_600,
+            nonce: [1; 16],
+        };
+        let grant = files::issue_root(&node, &request).unwrap();
+        spine_agent::authority::Credentials::new(
+            gateway,
+            vec![grant.encode().unwrap()],
+            node.verifying_key().to_bytes(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_backend_error_maps_an_authority_refusal_to_403() {
+        use spine_protocol::native::NativeError;
+        let refusal = anyhow::Error::from(NativeError::Remote {
+            code: "authority_step_10".to_string(),
+            message: "refused".to_string(),
+            details: None,
+        });
+        let (status, body) = backend_error(true, None, &refusal);
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.0.error.contains("authority_step_10"), "{:?}", body.0);
+        assert!(!body.0.error.contains("expired"), "{:?}", body.0);
+
+        // Once the chain's known expiry has passed the same refusal, with the
+        // same status, says the gateway's credentials have expired.
+        let (status, body) = backend_error(true, Some(1_700_000_000), &refusal);
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.0.error.contains("have expired"), "{:?}", body.0);
+        assert!(body.0.error.contains("authority_step_10"), "{:?}", body.0);
+
+        // Without credentials the answer is what it always was.
+        let (status, _) = backend_error(false, None, &refusal);
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+        // Anything else is 502, with or without credentials: a refusal of the
+        // client to sign for a node that does not enforce, a receipt that does
+        // not verify, a command's own error.
+        for other in [
+            anyhow::anyhow!("the node's authority mode is Audit, and these credentials require a node that enforces"),
+            anyhow::anyhow!("unexpected message: the receipt: bad signature"),
+            anyhow::Error::from(NativeError::Remote {
+                code: "invalid_request".to_string(),
+                message: "bad".to_string(),
+                details: None,
+            }),
+        ] {
+            let (status, body) = backend_error(true, Some(1), &other);
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert!(!body.0.error.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_backend_call_maps_an_authority_refusal() {
+        use spine_protocol::native::NativeError;
+        let mut state = AppState::new(&SpineConfig::default());
+        state.credentials = Some(test_credentials());
+        let refused = || async {
+            Err::<(), anyhow::Error>(anyhow::Error::from(NativeError::Remote {
+                code: "authority_step_7".to_string(),
+                message: "refused".to_string(),
+                details: None,
+            }))
+        };
+        let (status, _) = backend_call(&state, Uuid::new_v4(), refused())
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        state.credentials = None;
+        let (status, _) = backend_call(&state, Uuid::new_v4(), refused())
+            .await
+            .unwrap_err();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn test_backend_override_enabled() {
+        assert!(!backend_override_enabled(None));
+        assert!(!backend_override_enabled(Some("")));
+        assert!(!backend_override_enabled(Some("0")));
+        assert!(!backend_override_enabled(Some("true")));
+        assert!(backend_override_enabled(Some("1")));
+    }
+
+    #[test]
+    fn test_check_size() {
+        assert!(check_size(10, 10, "x").is_ok());
+        let Err((status, _)) = check_size(11, 10, "x") else {
+            panic!("expected refusal");
+        };
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn test_compile_oversize_is_413() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let req = CompileReq {
+            source: "a".repeat(MAX_HLS_SOURCE_BYTES + 1),
+        };
+        match compile_hls(State(state), Json(req)).await {
+            Err((status, _)) => assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE),
+            Ok(_) => panic!("expected 413"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_parse_oversize_is_413() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let req = ParseHtmlReq {
+            html: "a".repeat(MAX_PARSE_HTML_BYTES + 1),
+        };
+        match parse_html_endpoint(State(state), Json(req)).await {
+            Err((status, _)) => assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE),
+            Ok(_) => panic!("expected 413"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_execute_oversize_is_413() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let req = ExecuteHlsReq {
+            script: "a".repeat(MAX_HLS_SOURCE_BYTES + 1),
+        };
+        match execute_hls(State(state), Path(Uuid::new_v4()), Json(req)).await {
+            Err((status, _)) => assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE),
+            Ok(_) => panic!("expected 413"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_compile_small_source_still_works() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let req = CompileReq {
+            source: "let x = 42".into(),
+        };
+        match compile_hls(State(state), Json(req)).await {
+            Ok(Json(_)) => {}
+            Err((status, _)) => panic!("unexpected {status}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cpu_job_503_when_no_permit_and_released_after() {
+        let state = AppState::new(&SpineConfig::default());
+        let held = Arc::clone(&state.cpu_permits)
+            .try_acquire_many_owned(CPU_JOB_PERMITS as u32)
+            .unwrap();
+        match run_cpu_job(&state, || 1u32).await {
+            Err((status, _)) => assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE),
+            Ok(_) => panic!("expected 503"),
+        }
+        drop(held);
+        match run_cpu_job(&state, || 7u32).await {
+            Ok(v) => assert_eq!(v, 7),
+            Err((status, _)) => panic!("unexpected {status}"),
+        }
+        // the permit moved into the job is returned when it ends
+        assert_eq!(state.cpu_permits.available_permits(), CPU_JOB_PERMITS);
+    }
+
+    #[tokio::test]
+    async fn test_cpu_job_panic_is_500() {
+        let state = AppState::new(&SpineConfig::default());
+        match run_cpu_job(&state, || -> u32 { panic!("boom") }).await {
+            Err((status, Json(body))) => {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(body.error, "internal error");
+            }
+            Ok(_) => panic!("expected 500"),
+        }
+    }
+
+    #[test]
     fn test_max_sessions_from_config() {
         let mut config = SpineConfig::default();
         config.server.max_sessions = 100;
         let state = AppState::new(&config);
         assert_eq!(state.max_sessions, 100);
+    }
+
+    #[test]
+    fn test_expired_session_ids() {
+        let (a, b, c, d) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        // now = 1000, idle limit 100: a is 500 old, b exactly 100 old (kept),
+        // c 101 old, d is "from the future" (clock skew cannot underflow).
+        let last = [(a, 500), (b, 900), (c, 899), (d, 1200)];
+        let expired = expired_session_ids(1000, 100, &last);
+        assert_eq!(expired, vec![a, c]);
+        assert!(expired_session_ids(1000, 100, &[]).is_empty());
+    }
+
+    #[test]
+    fn test_parse_session_idle_secs() {
+        assert_eq!(parse_session_idle_secs(None).unwrap(), 1800);
+        assert_eq!(parse_session_idle_secs(Some("60")).unwrap(), 60);
+        assert_eq!(parse_session_idle_secs(Some(" 86400 ")).unwrap(), 86_400);
+        for bad in ["59", "86401", "0", "-5", "abc", "", "1.5"] {
+            let e = parse_session_idle_secs(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("SPINE_GATEWAY_SESSION_IDLE_SECS"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn test_reap_idle_sessions_empty_is_noop() {
+        let state = AppState::new(&SpineConfig::default());
+        assert_eq!(reap_idle_sessions(&state), 0);
+    }
+
+    // -- router tests: the real router, served on a loopback port and driven
+    // -- with reqwest. No backend daemon is needed by any of them.
+
+    const TEST_TOKEN: &str = "test-token";
+
+    /// Serve `build_router(state, Bearer(TEST_TOKEN))` on 127.0.0.1:0 and return
+    /// the base URL. Building the router panics on an invalid route pattern.
+    async fn serve_test_router(state: Arc<AppState>) -> String {
+        let mode = auth::AuthMode::Bearer(auth::BearerConfig::from_token(TEST_TOKEN));
+        let app = build_router(state, mode);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    fn test_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_router_builds_and_health_needs_no_token() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let base = serve_test_router(state).await;
+        let resp = test_client()
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[tokio::test]
+    async fn test_router_session_path_capture_and_auth() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let base = serve_test_router(state).await;
+        let url = format!("{base}/api/sessions/{}/ur", Uuid::new_v4());
+        let client = test_client();
+        let authed = client
+            .get(&url)
+            .bearer_auth(TEST_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed.status().as_u16(), 404);
+        let anon = client.get(&url).send().await.unwrap();
+        assert_eq!(anon.status().as_u16(), 401);
+    }
+
+    #[tokio::test]
+    async fn test_router_compile_authorised() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let base = serve_test_router(state).await;
+        let resp = test_client()
+            .post(format!("{base}/api/compile"))
+            .bearer_auth(TEST_TOKEN)
+            .header("content-type", "application/json")
+            .body(r#"{"source":"let x = 42"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    #[tokio::test]
+    async fn test_router_large_json_limit() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let base = serve_test_router(Arc::clone(&state)).await;
+        let client = test_client();
+        let url = format!("{base}/v1/names/publish");
+        let send_post = |auth: bool| {
+            let mut req = client
+                .post(&url)
+                .header("content-type", "application/json")
+                .body("{}");
+            if auth {
+                req = req.bearer_auth(TEST_TOKEN);
+            }
+            req.send()
+        };
+
+        let held = Arc::clone(&state.json_permits)
+            .try_acquire_many_owned(JSON_BODY_PERMITS as u32)
+            .unwrap();
+        // authorised: no permit free -> 503 with the ErrorResponse JSON
+        let resp = send_post(true).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 503);
+        let body: serde_json::Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert!(body["error"].is_string());
+        // unauthenticated: refused by auth before it could take a permit
+        assert_eq!(send_post(false).await.unwrap().status().as_u16(), 401);
+        // outside the group
+        let health = client.get(format!("{base}/health")).send().await.unwrap();
+        assert_eq!(health.status().as_u16(), 200);
+
+        drop(held);
+        // with permits free the request reaches the handler (an empty object is
+        // not a valid publish request, so anything but 503 will do) and its
+        // permit is back by the time the response is seen
+        let resp = send_post(true).await.unwrap();
+        assert_ne!(resp.status().as_u16(), 503);
+        assert_eq!(state.json_permits.available_permits(), JSON_BODY_PERMITS);
+    }
+
+    #[tokio::test]
+    async fn test_router_json_body_item_bound() {
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let base = serve_test_router(state).await;
+        let client = test_client();
+        let url = format!("{base}/v1/names/publish");
+        let post = |content_type: &'static str, body: Vec<u8>| {
+            client
+                .post(&url)
+                .bearer_auth(TEST_TOKEN)
+                .header("content-type", content_type)
+                .body(body)
+                .send()
+        };
+
+        // Far under the 8 MiB body limit, over the item bound.
+        let mut big = br#"{"record":["#.to_vec();
+        for _ in 0..bounded_json::MAX_JSON_BODY_ITEMS {
+            big.extend_from_slice(b"0,");
+        }
+        big.extend_from_slice(b"0]}");
+        assert!(big.len() < 1024 * 1024);
+        let resp = post("application/json", big).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 413);
+        let body: serde_json::Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert!(body["error"].is_string());
+
+        // Well-formed JSON of the wrong shape is a client error, not a 413.
+        let status = post("application/json", b"{}".to_vec())
+            .await
+            .unwrap()
+            .status()
+            .as_u16();
+        assert!((400..500).contains(&status) && status != 413, "{status}");
+
+        // Not JSON at all.
+        assert_eq!(
+            post("text/plain", b"{}".to_vec())
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            415
+        );
     }
 }

@@ -1,0 +1,27 @@
+// Event handlers. `on EVENT HANDLER` inside an element body names a top-level
+// function; the element carries the attribute `on:EVENT` = HANDLER, and the
+// host dispatches an event by running the program once, then the handler with
+// the event payload, then `render`. A handler takes zero or one parameter.
+state count = 0
+
+fn bump(ev) {
+    count = count + ev.amount
+}
+
+fn reset() {
+    count = 0
+}
+
+fn render() {
+    element Counter {
+        text "count: " + str(count)
+        element Button {
+            on click bump
+            text "Add"
+        }
+        element Button {
+            on click reset
+            text "Reset"
+        }
+    }
+}

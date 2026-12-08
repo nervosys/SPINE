@@ -1,0 +1,258 @@
+//! Providers ranked by the caller's own trust policy.
+//!
+//! The node orders (and may truncate) provider lists by a value the provider
+//! chooses: its endpoint count. This module ranks client-side by nothing the
+//! provider declares. Only the key in the signed name counts.
+use crate::resources::authorise_without_log;
+use crate::AgentClient;
+use anyhow::{Context, Result};
+use spine_name::{content_hash, NameRecord};
+use std::collections::{BTreeMap, BTreeSet};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+/// Which provider keys a caller trusts, and how much, for ranking the answer
+/// to "who provides this capability".
+///
+/// Ranking (`rank`): distrusted providers are removed; with
+/// `require_trusted(true)` providers the policy does not name are removed; the
+/// rest are ordered by the caller's weight, highest first, with unknown
+/// providers after every trusted one; ties (all unknown providers, and equally
+/// weighted ones) are ordered by `SHA-256(seed || provider key)`. The provider
+/// cannot influence that: its key is its identity, and no self-declared field
+/// (endpoint count, metadata, publication time) is read. `rank` is
+/// deterministic: no clock, no randomness.
+///
+/// The default seed is all zeros, so every caller with the default sees the
+/// same order of unknown providers. A caller that wants its load spread across
+/// providers should set its own key, or a random value, with [`Self::with_seed`].
+///
+/// A name that is not under a key cannot be trusted or distrusted and is an
+/// unknown provider.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrustPolicy {
+    trusted: BTreeMap<[u8; 32], u32>,
+    distrusted: BTreeSet<[u8; 32]>,
+    require_trusted: bool,
+    seed: [u8; 32],
+}
+
+impl TrustPolicy {
+    /// A neutral policy: no provider preferred, none removed.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Trust `key` with `weight` (higher ranks first). Replaces an earlier
+    /// weight for the key and lifts an earlier [`Self::distrust`] of it.
+    pub fn trust(mut self, key: [u8; 32], weight: u32) -> Self {
+        self.distrusted.remove(&key);
+        self.trusted.insert(key, weight);
+        self
+    }
+
+    /// Never use `key`: its providers are removed. Replaces an earlier
+    /// [`Self::trust`] of it.
+    pub fn distrust(mut self, key: [u8; 32]) -> Self {
+        self.trusted.remove(&key);
+        self.distrusted.insert(key);
+        self
+    }
+
+    /// Whether providers the policy does not trust are removed.
+    pub fn require_trusted(mut self, yes: bool) -> Self {
+        self.require_trusted = yes;
+        self
+    }
+
+    /// The seed of the tie-break order. See the type's note on choosing one.
+    pub fn with_seed(mut self, seed: [u8; 32]) -> Self {
+        self.seed = seed;
+        self
+    }
+
+    /// Apply the policy to `providers`.
+    pub fn rank(&self, providers: Vec<NameRecord>) -> Vec<NameRecord> {
+        let mut kept: Vec<(Option<u32>, [u8; 32], NameRecord)> = Vec::new();
+        for record in providers {
+            let key = record.name.public_key().copied();
+            if key.is_some_and(|k| self.distrusted.contains(&k)) {
+                continue;
+            }
+            let weight = key.and_then(|k| self.trusted.get(&k).copied());
+            if self.require_trusted && weight.is_none() {
+                continue;
+            }
+            let identity = match key {
+                Some(k) => k.to_vec(),
+                None => record.name.to_string().into_bytes(),
+            };
+            kept.push((weight, self.tie_break(&identity), record));
+        }
+        // `Some(w)` orders above `None`, so unknown providers come last.
+        kept.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.name.to_string().cmp(&b.2.name.to_string()))
+        });
+        kept.into_iter().map(|(_, _, record)| record).collect()
+    }
+
+    fn tie_break(&self, identity: &[u8]) -> [u8; 32] {
+        let mut input = Vec::with_capacity(32 + identity.len());
+        input.extend_from_slice(&self.seed);
+        input.extend_from_slice(identity);
+        content_hash(&input)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
+    /// [`Self::find_providers`] ranked by the caller's [`TrustPolicy`].
+    ///
+    /// The node is asked without a limit, so its endpoint-count ordering cannot
+    /// cut the list before the policy sees it (the node's own bound on an
+    /// answer still applies). Each record returned by the node is checked here:
+    /// it must be unexpired, advertise `capability`, and verify under the key
+    /// in its name; the rest are dropped, because a key is only evidence when
+    /// the signature holds. A record that claims a key rotation cannot be
+    /// judged without the name's log and is dropped too. The policy then
+    /// removes and orders the remainder, and `limit` keeps the first `limit`
+    /// after ranking.
+    pub async fn find_providers_ranked(
+        &mut self,
+        capability: &str,
+        policy: &TrustPolicy,
+        limit: Option<usize>,
+    ) -> Result<Vec<NameRecord>> {
+        let body = self.find_providers(capability, None).await?;
+        let records: Vec<NameRecord> = serde_json::from_value(body["providers"].clone())
+            .context("provider answer carries no provider list")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let verified: Vec<NameRecord> = records
+            .into_iter()
+            .filter(|r| {
+                !r.is_expired(now)
+                    && r.capabilities
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(capability))
+                    && authorise_without_log(r).is_ok()
+            })
+            .collect();
+        let mut ranked = policy.rank(verified);
+        if let Some(n) = limit {
+            ranked.truncate(n);
+        }
+        Ok(ranked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spine_name::{Endpoint, SpineUri};
+
+    fn provider(seed: u8, endpoints: usize) -> NameRecord {
+        let mut record = NameRecord::new(SpineUri::did([seed; 32]), 1, 1_700_000_000).unwrap();
+        for i in 0..endpoints {
+            record = record.with_endpoint(Endpoint::new("tcp", format!("10.0.0.{seed}:{i}")));
+        }
+        record
+    }
+
+    fn keys(ranked: &[NameRecord]) -> Vec<u8> {
+        ranked
+            .iter()
+            .map(|r| r.name.public_key().unwrap()[0])
+            .collect()
+    }
+
+    #[test]
+    fn empty_input_is_empty() {
+        assert!(TrustPolicy::new().rank(Vec::new()).is_empty());
+        assert!(TrustPolicy::new()
+            .require_trusted(true)
+            .rank(Vec::new())
+            .is_empty());
+    }
+
+    #[test]
+    fn a_neutral_policy_removes_nothing() {
+        let ranked = TrustPolicy::new().rank(vec![provider(1, 0), provider(2, 5), provider(3, 1)]);
+        let mut got = keys(&ranked);
+        got.sort_unstable();
+        assert_eq!(got, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn distrust_removes() {
+        let policy = TrustPolicy::new().distrust([2; 32]);
+        let ranked = policy.rank(vec![provider(1, 1), provider(2, 9), provider(3, 1)]);
+        assert!(!keys(&ranked).contains(&2));
+        assert_eq!(ranked.len(), 2);
+        // Distrust wins over an earlier trust, and trust over an earlier distrust.
+        let policy = TrustPolicy::new().trust([2; 32], 9).distrust([2; 32]);
+        assert_eq!(policy.rank(vec![provider(2, 1)]).len(), 0);
+        let policy = TrustPolicy::new().distrust([2; 32]).trust([2; 32], 9);
+        assert_eq!(policy.rank(vec![provider(2, 1)]).len(), 1);
+    }
+
+    #[test]
+    fn require_trusted_drops_unknown_providers() {
+        let policy = TrustPolicy::new().trust([3; 32], 1).require_trusted(true);
+        let ranked = policy.rank(vec![provider(1, 1), provider(3, 0), provider(2, 4)]);
+        assert_eq!(keys(&ranked), vec![3]);
+        let open = TrustPolicy::new().trust([3; 32], 1);
+        assert_eq!(open.rank(vec![provider(1, 1), provider(3, 0)]).len(), 2);
+    }
+
+    #[test]
+    fn weights_order_and_trusted_precede_unknown() {
+        let policy = TrustPolicy::new()
+            .trust([4; 32], 10)
+            .trust([5; 32], 50)
+            .trust([6; 32], 0);
+        let ranked = policy.rank(vec![
+            provider(1, 3),
+            provider(4, 0),
+            provider(6, 0),
+            provider(5, 0),
+            provider(2, 7),
+        ]);
+        let got = keys(&ranked);
+        assert_eq!(&got[..3], &[5, 4, 6]);
+        assert_eq!(got.len(), 5);
+    }
+
+    #[test]
+    fn a_thousand_declared_endpoints_buy_nothing() {
+        let loud = provider(1, 1_000);
+        let quiet = provider(2, 1);
+        let favoured = TrustPolicy::new().trust([2; 32], 1);
+        assert_eq!(
+            keys(&favoured.rank(vec![loud.clone(), quiet.clone()])),
+            vec![2, 1]
+        );
+        // With no preference the order is the seed's, whichever way the input
+        // came and however many endpoints each declares.
+        let policy = TrustPolicy::new();
+        let one = keys(&policy.rank(vec![loud.clone(), quiet.clone()]));
+        let other = keys(&policy.rank(vec![quiet, loud]));
+        assert_eq!(one, other);
+    }
+
+    #[test]
+    fn the_tie_break_is_stable_for_a_seed_and_changes_with_it() {
+        let input: Vec<NameRecord> = (1..=16).map(|s| provider(s, 0)).collect();
+        let zero = TrustPolicy::new();
+        assert_eq!(
+            keys(&zero.rank(input.clone())),
+            keys(&zero.rank(input.clone()))
+        );
+        let mut reversed = input.clone();
+        reversed.reverse();
+        assert_eq!(keys(&zero.rank(input.clone())), keys(&zero.rank(reversed)));
+        let other = TrustPolicy::new().with_seed([9; 32]);
+        assert_ne!(keys(&zero.rank(input.clone())), keys(&other.rank(input)));
+    }
+}

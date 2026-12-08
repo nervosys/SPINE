@@ -1,7 +1,6 @@
 [package]
 name = "spine-parser"
 repository.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 version.workspace = true
@@ -20,6 +19,8 @@ thiserror.workspace = true
 log.workspace = true
 # For HTML parsing, we might want scraper or html5ever later
 scraper = "0.18"
+# The version scraper 0.18 builds on; used to feed the tree builder in chunks.
+html5ever = "0.26"
 ego-tree = "0.6"
 regex = "1"
 

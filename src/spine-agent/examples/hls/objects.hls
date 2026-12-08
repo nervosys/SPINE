@@ -1,0 +1,26 @@
+// Object literals, lists of objects, and property and index access.
+// Values are immutable: to change a field, build a new object.
+let user = {
+    name: "Ada",
+    "home town": "London",
+    langs: ["en", "fr"],
+}
+let rows = [{title: "first", n: 1}, {title: "second", n: 2}]
+
+fn describe(p) {
+    let label = p.title + " #" + str(p.n)
+    return {label: label, big: p.n > 1}
+}
+
+element Profile {
+    text user.name
+    text user["home town"]
+    text user.langs[1]
+    text "languages: " + str(len(user.langs))
+}
+
+element Rows {
+    text describe(rows[0]).label
+    text describe(rows[1]).label
+    text str(describe(rows[1]).big)
+}
