@@ -59,7 +59,7 @@ Rule, from `SpineConfig::validate` (`src/spine-core/src/config.rs:562-598`):
 
 **Capabilities**: speaks the mesh protocol with its own valid key, announces records, answers lookups, sends referrals.
 **Enforced today**: see threats M1 to M4 below. A peer cannot forge another node's identity (the agent id is derived from the key, `SigningIdentity::new`; a pair that does not derive is dropped and counted). It can mint unlimited identities.
-**Residual**: no Sybil resistance exists in the stack crates. The earlier claims of stake-weighted voting, slashing and reputation describe `research/spine-cluster` and are not in the default daemon.
+**Residual**: no Sybil resistance is on by default in the stack crates; an optional proof of work for capability publishing exists and is off unless an operator sets it (section 2026-12-08). The earlier claims of stake-weighted voting, slashing and reputation describe `research/spine-cluster` and are not in the default daemon.
 
 ### Tier 4: store now, decrypt later
 
@@ -204,6 +204,19 @@ What the log of 2026-12-05 to 2026-12-07 changed in the text above: HLS control 
 7. The gateway checks its chain's validity window only when it starts (an expired chain refuses start-up, one near expiry is a warning, and `GET /health` reports `credentials_expires_at`); a chain that expires while the gateway runs is refused on every call until the gateway is restarted with a new one (`CHANGELOG.md`, 2026-12-07 entry on the chain's validity window).
 8. Dependency advisories arrive between pushes: `audit` and `deny` failed at `8d55895` on RUSTSEC-2026-0649 and RUSTSEC-2026-0650 (the second can overflow the stack when parsing a `Value` from untrusted input) and passed after a `serde_json` bump (verification log, `8d55895`).
 9. Some paths have no test that runs them: the gateway's authorised path was run against a node in `required` only from `197d279`, the QUIC read tests do not measure allocation, and the C and Python interfaces have no test that runs a program (verification log, `197d279`, `6626afc`, `8d55895`).
+
+## 2026-12-08
+
+What the work of 2026-12-07 and 2026-12-08 changed in the text above. Every item is provisional: the owner's to overturn.
+
+1. Capability admission (Tier 3, N4). Publishing a capability costs one key generation unless a node sets `namespace.capability_admission_bits`, in which case it refuses capability records that lack an Argon2id proof of work bound to the publisher's key and the day. This raises the price of each additional publisher identity per day on nodes that ask for it. The requirement is per node and not agreed across the mesh, one stamp covers every record the key publishes that day, and a stamp says nothing about whether the publisher is honest. Records a node already held when the setting was switched on are kept, and answers cached from the node's own lookups are not checked, so discovery can still return an unstamped record. The time of one evaluation was not measured. A junk stamp costs the node nothing if it is malformed or for the wrong day; a well-formed one costs one evaluation of about 19 MiB behind a small number of permits (`docs/spec/02-names.md`, "Capability admission cost").
+2. Referred peers (N2). A peer a node has only been told about is unverified until it answers with its proven key. Unverified peers are not offered to others, a referred peer that proves another key is dropped, forgotten by the transport and counted, and an unverified peer cannot evict a verified one from the identity table. This removes the amplification of one liar's referrals. Verification is in memory and lost on restart, and first contact with an unconfigured seed is still trust on first use (`docs/spec/02-names.md`, "Peer exchange in bootstrap").
+3. Provider order (Tier 3). Nodes ordered providers by self-declared endpoint count and truncated to the caller's limit after that sort; they now order by name only, and the SDK has a caller trust policy (`TrustPolicy`, `find_providers_ranked`). A provider can still choose a key whose name sorts early, so a node-side limit is a weak cut. Provider records carry no attestations.
+4. Content labels (N10). The SDK can return content with a label saying whether it was verified against a signed record, fetched unsigned from a third-party URL, or derived. The label is computed by the client from its own checks. It is not carried on the wire and is not evidence to anyone else, and content inside the node (session HTML, tool results) carries none. Its purpose is to keep network content marked as data when it is handed to a model; it does not stop a model from following instructions in that content.
+5. Fetch at a budget (N10). No size is signed before download: the resource id commits to length and type without stating them. A budgeted fetch therefore refuses on the serving node's claim in the first chunk, or when received bytes pass the budget. A serving node can lie about the size only until the id check at the end.
+6. Items 1 and 2 of the 2026-12-07 list are changed. `CtPolicy::verify_scts` now reports every SCT as not valid, since it verifies no signature; it is still not called. `execute_event` now refuses a handler name that is not an identifier, an `on:` export that is not the trampoline of that function, and an oversize payload before anything runs. It still does not check that an element binds the event to the handler, so the caller chooses among the exported handlers.
+7. Knowledge restore (N11) applies the live per-entry and per-bucket caps. The daemon-wide byte budget is not applied at restore.
+8. `argon2` is a dependency of the default build through `spine-name` (N13). It was already in both lockfiles through the optional research crate.
 
 ## Deployed mesh handshake
 
