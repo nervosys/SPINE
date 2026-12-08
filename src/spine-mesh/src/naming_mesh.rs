@@ -278,6 +278,21 @@ pub struct ResolverMetrics {
     /// verifying from their key, or over a bound. They are deleted too, so a
     /// restart does not count them again unless the delete failed.
     pub log_rows_dropped: u64,
+    /// Replica rows restored at start (see
+    /// [`MeshNameResolver::with_replica_store`]).
+    pub replica_rows_loaded: u64,
+    /// Replica rows dropped at load: undecodable, expired, not verifying or
+    /// not authorised by the log held, outranked, or not fitting the capacity.
+    /// They are deleted too, so a restart does not count them again unless the
+    /// delete failed.
+    pub replica_rows_dropped: u64,
+    /// Writes or deletes of replica rows that failed. The record is held in
+    /// memory only; it is not refused.
+    pub replica_store_failures: u64,
+    /// Tombstones refused because the store held its share of them.
+    pub tombstones_refused: u64,
+    /// Tombstones given up to make room (only when no live record is held).
+    pub tombstones_evicted: u64,
 }
 
 /// A peer learned by dialing a seed address.
@@ -342,7 +357,16 @@ impl ReplicationReport {
     }
 
     /// Whether remote persistent storage has been acknowledged. The current
-    /// mesh has no such acknowledgement, so transport delivery cannot prove it.
+    /// mesh has no such acknowledgement, so transport delivery cannot prove it:
+    /// this is always false, and remote durability is not promised.
+    ///
+    /// It says nothing about this node's own storage. With a records path a node
+    /// keeps its own published records (the local resolver) and the records
+    /// announced to it, tombstones included ([`MeshNameResolver::with_replica_store`]),
+    /// across a restart; that is local durability of what a node accepted, not
+    /// a promise that any replica holds what a publisher sent. The daemon's
+    /// publish answer reports the local part as `local_persistent` and this as
+    /// `durable`. Spec 02, 10.10 decision 54.
     pub fn is_durable(&self) -> bool {
         false
     }
@@ -561,6 +585,26 @@ impl MeshNameResolver {
         store: Arc<dyn crate::logbook_store::LogBookStore>,
     ) -> Result<Self, NameMeshError> {
         self.service.get_mut().restore_log_book(store)?;
+        Ok(self)
+    }
+
+    /// Keep the records announced to this node (replicas, tombstones among
+    /// them) in `store`: restore them now and write every one accepted from here
+    /// on. Call it before the resolver is shared or serves, and after
+    /// [`MeshNameResolver::with_log_store`], so a record of a rotated name is
+    /// judged against its log. Every row is judged at the resolver's clock as an
+    /// announcement is; one that does not pass is dropped, counted
+    /// (`ResolverMetrics::replica_rows_dropped`) and deleted. A store that
+    /// cannot be read at all is an error. Local durability only: nothing is
+    /// acknowledged by a remote node (`ReplicationReport::is_durable` stays
+    /// false). See [`NameService::restore_replicas`] and spec 02, 10.10
+    /// decision 54.
+    pub fn with_replica_store(
+        mut self,
+        store: Arc<dyn crate::replica_store::ReplicaStore>,
+    ) -> Result<Self, NameMeshError> {
+        let now = self.now();
+        self.service.get_mut().restore_replicas(store, now)?;
         Ok(self)
     }
 
@@ -1864,6 +1908,12 @@ impl MeshNameResolver {
         metrics.logs_fetched = stats.logs_fetched;
         metrics.log_store_failures = stats.log_store_failures;
         metrics.log_rows_dropped = stats.log_rows_dropped;
+        let replicas = self.service.lock().await.replica_stats();
+        metrics.replica_rows_loaded = replicas.rows_loaded;
+        metrics.replica_rows_dropped = replicas.rows_dropped;
+        metrics.replica_store_failures = replicas.store_failures;
+        metrics.tombstones_refused = replicas.tombstones_refused;
+        metrics.tombstones_evicted = replicas.tombstones_evicted;
         metrics
     }
 
@@ -4185,6 +4235,72 @@ mod tests {
         let report = service.restore_log_book(store.clone()).unwrap();
         *h.nodes[i].service.lock().await = service;
         report
+    }
+
+    /// Restart node `i` over `store` as its replica store: a service built from
+    /// nothing but the rows, as after a real restart.
+    async fn restart_replicas_on(
+        h: &Harness,
+        i: usize,
+        store: &Arc<crate::replica_store::MemoryReplicaStore>,
+    ) -> crate::naming::ReplicaRestore {
+        let mut service = NameService::new(h.nodes[i].local_key());
+        let report = service.restore_replicas(store.clone(), NOW).unwrap();
+        *h.nodes[i].service.lock().await = service;
+        report
+    }
+
+    /// A replica that restarts still answers for a record it held and still
+    /// refuses a replay of the name a tombstone revoked; a replica that lost its
+    /// rows (a memory-only restart) took the revoked record back.
+    #[tokio::test]
+    async fn a_restarted_replica_still_serves_its_records_and_still_refuses_the_revoked_name() {
+        let h = Harness::new(3);
+        let store = Arc::new(crate::replica_store::MemoryReplicaStore::default());
+        restart_replicas_on(&h, 1, &store).await;
+        let live = record_versioned(1, 1);
+        let old = record_versioned(2, 1);
+        let tomb = tombstone_of(2, 2);
+        for rec in [&live, &old, &tomb] {
+            let envelope = h.nodes[0].node.announce_name(rec.clone()).unwrap();
+            assert!(h.nodes[1].handle_envelope(&envelope, NOW).await);
+        }
+        assert_eq!(store.len(), 2, "one live row, one tombstone row");
+
+        let report = restart_replicas_on(&h, 1, &store).await;
+        assert_eq!(
+            (report.loaded, report.tombstones, report.dropped),
+            (2, 1, 0)
+        );
+        let request = crate::naming::ResolveRequest {
+            request_id: 1,
+            query: crate::naming::ResolveQuery::Name(live.name.clone()),
+        };
+        let answer = h.nodes[1]
+            .service
+            .lock()
+            .await
+            .handle_request(&request, NOW);
+        assert_eq!(answer.record, Some(live));
+        assert_eq!(h.nodes[1].service.lock().await.held(&old.name), Some(&tomb));
+
+        // The replay of the revoked record is accepted by the protocol (it is
+        // validly signed) and does not take the name back.
+        let replay = h.nodes[0].node.announce_name(old.clone()).unwrap();
+        assert!(h.nodes[1].handle_envelope(&replay, NOW).await);
+        assert_eq!(h.nodes[1].service.lock().await.held(&old.name), Some(&tomb));
+        let m = h.nodes[1].metrics().await;
+        assert_eq!((m.replica_rows_loaded, m.replica_rows_dropped), (2, 0));
+
+        // Node 2 restarts on no rows: it holds nothing and takes the replay.
+        restart_replicas_on(
+            &h,
+            2,
+            &Arc::new(crate::replica_store::MemoryReplicaStore::default()),
+        )
+        .await;
+        assert!(h.nodes[2].handle_envelope(&replay, NOW).await);
+        assert_eq!(h.nodes[2].service.lock().await.held(&old.name), Some(&old));
     }
 
     fn is_name_error(

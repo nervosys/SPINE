@@ -41,6 +41,7 @@ use spine_mesh::logbook_store::{LogBookRows, LogBookStore, LogStoreError};
 use spine_mesh::mesh::{MeshConfig, MeshNode};
 use spine_mesh::mesh_tcp::{serve_node_with, EncryptionConfig, Security, TcpNameTransport};
 use spine_mesh::naming_mesh::{BootstrapReport, MaintenancePolicy, MeshNameResolver};
+use spine_mesh::replica_store::{ReplicaRows, ReplicaStore, ReplicaStoreError};
 use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
@@ -164,6 +165,79 @@ impl LogBookStore for BackendLogBookStore {
     }
 }
 
+/// Storage namespace of the mesh service's replica records: key is the 32-byte
+/// routing key of the name, value the record as serde JSON. Validated at load
+/// as an announcement would be; a row that fails is dropped and deleted (spec 02,
+/// 10.10 decision 54). Distinct from `spine-name-publishers-v1`, which holds the
+/// node's own published records, so no record is stored twice.
+pub const MESH_REPLICAS_NAMESPACE: &str = "spine-mesh-replicas-v1";
+
+/// The mesh name service's replica records on a
+/// [`spine_storage::StorageBackend`]: the records announced to this node, and
+/// the tombstones among them, never the node's own published records. This type
+/// only reads and writes rows; the rules (judge every row at load, bounds,
+/// capacity) are the service's.
+pub struct BackendReplicaStore {
+    backend: Arc<dyn spine_storage::StorageBackend>,
+}
+
+impl BackendReplicaStore {
+    pub fn new(backend: Arc<dyn spine_storage::StorageBackend>) -> Self {
+        Self { backend }
+    }
+}
+
+impl std::fmt::Debug for BackendReplicaStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackendReplicaStore")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReplicaStore for BackendReplicaStore {
+    fn load(&self) -> Result<ReplicaRows, ReplicaStoreError> {
+        let mut rows = ReplicaRows::default();
+        for (key, data) in self
+            .backend
+            .scan(MESH_REPLICAS_NAMESPACE, None)
+            .map_err(|e| ReplicaStoreError(e.to_string()))?
+        {
+            match serde_json::from_slice::<spine_name::NameRecord>(&data) {
+                // The row's key must be the record's routing key, or the row
+                // could not be found again to be replaced or deleted.
+                Ok(record) if key.as_slice() == record.name.key().as_bytes() => {
+                    rows.records.push(record);
+                }
+                _ => {
+                    rows.unreadable += 1;
+                    if let Err(error) = self.backend.delete(MESH_REPLICAS_NAMESPACE, &key) {
+                        rows.delete_failures += 1;
+                        warn!(%error, "replica store: an unreadable row could not be deleted");
+                    }
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    fn save(&self, record: &spine_name::NameRecord) -> Result<(), ReplicaStoreError> {
+        let bytes = serde_json::to_vec(record).map_err(|e| ReplicaStoreError(e.to_string()))?;
+        self.backend
+            .put(
+                MESH_REPLICAS_NAMESPACE,
+                record.name.key().as_bytes(),
+                &bytes,
+            )
+            .map_err(|e| ReplicaStoreError(e.to_string()))
+    }
+
+    fn remove(&self, key: &spine_name::NameKey) -> Result<(), ReplicaStoreError> {
+        self.backend
+            .delete(MESH_REPLICAS_NAMESPACE, key.as_bytes())
+            .map_err(|e| ReplicaStoreError(e.to_string()))
+    }
+}
+
 /// What the namespace tasks did, for `/metrics` and `/ready`: the outcomes the
 /// logs already reported, as counters. Created once where the daemon state is
 /// built and shared by the join and the owner renewal task; they only count
@@ -215,7 +289,9 @@ impl NamespaceCounters {
 ///
 /// With `log_store` the mesh service's succession log book is restored from it
 /// before the listener starts and kept in it afterwards; without it the book is
-/// in memory, as it always was. A store that cannot be read is an error.
+/// in memory, as it always was. A store that cannot be read is an error. With
+/// `replica_store` the records announced to this node (tombstones included) are
+/// restored from it, each judged as an announcement is, and kept in it afterwards.
 ///
 /// The seeds that answered and those that did not are added to `counters`.
 pub async fn join_with_application(
@@ -223,6 +299,7 @@ pub async fn join_with_application(
     host: &str,
     application: Option<Arc<dyn spine_mesh::naming_mesh::MeshApplication>>,
     log_store: Option<Arc<dyn LogBookStore>>,
+    replica_store: Option<Arc<dyn ReplicaStore>>,
     counters: Arc<NamespaceCounters>,
     admission: Option<Arc<spine_name::AdmissionPolicy>>,
 ) -> Result<Arc<MeshNameResolver>> {
@@ -251,6 +328,13 @@ pub async fn join_with_application(
         resolver = resolver
             .with_log_store(log_store)
             .map_err(|e| anyhow::anyhow!("namespace succession log book: {e}"))?;
+    }
+    // The replica records, after the log book so that a record of a rotated name
+    // is judged against its log (spec 02, 10.10 decision 54).
+    if let Some(replica_store) = replica_store {
+        resolver = resolver
+            .with_replica_store(replica_store)
+            .map_err(|e| anyhow::anyhow!("namespace replica records: {e}"))?;
     }
     // The capability admission cost (spec 02, section 11), on before the
     // listener starts so no announcement is accepted without it.

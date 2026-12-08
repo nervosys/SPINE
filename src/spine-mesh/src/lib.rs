@@ -26,6 +26,7 @@ pub mod mesh_tcp;
 pub mod mesh_ws;
 pub mod naming;
 pub mod naming_mesh;
+pub mod replica_store;
 
 /// Domain separator of [`AgentId::from_public_key`]: the text, then a zero byte.
 pub const AGENT_ID_DOMAIN: &[u8] = b"spine-agent-id-v1\0";

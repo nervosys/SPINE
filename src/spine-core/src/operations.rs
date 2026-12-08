@@ -727,6 +727,31 @@ pub fn render_metrics(m: &MetricsSnapshot) -> String {
                 "Durable log book rows dropped at load: undecodable, not verifying, or over a bound.",
                 r.log_rows_dropped,
             ),
+            (
+                "namespace_replica_rows_loaded_total",
+                "Replica records restored from storage at start.",
+                r.replica_rows_loaded,
+            ),
+            (
+                "namespace_replica_rows_dropped_total",
+                "Replica rows dropped at load: undecodable, expired, not verifying, outranked, or over capacity.",
+                r.replica_rows_dropped,
+            ),
+            (
+                "namespace_replica_store_failures_total",
+                "Replica rows that could not be written or deleted; the record is then held in memory only.",
+                r.replica_store_failures,
+            ),
+            (
+                "namespace_tombstones_refused_total",
+                "Tombstones refused because the store held its share of them.",
+                r.tombstones_refused,
+            ),
+            (
+                "namespace_tombstones_evicted_total",
+                "Tombstones given up to make room, only when no live record was held.",
+                r.tombstones_evicted,
+            ),
         ] {
             counter(out, name, help, value);
         }
@@ -866,6 +891,11 @@ mod tests {
             logs_fetched: 1,
             log_store_failures: 4,
             log_rows_dropped: 5,
+            replica_rows_loaded: 6,
+            replica_rows_dropped: 7,
+            replica_store_failures: 8,
+            tombstones_refused: 9,
+            tombstones_evicted: 10,
             ..Default::default()
         };
         MeshSnapshot {
@@ -952,6 +982,11 @@ mod tests {
             "spine_namespace_seeds_total{outcome=\"failed\"} 4\n",
             "# TYPE spine_namespace_log_store_failures_total counter\nspine_namespace_log_store_failures_total 4\n",
             "# TYPE spine_namespace_log_rows_dropped_total counter\nspine_namespace_log_rows_dropped_total 5\n",
+            "# TYPE spine_namespace_replica_rows_loaded_total counter\nspine_namespace_replica_rows_loaded_total 6\n",
+            "# TYPE spine_namespace_replica_rows_dropped_total counter\nspine_namespace_replica_rows_dropped_total 7\n",
+            "# TYPE spine_namespace_replica_store_failures_total counter\nspine_namespace_replica_store_failures_total 8\n",
+            "# TYPE spine_namespace_tombstones_refused_total counter\nspine_namespace_tombstones_refused_total 9\n",
+            "# TYPE spine_namespace_tombstones_evicted_total counter\nspine_namespace_tombstones_evicted_total 10\n",
         ] {
             assert!(text.contains(line), "missing {line:?} in\n{text}");
         }

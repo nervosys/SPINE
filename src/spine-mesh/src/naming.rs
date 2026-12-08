@@ -30,6 +30,7 @@ use spine_name::{
 };
 
 use crate::logbook_store::{LogBookStore, LogStoreError};
+use crate::replica_store::ReplicaStore;
 use crate::AgentId;
 
 /// How many peers a lookup queries per round. Kademlia's α: enough parallelism
@@ -843,6 +844,39 @@ pub struct LogBookRestore {
     pub dropped: u64,
 }
 
+/// What [`NameService::restore_replicas`] found.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplicaRestore {
+    /// Records restored and held (tombstones included).
+    pub loaded: usize,
+    /// Of those, tombstones.
+    pub tombstones: usize,
+    /// Rows dropped (also added to [`ReplicaStats::rows_dropped`]): undecodable,
+    /// expired, over a size, lifetime or time bound, not authorised by the log
+    /// held, outranked by another row, or not fitting the capacity.
+    pub dropped: u64,
+}
+
+/// What a [`NameService`] has done with its durable replica records and its
+/// tombstones. Counters only grow; the mesh resolver reports them as metrics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReplicaStats {
+    /// Replica rows restored at start (see [`NameService::restore_replicas`]).
+    pub rows_loaded: u64,
+    /// Replica rows dropped at load. Each is also deleted from the store, so
+    /// the next start does not count it again, unless the delete failed.
+    pub rows_dropped: u64,
+    /// Writes (or deletes) of replica rows that failed. The record is then held
+    /// in memory only; it is not refused.
+    pub store_failures: u64,
+    /// Tombstones refused because the store held its share of them
+    /// ([`spine_name::RecordStore::tombstone_limit`]).
+    pub tombstones_refused: u64,
+    /// Tombstones given up to make room, which happens only when the store is
+    /// full and holds no live record.
+    pub tombstones_evicted: u64,
+}
+
 /// What [`NameService::want_log`] decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogFetch {
@@ -913,9 +947,14 @@ pub struct NameService {
     succession: SuccessionStats,
     /// Names whose log was fetched for, for the rate bound.
     wants: LogWants,
-    /// Where the log book is kept across restarts, if anywhere (the replica
-    /// records are never stored).
+    /// Where the log book is kept across restarts, if anywhere.
     log_store: Option<Arc<dyn LogBookStore>>,
+    /// Where the records announced to this node are kept across restarts, if
+    /// anywhere (see [`NameService::restore_replicas`]). The node's own
+    /// published records are not written here: the local resolver keeps them.
+    replica_store: Option<Arc<dyn ReplicaStore>>,
+    /// Counters of the replica rows (the tombstone counters are the store's).
+    replicas: ReplicaStats,
     /// The capability admission requirement, if the operator set one (spec 02,
     /// section 11). `None`: no stamp is looked at, as before it existed.
     admission: Option<Arc<spine_name::AdmissionPolicy>>,
@@ -937,6 +976,8 @@ impl NameService {
             succession: SuccessionStats::default(),
             wants: LogWants::default(),
             log_store: None,
+            replica_store: None,
+            replicas: ReplicaStats::default(),
             admission: None,
         }
     }
@@ -1037,9 +1078,149 @@ impl NameService {
         // never stored or replicated.
         record.validate(now)?;
         self.admit(&record, now)?;
-        match self.store.put(record, now)? {
+        let key = record.name.key();
+        let outcome = self.store.put(record, now);
+        self.forget_dropped();
+        match outcome? {
             spine_name::PutOutcome::Rejected => Err(spine_name::NameError::Capacity),
-            outcome => Ok(outcome),
+            outcome => {
+                // The node's own record is the local resolver's to keep: a row
+                // an earlier replica of this name left behind is deleted, so a
+                // restart does not load it over what is published here.
+                if matches!(
+                    outcome,
+                    spine_name::PutOutcome::Inserted | spine_name::PutOutcome::Updated
+                ) {
+                    self.remove_replica_row(&key);
+                }
+                Ok(outcome)
+            }
+        }
+    }
+
+    /// Write the record held under `key` to the replica store, if there is one.
+    /// A failure is counted and logged and the record stays in memory: storage
+    /// that is down degrades the node to memory-only, it does not refuse records.
+    fn persist_replica(&mut self, key: &NameKey) {
+        let Some(store) = &self.replica_store else {
+            return;
+        };
+        let Some(record) = self.store.get_by_key(key) else {
+            return;
+        };
+        if let Err(error) = store.save(record) {
+            self.replicas.store_failures += 1;
+            tracing::warn!(%error, "replica store: a record could not be written; it is held in memory only");
+        }
+    }
+
+    fn remove_replica_row(&mut self, key: &NameKey) {
+        let Some(store) = &self.replica_store else {
+            return;
+        };
+        if let Err(error) = store.remove(key) {
+            self.replicas.store_failures += 1;
+            tracing::warn!(%error, "replica store: a row could not be deleted");
+        }
+    }
+
+    /// Delete the rows of the records that left the store since the last call
+    /// (evicted, lapsed, or no longer authorised by a log). A row left behind by
+    /// a failed delete is harmless: it is judged again at the next load.
+    fn forget_dropped(&mut self) {
+        for key in self.store.take_dropped() {
+            self.remove_replica_row(&key);
+        }
+    }
+
+    /// Back the replica records with `store`: restore what it holds, then write
+    /// every record announced to this node from here on and delete the rows of
+    /// those that leave (spec 02, 10.10 decision 54).
+    ///
+    /// Call it once, before the node serves and after
+    /// [`NameService::restore_log_book`], so that records of a rotated name are
+    /// judged against the log held. Every row is judged as an announcement at
+    /// `now` is: it must decode, pass [`NameRecord::validate`] (size, lifetime,
+    /// not post-dated), not be expired, be authorised by the log held, and fit
+    /// the store ([`spine_name::RecordStore::put`], with its capacity and its
+    /// share for tombstones). A row that fails any of these is dropped and
+    /// counted ([`ReplicaStats::rows_dropped`]), never served because it was on
+    /// disk, and deleted so the next start does not count it again; a delete
+    /// that fails is counted in [`ReplicaStats::store_failures`]. Tombstones are
+    /// restored first, so under capacity pressure they are what stays. The
+    /// responsibility test of [`NameService::accept_announcement`] is not
+    /// repeated: it asks the routing table, which is empty at start. Only a store
+    /// that cannot be read at all is an error ([`NameError::Storage`]), and then
+    /// nothing is attached.
+    pub fn restore_replicas(
+        &mut self,
+        store: Arc<dyn ReplicaStore>,
+        now: u64,
+    ) -> Result<ReplicaRestore, NameError> {
+        let rows = store
+            .load()
+            .map_err(|e| NameError::Storage(e.to_string()))?;
+        let mut report = ReplicaRestore {
+            dropped: rows.unreadable as u64,
+            ..ReplicaRestore::default()
+        };
+        let mut failures = rows.delete_failures as u64;
+        let mut records = rows.records;
+        // Tombstones first, then by key: what a full store keeps does not
+        // depend on the order the backend listed the rows in.
+        records.sort_by(|a, b| {
+            b.is_tombstone()
+                .cmp(&a.is_tombstone())
+                .then_with(|| a.name.key().cmp(&b.name.key()))
+        });
+        self.store.track_dropped(true);
+        let delete = |key: &NameKey, failures: &mut u64| {
+            if let Err(error) = store.remove(key) {
+                *failures += 1;
+                tracing::warn!(%error, "replica store: a bad row could not be deleted");
+            }
+        };
+        for record in records {
+            let key = record.name.key();
+            let admitted = record.validate(now).is_ok()
+                && !record.is_expired(now)
+                && matches!(
+                    self.store.put(record, now),
+                    Ok(spine_name::PutOutcome::Inserted | spine_name::PutOutcome::Updated)
+                );
+            if admitted {
+                report.loaded += 1;
+            } else {
+                report.dropped += 1;
+                delete(&key, &mut failures);
+            }
+        }
+        // Rows of records that were restored and then evicted for room.
+        for key in self.store.take_dropped() {
+            report.loaded = report.loaded.saturating_sub(1);
+            report.dropped += 1;
+            delete(&key, &mut failures);
+        }
+        report.tombstones = self.store.tombstone_count();
+        self.replicas.rows_loaded += report.loaded as u64;
+        self.replicas.rows_dropped += report.dropped;
+        self.replicas.store_failures += failures;
+        if report.dropped > 0 {
+            tracing::warn!(
+                dropped = report.dropped,
+                "replica store: rows dropped at load"
+            );
+        }
+        self.replica_store = Some(store);
+        Ok(report)
+    }
+
+    /// The counters of replica rows and of tombstones refused or given up.
+    pub fn replica_stats(&self) -> ReplicaStats {
+        ReplicaStats {
+            tombstones_refused: self.store.tombstones_refused(),
+            tombstones_evicted: self.store.tombstones_evicted(),
+            ..self.replicas
         }
     }
 
@@ -1109,11 +1290,22 @@ impl NameService {
             );
         }
         let key = record.name.public_key().copied();
+        let route_key = record.name.key();
         // The admission cost: after the cheap checks above and the log is held,
         // before anything is stored or can be re-announced.
         self.admit(&record, now)?;
         let outcome = self.store.put(record, now);
         Self::count_refusal(&mut self.succession, &outcome);
+        // Rows of what left the store (evicted, lapsed, or no longer authorised
+        // by a log taken above) go before the new row is written, so a key that
+        // lapsed and was stored again keeps its row.
+        self.forget_dropped();
+        if matches!(
+            outcome,
+            Ok(spine_name::PutOutcome::Inserted | spine_name::PutOutcome::Updated)
+        ) {
+            self.persist_replica(&route_key);
+        }
         // The record is held, so its log is: nothing is wanted for the name.
         if outcome.is_ok() {
             if let Some(key) = key {
@@ -1239,13 +1431,15 @@ impl NameService {
     /// one it fetched). Bounded and verified like a log from a peer; see
     /// [`spine_name::RecordStore::offer_log`] for the rules.
     pub fn offer_log(&mut self, log: SuccessionLog) -> Result<LogChange, NameError> {
-        Self::take_log(
+        let result = Self::take_log(
             &mut self.store,
             &mut self.succession,
             self.log_store.as_deref(),
             log,
             None,
-        )
+        );
+        self.forget_dropped();
+        result
     }
 
     /// Back the log book with `store`: load what it holds, then write every log
@@ -2109,7 +2303,9 @@ impl NameService {
     /// Drop expired records.
     pub fn sweep(&mut self, now: u64) -> usize {
         self.expire_log_wants(now);
-        self.store.sweep_expired(now)
+        let swept = self.store.sweep_expired(now);
+        self.forget_dropped();
+        swept
     }
 
     /// Whether this node is among the K closest to a key, i.e. whether it is
@@ -4126,5 +4322,235 @@ mod tests {
         svc.offer_log(rotation(1)).unwrap();
         assert!(svc.logs().state(&pk_of(1)).is_some());
         assert_eq!(svc.succession_stats().log_store_failures, 0);
+    }
+
+    // ---- durable replica records and tombstones (decision 54) -----------------
+
+    use crate::replica_store::MemoryReplicaStore;
+
+    /// A tombstone of the name `[seed; 32]`, signed by it.
+    fn tomb(seed: u8, seq: u64, at: u64) -> NameRecord {
+        let key = SigningKey::from_bytes(&[seed; 32]);
+        let name = SpineUri::did(key.verifying_key().to_bytes());
+        let mut t = NameRecord::tombstone(name, seq, at).unwrap();
+        t.sign(&key).unwrap();
+        t
+    }
+
+    /// A service backed by a fresh replica store, started at `now`.
+    fn replicated(now: u64) -> (NameService, Arc<MemoryReplicaStore>) {
+        let store = Arc::new(MemoryReplicaStore::default());
+        let mut svc = NameService::new(NameKey::of(b"local"));
+        svc.restore_replicas(store.clone(), now).unwrap();
+        (svc, store)
+    }
+
+    /// The restart: a new service over the same rows.
+    fn restarted(store: &Arc<MemoryReplicaStore>, now: u64) -> (NameService, ReplicaRestore) {
+        let mut svc = NameService::new(NameKey::of(b"local"));
+        let report = svc.restore_replicas(store.clone(), now).unwrap();
+        (svc, report)
+    }
+
+    fn ask(svc: &NameService, name: &SpineUri, now: u64) -> Option<NameRecord> {
+        let request = ResolveRequest {
+            request_id: 1,
+            query: ResolveQuery::Name(name.clone()),
+        };
+        svc.handle_request(&request, now).record
+    }
+
+    #[test]
+    fn announced_records_are_written_and_served_after_a_restart() {
+        let (mut svc, store) = replicated(1_000);
+        let (a, b) = (record(1, 1, 1_000, &[]), record(2, 1, 1_000, &[]));
+        svc.accept_announcement(a.clone(), 1_000).unwrap();
+        svc.accept_announcement(b.clone(), 1_000).unwrap();
+        assert_eq!(store.len(), 2);
+
+        let (again, report) = restarted(&store, 1_500);
+        assert_eq!(
+            (report.loaded, report.tombstones, report.dropped),
+            (2, 0, 0)
+        );
+        assert_eq!(ask(&again, &a.name, 1_500), Some(a));
+        assert_eq!(ask(&again, &b.name, 1_500), Some(b));
+        assert_eq!(again.replica_stats().rows_loaded, 2);
+    }
+
+    #[test]
+    fn a_tombstone_survives_a_restart_and_the_older_record_is_still_refused() {
+        let (mut svc, store) = replicated(1_000);
+        let old = record(1, 1, 1_000, &[]);
+        let t = tomb(1, 2, 1_001);
+        svc.accept_announcement(old.clone(), 1_000).unwrap();
+        svc.accept_announcement(t.clone(), 1_001).unwrap();
+        assert_eq!(store.len(), 1, "the tombstone replaced the record's row");
+
+        let (mut again, report) = restarted(&store, 1_500);
+        assert_eq!((report.loaded, report.tombstones), (1, 1));
+        assert_eq!(again.held(&old.name), Some(&t));
+        assert_eq!(
+            again.accept_announcement(old.clone(), 1_500).unwrap(),
+            spine_name::PutOutcome::Superseded
+        );
+        assert_eq!(again.held(&old.name), Some(&t));
+
+        // What a memory-only replica did: it forgot the tombstone and took the
+        // older record back.
+        let mut forgetful = NameService::new(NameKey::of(b"local"));
+        assert_eq!(
+            forgetful.accept_announcement(old, 1_500).unwrap(),
+            spine_name::PutOutcome::Inserted
+        );
+    }
+
+    #[test]
+    fn a_lapsed_tombstone_is_dropped_at_load_and_the_old_record_is_expired_by_then() {
+        let (mut svc, store) = replicated(1_000);
+        let old = record(1, 1, 1_000, &[]);
+        let t = tomb(1, 2, 1_001);
+        svc.accept_announcement(t.clone(), 1_001).unwrap();
+        assert_eq!(store.len(), 1);
+
+        let later = t.expires_at();
+        let (mut again, report) = restarted(&store, later);
+        assert_eq!((report.loaded, report.dropped), (0, 1));
+        assert_eq!(store.len(), 0, "the lapsed row was deleted");
+        // The record it revoked had lapsed before it: replayed, it is not served.
+        assert!(old.is_expired(later));
+        again.accept_announcement(old.clone(), later).unwrap();
+        assert_eq!(ask(&again, &old.name, later), None);
+    }
+
+    #[test]
+    fn rows_that_are_unreadable_expired_or_forged_are_dropped_and_counted() {
+        let now = 10_000;
+        let (mut svc, store) = replicated(now);
+        let good = record(1, 1, now - 100, &[]);
+        svc.accept_announcement(good.clone(), now).unwrap();
+        {
+            let mut rows = store.rows.lock().unwrap();
+            let stale = record(2, 1, 1_000, &[]);
+            rows.insert(*stale.name.key().as_bytes(), stale);
+            let mut forged = record(3, 1, now - 100, &[]);
+            forged.endpoints.push(Endpoint::new("tcp", "10.9.9.9:9440"));
+            rows.insert(*forged.name.key().as_bytes(), forged);
+        }
+        store
+            .unreadable
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+
+        let (again, report) = restarted(&store, now);
+        assert_eq!((report.loaded, report.dropped), (1, 4));
+        assert_eq!(ask(&again, &good.name, now), Some(good));
+        assert_eq!(again.replica_stats().rows_dropped, 4);
+        assert_eq!(store.len(), 1, "the bad rows were deleted");
+
+        let (_, report) = restarted(&store, now);
+        assert_eq!((report.loaded, report.dropped), (1, 0));
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_record_in_memory_and_is_counted() {
+        let (mut svc, store) = replicated(1_000);
+        store.fail_writes(true);
+        let rec = record(1, 1, 1_000, &[]);
+        assert_eq!(
+            svc.accept_announcement(rec.clone(), 1_000).unwrap(),
+            spine_name::PutOutcome::Inserted
+        );
+        assert_eq!(svc.held(&rec.name), Some(&rec));
+        assert_eq!(store.len(), 0);
+        assert_eq!(svc.replica_stats().store_failures, 1);
+    }
+
+    #[test]
+    fn rows_follow_the_records_that_leave_the_store() {
+        let store = Arc::new(MemoryReplicaStore::default());
+        let mut svc = NameService::with_store_capacity(NameKey::of(b"local"), 2);
+        svc.restore_replicas(store.clone(), 1_000).unwrap();
+        for seed in 1..=5u8 {
+            svc.accept_announcement(record(seed, 1, 1_000, &[]), 1_000)
+                .unwrap();
+        }
+        assert_eq!(svc.record_count(), 2);
+        assert_eq!(store.len(), 2, "evicted records took their rows with them");
+        for held in svc.records() {
+            assert!(store
+                .rows
+                .lock()
+                .unwrap()
+                .contains_key(held.name.key().as_bytes()));
+        }
+
+        assert_eq!(svc.sweep(1_000 + 3_600), 2);
+        assert_eq!(store.len(), 0, "swept records took their rows with them");
+    }
+
+    #[test]
+    fn a_tombstone_flood_beyond_the_share_is_refused_counted_and_not_stored() {
+        let store = Arc::new(MemoryReplicaStore::default());
+        let mut svc = NameService::with_store_capacity(NameKey::of(b"local"), 4);
+        svc.restore_replicas(store.clone(), 1_000).unwrap();
+        assert_eq!(
+            svc.accept_announcement(tomb(1, 2, 1_000), 1_000).unwrap(),
+            spine_name::PutOutcome::Inserted
+        );
+        assert_eq!(
+            svc.accept_announcement(tomb(2, 2, 1_001), 1_001).unwrap(),
+            spine_name::PutOutcome::Inserted
+        );
+        assert_eq!(
+            svc.accept_announcement(tomb(3, 2, 1_002), 1_002).unwrap(),
+            spine_name::PutOutcome::Rejected
+        );
+        assert_eq!(svc.replica_stats().tombstones_refused, 1);
+        assert_eq!(store.len(), 2);
+        // A live record is still admitted beside them.
+        svc.accept_announcement(record(4, 1, 1_000, &[]), 1_003)
+            .unwrap();
+        assert_eq!(store.len(), 3);
+        assert!(svc
+            .held(&tomb(1, 2, 1_000).name)
+            .is_some_and(|r| r.is_tombstone()));
+    }
+
+    #[test]
+    fn a_row_of_a_rotated_name_is_judged_against_the_log_held() {
+        let log = rotation(1);
+        let rec = rotated_record(1, &log, &[]);
+        let log_store = Arc::new(crate::logbook_store::MemoryLogBookStore::default());
+        let store = Arc::new(MemoryReplicaStore::default());
+        let mut svc = NameService::new(NameKey::of(b"local"));
+        svc.restore_log_book(log_store.clone()).unwrap();
+        svc.restore_replicas(store.clone(), 1_000).unwrap();
+        svc.accept_announcement_with_log(rec.clone(), Some(log), 1_000)
+            .unwrap();
+        assert_eq!(store.len(), 1);
+
+        // Log book first: the row is authorised and served.
+        let mut with_log = NameService::new(NameKey::of(b"local"));
+        with_log.restore_log_book(log_store).unwrap();
+        let report = with_log.restore_replicas(store.clone(), 1_000).unwrap();
+        assert_eq!((report.loaded, report.dropped), (1, 0));
+        assert_eq!(with_log.held(&rec.name), Some(&rec));
+
+        // Without the log the record is not admitted, as it would not be as an
+        // announcement; the row goes.
+        let (without, report) = restarted(&store, 1_000);
+        assert_eq!((report.loaded, report.dropped), (0, 1));
+        assert!(without.held(&rec.name).is_none());
+        assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn an_own_record_published_here_replaces_a_replica_row() {
+        let (mut svc, store) = replicated(1_000);
+        svc.accept_announcement(record(1, 1, 1_000, &[]), 1_000)
+            .unwrap();
+        assert_eq!(store.len(), 1);
+        svc.publish(record(1, 2, 1_001, &[]), 1_001).unwrap();
+        assert_eq!(store.len(), 0, "the local resolver keeps the node's own");
     }
 }

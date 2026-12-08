@@ -1976,6 +1976,18 @@ async fn main() -> Result<()> {
                 name_backend.clone(),
             )))
         };
+    // The records announced to this node (replicas, and the tombstones among
+    // them) are kept in the same file under a namespace of their own; the node's
+    // own published records stay where the local resolver keeps them (spec 02,
+    // 10.10 decision 54).
+    let mesh_replica_store: Option<Arc<dyn spine_mesh::replica_store::ReplicaStore>> =
+        if config.namespace.records_path.is_empty() {
+            None
+        } else {
+            Some(Arc::new(namespace::BackendReplicaStore::new(
+                name_backend.clone(),
+            )))
+        };
     let namespace_counters = Arc::new(namespace::NamespaceCounters::default());
     // The optional admission cost for a capability record (spec 02, section
     // 11). Off by default; when on, every path that accepts a capability record
@@ -2000,6 +2012,7 @@ async fn main() -> Result<()> {
             &config.server.host,
             application,
             mesh_log_store,
+            mesh_replica_store,
             namespace_counters.clone(),
             admission.clone(),
         )

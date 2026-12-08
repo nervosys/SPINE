@@ -3,7 +3,8 @@
 //! [`crate::naming::NameService`] keeps, beside the replica records it holds
 //! for others, a [`spine_name::LogBook`]: the best verified succession log of
 //! each name it has heard of and every equivocation proof (spec 02, section
-//! 10). The records are in memory by design. The book is the part that must
+//! 10). The records were in memory only; since decision 54 they have a store of
+//! their own ([`crate::replica_store`]). The book is the part that must
 //! outlive a restart, because it is what refuses a superseded key, a retired
 //! name and a compromised name: a node that forgets it accepts them again from
 //! any peer.
