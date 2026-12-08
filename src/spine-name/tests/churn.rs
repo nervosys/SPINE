@@ -295,10 +295,11 @@ fn a_full_store_of_live_records_and_a_tombstone_keeps_the_tombstone() {
     );
 }
 
-/// A tombstone flood cannot exceed its share of capacity and cannot push the
-/// live records out.
+/// A tombstone flood cannot exceed its share of capacity, cannot push the live
+/// records out, and cannot push a held tombstone out: what is beyond the share is
+/// refused and counted (spec 02, 10.10 decision 54).
 #[test]
-fn a_tombstone_flood_cannot_exceed_its_share_or_evict_live_records() {
+fn a_tombstone_flood_is_refused_and_counted_and_the_held_tombstones_stay() {
     let home = NameKey::of(b"churn-home");
     let order = by_distance(&home);
     let mut s = RecordStore::with_limits(home, 6);
@@ -314,41 +315,100 @@ fn a_tombstone_flood_cannot_exceed_its_share_or_evict_live_records() {
     for &seed in &order[0..3] {
         assert!(s.get(&name_of(seed)).is_some(), "live seed {seed} stayed");
     }
-    // The three newest tombstones are the ones held.
-    for &seed in &order[9..12] {
+    // The three tombstones held first are the ones held; nine arrived, six were
+    // refused and counted.
+    for &seed in &order[3..6] {
         assert!(s.is_revoked(&name_of(seed), NOW));
     }
+    for &seed in &order[6..12] {
+        assert!(s.get(&name_of(seed)).is_none());
+    }
     assert_eq!(s.tombstone_count(), 3);
+    assert_eq!((s.tombstones_refused(), s.tombstones_evicted()), (6, 0));
 }
 
-/// What the share does not do: a tombstone pushed out by newer tombstones stops
-/// blocking the record it revoked, so the name can be resurrected. Only a
-/// `retire` entry of a succession log is permanent.
+/// A tombstone survives capacity pressure that evicts ordinary records, and
+/// keeps blocking the record it revoked while that pressure lasts.
 #[test]
-fn a_tombstone_evicted_over_the_share_stops_blocking_the_record_it_revoked() {
+fn a_tombstone_survives_capacity_pressure_that_evicts_ordinary_records() {
     let home = NameKey::of(b"churn-home");
     let order = by_distance(&home);
-    let (mid, far) = (order[5], order[11]);
-    let mut s = RecordStore::with_limits(home, 2);
-    assert_eq!(s.tombstone_limit(), 1);
-    s.put(tomb(far, 2, NOW - 10), NOW).unwrap();
+    let far = order[11];
+    let mut s = RecordStore::with_limits(home, 4);
+    s.put(rec(far, 1, NOW - 10, "h:1"), NOW).unwrap();
+    s.put(tomb(far, 2, NOW), NOW).unwrap();
+    // Ordinary records, nearer and nearer, each costing the furthest of them.
+    for &seed in order[0..11].iter().rev() {
+        s.put(rec(seed, 1, NOW, "h:1"), NOW).unwrap();
+        assert!(s.is_revoked(&name_of(far), NOW), "after seed {seed}");
+        assert!(s.len() <= 4);
+    }
+    assert_eq!(s.tombstone_count(), 1);
     assert_eq!(
-        s.put(rec(far, 1, NOW, "h:1"), NOW).unwrap(),
+        s.put(rec(far, 1, NOW - 10, "h:1"), NOW).unwrap(),
+        PutOutcome::Superseded,
+        "the replay of the revoked record is refused throughout"
+    );
+    assert_eq!((s.tombstones_refused(), s.tombstones_evicted()), (0, 0));
+}
+
+/// The retention bound (spec 02, 3.7 and 10.12): a tombstone is held until
+/// `published_at + MAX_RECORD_TTL_SECS`, and a record it supersedes, signed
+/// before it with a lifetime at most the maximum, has lapsed by then, so the
+/// tombstone can go and the older record is refused on its own.
+#[test]
+fn at_the_end_of_its_window_the_older_record_has_lapsed_on_its_own() {
+    let max = u64::from(MAX_RECORD_TTL_SECS);
+    // The longest-lived record the tombstone can supersede: the maximum lifetime,
+    // published up to a second before it (same seq order as publication order).
+    let old = rec_ttl(1, 1, NOW - 1, MAX_RECORD_TTL_SECS);
+    let t = tomb(1, 2, NOW);
+    assert_eq!(t.expires_at(), NOW + max);
+    assert!(old.expires_at() <= t.expires_at());
+
+    let mut s = RecordStore::new();
+    s.put(old.clone(), NOW).unwrap();
+    s.put(t.clone(), NOW).unwrap();
+    // Until the very last second of its window the tombstone refuses the replay.
+    assert_eq!(
+        s.put(old.clone(), NOW + max - 1).unwrap(),
+        PutOutcome::Superseded
+    );
+    assert!(s.is_revoked(&t.name, NOW + max - 1));
+
+    // At the end of the window the tombstone may go (a sweep drops it) and the
+    // older record is already expired: offered again it is never served.
+    assert!(old.is_expired(NOW + max));
+    assert_eq!(s.sweep_expired(NOW + max), 1);
+    assert_eq!(s.put(old.clone(), NOW + max).unwrap(), PutOutcome::Inserted);
+    assert!(s.get_fresh(&old.name, NOW + max).is_none());
+    assert!(s.providers_of("web.search", NOW + max).is_empty());
+}
+
+/// What eviction of the last resort does not change: a tombstone given up
+/// because the store is full of nothing but tombstones stops blocking the
+/// record it revoked, so the name can be resurrected while that record lives.
+/// Only a `retire` entry of a succession log is permanent. The place for
+/// tombstones is half of capacity, so this needs a one-place store.
+#[test]
+fn a_tombstone_given_up_for_want_of_any_other_room_stops_blocking() {
+    let mut s = RecordStore::with_capacity(1);
+    assert_eq!(s.tombstone_limit(), 1);
+    s.put(tomb(1, 2, NOW - 10), NOW).unwrap();
+    assert_eq!(
+        s.put(rec(1, 1, NOW, "h:1"), NOW).unwrap(),
         PutOutcome::Superseded,
         "while held, the tombstone blocks the old record"
     );
 
-    // A newer tombstone of another name takes the only tombstone place.
-    s.put(tomb(mid, 2, NOW), NOW).unwrap();
-    assert!(s.get(&name_of(far)).is_none());
-    assert!(!s.is_revoked(&name_of(far), NOW));
-    assert!(s.is_revoked(&name_of(mid), NOW));
-
-    // The revoked record is admitted again.
+    // A live record of another name takes the only place: no live record was
+    // held, so the tombstone is the victim, and it is counted.
     assert_eq!(
-        s.put(rec(far, 1, NOW, "h:1"), NOW).unwrap(),
+        s.put(rec(2, 1, NOW, "h:1"), NOW).unwrap(),
         PutOutcome::Inserted
     );
+    assert!(!s.is_revoked(&name_of(1), NOW));
+    assert_eq!(s.tombstones_evicted(), 1);
 }
 
 #[test]

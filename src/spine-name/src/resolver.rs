@@ -172,7 +172,10 @@ impl LocalResolver {
     /// Restore publisher records from a durable backend. Signatures and keys
     /// are checked before accepting the snapshot. Expired records retain their
     /// sequence in storage for owner-driven renewal, but never resolve fresh.
-    /// Learned cache entries, replicas and negative results are not persisted.
+    /// Learned cache entries and negative results are not persisted. The
+    /// records announced to a node by others (replicas, tombstones among them)
+    /// are the mesh service's, which keeps them in its own namespace
+    /// (`spine-mesh-replicas-v1`, spine-core), not here.
     #[cfg(feature = "storage")]
     pub fn persistent(
         clock: impl Fn() -> u64 + Send + Sync + 'static,

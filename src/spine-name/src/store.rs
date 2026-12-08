@@ -47,6 +47,11 @@ pub const DEFAULT_CAPACITY: usize = 10_000;
 /// tombstone (ties: the smaller key), so a flood of revocations cannot push live
 /// records out, and a live record is never refused because tombstones hold the
 /// room. See [`RecordStore::put`] and spec 02, 10.10 decision 52.
+///
+/// A tombstone beyond the share is refused ([`PutOutcome::Rejected`], counted in
+/// [`RecordStore::tombstones_refused`]), not admitted at the price of an older
+/// tombstone: a held tombstone is kept for its whole lifetime (spec 02, 3.7 and
+/// 10.10 decision 54).
 pub const TOMBSTONE_SHARE_DIVISOR: usize = 2;
 
 /// A verified, expiry-aware collection of name records.
@@ -68,6 +73,14 @@ pub struct RecordStore {
     /// for a store that has never been offered a log, in which case admission is
     /// exactly [`NameRecord::verify`].
     logs: LogBook,
+    /// Tombstones refused because the store already held its share of them.
+    tombstones_refused: u64,
+    /// Tombstones given up to make room (only when no live record was held).
+    tombstones_evicted: u64,
+    /// Keys that left the store since the last [`RecordStore::take_dropped`],
+    /// recorded only while [`RecordStore::track_dropped`] is on: what a caller
+    /// that keeps a durable copy must delete from it.
+    dropped: Option<Vec<NameKey>>,
 }
 
 impl Default for RecordStore {
@@ -78,6 +91,9 @@ impl Default for RecordStore {
             capacity: DEFAULT_CAPACITY,
             home: None,
             logs: LogBook::new(),
+            tombstones_refused: 0,
+            tombstones_evicted: 0,
+            dropped: None,
         }
     }
 }
@@ -145,13 +161,48 @@ impl RecordStore {
         self.by_key.values().filter(|r| r.is_tombstone()).count()
     }
 
-    /// The oldest-published tombstone, other than `except`; the smaller key
-    /// breaks a tie in `published_at`, so the choice does not depend on
-    /// arrival or map order.
-    fn oldest_tombstone(&self, except: Option<NameKey>) -> Option<NameKey> {
+    /// How many tombstones were refused because the store already held its
+    /// share of them ([`RecordStore::tombstone_limit`]). Only grows.
+    pub fn tombstones_refused(&self) -> u64 {
+        self.tombstones_refused
+    }
+
+    /// How many tombstones were given up to make room for a record. That
+    /// happens only when no live record is held. Only grows.
+    pub fn tombstones_evicted(&self) -> u64 {
+        self.tombstones_evicted
+    }
+
+    /// Start (or stop) recording the keys that leave the store, for a caller
+    /// that mirrors it to durable storage. Off by default, so a store nobody
+    /// drains does not grow a list. Turning it off discards what was recorded.
+    pub fn track_dropped(&mut self, on: bool) {
+        self.dropped = on.then(Vec::new);
+    }
+
+    /// The keys that left the store (evicted, lapsed and swept, removed, or no
+    /// longer authorised by a succession log) since the last call. A key only
+    /// replaced by a newer record of its name is not listed: the caller
+    /// overwrites its row. Empty unless [`RecordStore::track_dropped`] is on.
+    pub fn take_dropped(&mut self) -> Vec<NameKey> {
+        self.dropped
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    fn note_dropped(&mut self, key: NameKey) {
+        if let Some(list) = &mut self.dropped {
+            list.push(key);
+        }
+    }
+
+    /// The oldest-published tombstone; the smaller key breaks a tie in
+    /// `published_at`, so the choice does not depend on arrival or map order.
+    fn oldest_tombstone(&self) -> Option<NameKey> {
         self.by_key
             .iter()
-            .filter(|(k, r)| r.is_tombstone() && Some(**k) != except)
+            .filter(|(_, r)| r.is_tombstone())
             .min_by(|a, b| {
                 a.1.published_at
                     .cmp(&b.1.published_at)
@@ -162,17 +213,11 @@ impl RecordStore {
 
     fn evict(&mut self, key: &NameKey) {
         if let Some(evicted) = self.by_key.remove(key) {
-            self.deindex(key, evicted.capabilities);
-        }
-    }
-
-    /// Evict the oldest tombstones, never `keep`, until at most `allowed` remain.
-    fn trim_tombstones(&mut self, allowed: usize, keep: Option<NameKey>) {
-        while self.tombstone_count() > allowed {
-            match self.oldest_tombstone(keep) {
-                Some(oldest) => self.evict(&oldest),
-                None => break,
+            if evicted.is_tombstone() {
+                self.tombstones_evicted += 1;
             }
+            self.note_dropped(*key);
+            self.deindex(key, evicted.capabilities);
         }
     }
 
@@ -222,6 +267,7 @@ impl RecordStore {
             .collect();
         for k in &dead {
             if let Some(removed) = self.by_key.remove(k) {
+                self.note_dropped(*k);
                 self.deindex(k, removed.capabilities);
             }
         }
@@ -272,7 +318,7 @@ impl RecordStore {
     /// `seq` does not supersede it ([`NameRecord::supersedes`]) and is answered
     /// with [`PutOutcome::Superseded`].
     ///
-    /// # Eviction (spec 02, 10.10 decisions 48 and 52)
+    /// # Eviction (spec 02, 10.10 decisions 48, 52 and 54)
     ///
     /// When the store is full and a new name arrives, in this order: the
     /// records lapsed at `now` are dropped (a lapsed record, tombstone or not, is
@@ -283,16 +329,22 @@ impl RecordStore {
     /// oldest-published. A tombstone arriving is admitted by evicting the
     /// furthest live record, whatever the distance (a revocation should be hard
     /// to lose, and the share below bounds the price). Tombstones hold at most
-    /// [`RecordStore::tombstone_limit`] places ([`TOMBSTONE_SHARE_DIVISOR`]): a
-    /// tombstone that would exceed it evicts the oldest-published tombstone
-    /// first (also when the store is not full). A tombstone that replaces a
-    /// record of its own name is an update and evicts nothing for room, but
-    /// counts toward the share afterwards, and then the oldest *other*
-    /// tombstone goes, never the one just stored.
+    /// [`RecordStore::tombstone_limit`] places ([`TOMBSTONE_SHARE_DIVISOR`]).
+    /// A tombstone that would take a place beyond the share (a tombstone of a
+    /// new name, or one that replaces a live record of its own name) first drops
+    /// the lapsed records; if the store is still at the share it is
+    /// [`PutOutcome::Rejected`] and counted
+    /// ([`RecordStore::tombstones_refused`]). A held tombstone is never evicted
+    /// for another tombstone, so it is retained until it lapses (3.7:
+    /// `published_at` plus the maximum lifetime, after which no record it
+    /// supersedes can still be valid). A tombstone that replaces a tombstone of
+    /// its own name takes no new place.
     ///
-    /// An evicted tombstone no longer blocks the older record it revoked: the
-    /// name can be resurrected. Only a `retire` entry of a succession log is
-    /// permanent.
+    /// A tombstone is therefore given up before it lapses only when the store
+    /// is full and holds no live record at all, or when a succession log stops
+    /// authorising it. It then no longer blocks the older record it revoked,
+    /// which can be admitted again for as long as it lives (at most 7 days).
+    /// Only a `retire` entry of a succession log is permanent.
     pub fn put(&mut self, record: NameRecord, now: u64) -> Result<PutOutcome, NameError> {
         record.validate_not_postdated(now)?;
         self.logs.authorise(&record)?;
@@ -302,23 +354,27 @@ impl RecordStore {
             if !record.supersedes(existing) {
                 return Ok(PutOutcome::Superseded);
             }
-            self.deindex(&key, existing.capabilities.clone());
-            self.index(&key, &record);
-            let tombstone = record.is_tombstone();
-            self.by_key.insert(key, record);
-            if tombstone {
-                self.trim_tombstones(self.tombstone_limit(), Some(key));
-            }
-            return Ok(PutOutcome::Updated);
         }
 
-        // A tombstone beyond its share evicts the oldest tombstones first. Lapsed
-        // records are dropped before the choice, so an expired tombstone is
-        // never preferred to a live one for a place.
+        // A tombstone that takes a place beyond its share is refused, never
+        // admitted by evicting an older tombstone. Lapsed records are dropped
+        // before the choice, so an expired tombstone does not count.
         let tombstone = record.is_tombstone();
-        if tombstone && self.tombstone_count() >= self.tombstone_limit() {
+        let adds_tombstone = tombstone && !self.by_key.get(&key).is_some_and(|e| e.is_tombstone());
+        if adds_tombstone && self.tombstone_count() >= self.tombstone_limit() {
             self.sweep_expired(now);
-            self.trim_tombstones(self.tombstone_limit() - 1, None);
+            if self.tombstone_count() >= self.tombstone_limit() {
+                self.tombstones_refused += 1;
+                return Ok(PutOutcome::Rejected);
+            }
+        }
+
+        if let Some(existing) = self.by_key.get(&key) {
+            let capabilities = existing.capabilities.clone();
+            self.deindex(&key, capabilities);
+            self.index(&key, &record);
+            self.by_key.insert(key, record);
+            return Ok(PutOutcome::Updated);
         }
 
         // Full: lapsed records go first, whatever their distance. They are
@@ -343,7 +399,7 @@ impl RecordStore {
                     Some(worst_key)
                 }
                 Some(_) => None,
-                None => self.oldest_tombstone(None),
+                None => self.oldest_tombstone(),
             };
             match victim {
                 Some(victim) => self.evict(&victim),
@@ -415,6 +471,7 @@ impl RecordStore {
             .collect();
         for (key, caps) in &dead {
             self.by_key.remove(key);
+            self.note_dropped(*key);
             self.deindex(key, caps.clone());
         }
         dead.len()
@@ -432,6 +489,7 @@ impl RecordStore {
     pub fn remove(&mut self, uri: &SpineUri) -> Option<NameRecord> {
         let key = uri.key();
         let removed = self.by_key.remove(&key)?;
+        self.note_dropped(key);
         self.deindex(&key, removed.capabilities.clone());
         Some(removed)
     }
@@ -988,11 +1046,12 @@ mod tests {
         assert_eq!((s.len(), s.tombstone_count()), (4, 1));
     }
 
-    /// Case 3: a tombstone that replaces a record of its own name is an update:
-    /// it evicts nothing for room, counts toward the share, and if that exceeds
-    /// it the oldest other tombstone goes, never the one just stored.
+    /// Case 3: a tombstone that replaces a live record of its own name takes a
+    /// place in the share, so at the share it is refused and counted; the live
+    /// record stays. A tombstone that replaces a tombstone of its own name takes
+    /// no new place and is always admitted.
     #[test]
-    fn a_tombstone_replacing_its_own_record_counts_toward_the_share_and_spares_itself() {
+    fn a_tombstone_replacing_its_own_record_is_refused_at_the_share() {
         let home = NameKey::of(b"home");
         let order = by_distance(&home);
         let mut s = RecordStore::with_limits(home, 4);
@@ -1003,34 +1062,28 @@ mod tests {
         s.put(record(order[4], 1, 1_000, &[], 0), LATE).unwrap();
         assert_eq!((s.len(), s.tombstone_count()), (4, 2));
 
-        // The store is full and at its share, yet this is an update: nothing is
-        // evicted for room. It is the newest tombstone, and the oldest other one
-        // (not itself, which would be the newest) is the one that goes.
+        // The store is at its share: the live record of this name is not
+        // replaced, and no held tombstone is given up for it.
         let newest = tomb_at(order[4], 1_020);
-        assert_eq!(s.put(newest.clone(), LATE).unwrap(), PutOutcome::Updated);
-        assert!(
-            s.is_revoked(&newest.name, LATE),
-            "the one just stored stays"
-        );
-        assert!(s.get(&tomb_at(order[1], 1_000).name).is_none());
-        assert!(s.get(&tomb_at(order[2], 1_010).name).is_some());
-        assert!(s.get(&record(order[3], 1, 1_000, &[], 0).name).is_some());
-        assert_eq!((s.len(), s.tombstone_count()), (3, 2));
+        assert_eq!(s.put(newest.clone(), LATE).unwrap(), PutOutcome::Rejected);
+        assert!(!s.is_revoked(&newest.name, LATE));
+        assert!(s.get(&newest.name).is_some_and(|r| !r.is_tombstone()));
+        assert!(s.is_revoked(&tomb_at(order[1], 1_000).name, LATE));
+        assert!(s.is_revoked(&tomb_at(order[2], 1_010).name, LATE));
+        assert_eq!((s.len(), s.tombstone_count()), (4, 2));
+        assert_eq!((s.tombstones_refused(), s.tombstones_evicted()), (1, 0));
 
-        // Even when the new tombstone is the oldest, it is the other that goes.
-        let mut t = RecordStore::with_limits(home, 4);
-        t.put(tomb_at(order[1], 1_010), LATE).unwrap();
-        t.put(tomb_at(order[2], 1_020), LATE).unwrap();
-        t.put(record(order[3], 1, 1_000, &[], 0), LATE).unwrap();
-        let oldest = tomb_at(order[3], 1_000);
-        assert_eq!(t.put(oldest.clone(), LATE).unwrap(), PutOutcome::Updated);
-        assert!(t.is_revoked(&oldest.name, LATE));
-        assert!(t.get(&tomb_at(order[1], 1_010).name).is_none());
-        assert_eq!((t.len(), t.tombstone_count()), (2, 2));
+        // A newer tombstone of a name that is already revoked is an update.
+        let renewed = tombstone(order[1], 3, 1_030);
+        assert_eq!(s.put(renewed.clone(), LATE).unwrap(), PutOutcome::Updated);
+        assert_eq!(s.get(&renewed.name), Some(&renewed));
+        assert_eq!((s.len(), s.tombstone_count()), (4, 2));
+        assert_eq!(s.tombstones_refused(), 1);
     }
 
     /// Case 4: tombstones at their share leave the rest of the capacity to live
-    /// records, and one more tombstone evicts a tombstone, not a live record.
+    /// records, and one more tombstone is refused, not admitted at the price of
+    /// a tombstone or a live record.
     #[test]
     fn tombstones_at_their_share_leave_room_for_live_records() {
         let home = NameKey::of(b"home");
@@ -1047,20 +1100,23 @@ mod tests {
         assert_eq!((s.len(), s.tombstone_count()), (4, 2));
 
         let third = tomb_at(order[8], 1_020);
-        assert_eq!(s.put(third.clone(), LATE).unwrap(), PutOutcome::Inserted);
+        assert_eq!(s.put(third.clone(), LATE).unwrap(), PutOutcome::Rejected);
+        assert!(s.get(&third.name).is_none());
         assert!(
-            s.get(&tomb_at(order[6], 1_000).name).is_none(),
-            "oldest went"
+            s.is_revoked(&tomb_at(order[6], 1_000).name, LATE),
+            "the oldest tombstone stays"
         );
-        assert!(s.is_revoked(&third.name, LATE));
+        assert!(s.is_revoked(&tomb_at(order[7], 1_010).name, LATE));
         for &seed in &order[0..2] {
             assert!(s.get(&record(seed, 1, 1_000, &[], 0).name).is_some());
         }
         assert_eq!((s.len(), s.tombstone_count()), (4, 2));
+        assert_eq!(s.tombstones_refused(), 1);
     }
 
-    /// A flood of tombstones never holds more than its share, and live records
-    /// stay.
+    /// A flood of tombstones never holds more than its share, the tombstones
+    /// held first stay for their lifetime, every refusal is counted, and live
+    /// records stay.
     #[test]
     fn a_tombstone_flood_cannot_exceed_its_share() {
         let mut s = RecordStore::with_capacity(4);
@@ -1072,9 +1128,61 @@ mod tests {
             assert!(s.get(&live.name).is_some());
         }
         assert_eq!(s.tombstone_count(), 2);
-        for seed in [8u8, 9] {
-            assert!(s.get(&tomb_at(seed, 0).name).is_some(), "the newest stay");
+        for seed in [2u8, 3] {
+            assert!(s.get(&tomb_at(seed, 0).name).is_some(), "the first stay");
         }
+        for seed in 4..=9u8 {
+            assert!(s.get(&tomb_at(seed, 0).name).is_none());
+        }
+        assert_eq!((s.tombstones_refused(), s.tombstones_evicted()), (6, 0));
+    }
+
+    /// Once the held tombstones lapse their places are free again: a refusal
+    /// lasts only as long as the tombstones that caused it.
+    #[test]
+    fn a_refused_tombstone_is_admitted_once_the_held_ones_lapse() {
+        let mut s = RecordStore::with_capacity(2);
+        assert_eq!(s.tombstone_limit(), 1);
+        s.put(tomb_at(1, 1_000), LATE).unwrap();
+        assert_eq!(
+            s.put(tomb_at(2, 1_010), LATE).unwrap(),
+            PutOutcome::Rejected
+        );
+        let later = 1_000 + u64::from(crate::MAX_RECORD_TTL_SECS);
+        let second = tombstone(2, 2, later);
+        assert_eq!(s.put(second.clone(), later).unwrap(), PutOutcome::Inserted);
+        assert!(s.get(&tomb_at(1, 0).name).is_none(), "the lapsed one went");
+        assert!(s.is_revoked(&second.name, later));
+    }
+
+    /// The keys that leave the store are reported to a caller that tracks them,
+    /// so a durable copy can be kept in step; a key only replaced is not.
+    #[test]
+    fn dropped_keys_are_reported_only_when_tracked() {
+        let late = 1_000 + u64::from(crate::MAX_RECORD_TTL_SECS);
+        let mut off = RecordStore::with_capacity(1);
+        off.put(record(1, 1, 1_000, &[], 0), LATE).unwrap();
+        assert_eq!(off.sweep_expired(late), 1);
+        assert!(off.take_dropped().is_empty());
+
+        let mut s = RecordStore::with_capacity(4);
+        s.track_dropped(true);
+        let a = record(1, 1, 1_000, &[], 0);
+        let b = record(2, 1, 1_000, &[], 0);
+        s.put(a.clone(), LATE).unwrap();
+        s.put(b.clone(), LATE).unwrap();
+        // A replacement drops nothing.
+        s.put(record(1, 2, 1_001, &[], 0), LATE).unwrap();
+        assert!(s.take_dropped().is_empty());
+        // Removal and expiry are reported, once each.
+        s.remove(&a.name);
+        assert_eq!(s.sweep_expired(late), 1);
+        let mut dropped = s.take_dropped();
+        dropped.sort_by_key(|k| *k.as_bytes());
+        let mut want = vec![a.name.key(), b.name.key()];
+        want.sort_by_key(|k| *k.as_bytes());
+        assert_eq!(dropped, want);
+        assert!(s.take_dropped().is_empty());
     }
 
     /// A one-place store: the tombstone is within its share, and a live arrival
@@ -1149,23 +1257,5 @@ mod tests {
         assert_eq!(results[0], results[1]);
         assert!(results[0].contains(&tomb.name.key()));
         assert!(!results[0].contains(&record(live[1], 1, 1_000, &[], 0).name.key()));
-
-        // Tombstones published at the same time: the smaller key goes first, in
-        // either arrival order.
-        let (a, b, c) = (tomb_at(1, 1_000), tomb_at(2, 1_000), tomb_at(3, 1_000));
-        let smaller = [&a, &b]
-            .into_iter()
-            .min_by_key(|r| *r.name.key().as_bytes())
-            .unwrap()
-            .clone();
-        for pair in [[&a, &b], [&b, &a]] {
-            let mut s = RecordStore::with_capacity(4);
-            for r in pair {
-                s.put(r.clone(), LATE).unwrap();
-            }
-            s.put(c.clone(), LATE).unwrap();
-            assert!(s.get(&smaller.name).is_none());
-            assert_eq!(s.tombstone_count(), 2);
-        }
     }
 }
