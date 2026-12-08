@@ -713,6 +713,11 @@ pub fn render_metrics(m: &MetricsSnapshot) -> String {
                 r.agent_id_mismatches,
             ),
             (
+                "namespace_peer_identity_mismatches_total",
+                "Referred peers dropped because the key they proved was not the key claimed.",
+                r.peer_identity_mismatches,
+            ),
+            (
                 "namespace_equivocations_total",
                 "Equivocation proofs recorded.",
                 r.equivocations_found,

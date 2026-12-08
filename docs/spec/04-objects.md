@@ -104,6 +104,8 @@ Verification (`record.rs:269-282`) uses the public key inside the `did:` name; t
 
 Bounds on the record itself (count of endpoints, links, capabilities, size of `meta`, length of strings): none found in `spine-name/src/record.rs`, `store.rs`, `resolver.rs` or `uri.rs`. A record is therefore bounded only by the message limit and, for mesh announcements, by the mesh frame limit (4 MiB, `docs/NATIVE_OPERATIONS.md`, "Connection and TLS policy"). Whether the mesh announcement path adds a record-size check is Undetermined (searched `spine-agentic/src/naming_mesh.rs` handling of `NameAnnounce`, lines 938-955, and `spine-agentic/src/naming.rs` only by that call; `accept_announcement` itself was not read).
 
+> Update 2026-12-08: stale. `NameRecord::validate_size` bounds a record at 16 endpoints, 64 links, 64 capabilities, 64 `meta` entries and 1,024 bytes per string, and `NameRecord::validate` runs it before a record is accepted.
+
 > Resolved 2026-12-08: Yes, and the first sentence of this paragraph is stale: records are bounded. `NameRecord::validate_size` limits endpoints (`MAX_ENDPOINTS`, 16), links (`MAX_LINKS`, 64), capability terms including those on links (`MAX_CAPABILITIES`, 64), meta entries (`MAX_META_ENTRIES`, 64) and every string (`MAX_FIELD_BYTES`, 1024 bytes). The mesh announcement path calls it first: `NameService::accept_announcement_with_log` begins with `NameRecord::validate`, which runs `validate_size`, `validate_lifetime` and `validate_not_postdated`; `LocalResolver::publish`, the gateway and the daemon publish path call `validate` as well. Test: `an_oversized_record_is_rejected`. The announcement code now lives in `spine-mesh` (`naming.rs`, `naming_mesh.rs`), not `spine-agentic`. (`src/spine-name/src/record.rs` `NameRecord::validate_size`, `src/spine-mesh/src/naming.rs` `NameService::accept_announcement_with_log`.)
 
 Quota accounting detail. The store counts serialized bytes (`resources.rs:49-64`). `Blob.data` is a plain `Vec<u8>` with no byte-string attribute (`resources.rs:12-16`) and is stored with `serde_json`, which writes an array of decimal integers. Each data byte therefore occupies between 2 and 4 bytes of stored value. The quota check reads every stored value in the namespace on each insert (`resources.rs:55-60`). When this was written nothing deleted a stored resource; the store now has `delete` (section 4.4) and `delete_resource` reaches it from the wire.
@@ -153,6 +155,8 @@ Origin processing (`main.rs:608-629`, `resources.rs:69-96`):
 5. Return `ResourceChunk { hash, offset, total_bytes, content_type, data, complete }` where `data` is up to `max_bytes` bytes from `offset` and `complete` is true when the chunk reaches the end (`spine-protocol/src/resource.rs:9-18`).
 
 `ResourceChunk` is placed in `Response.result` with `serde_json::to_value` (`main.rs:616`), so `data` crosses the wire as a JSON array of integers inside the CBOR body, not as a CBOR byte string. This is read from the code; it was not measured.
+
+> Update 2026-12-08: stale. `ResourceChunk.data` is a CBOR byte string (`wirefmt::bytes`), not a JSON array of integers.
 
 ### 3.3 Client verification
 
@@ -445,6 +449,8 @@ Further defects and unsafe properties found while reading (not in the requested 
 - [x] **Orphaned blobs.** A failed name publication removes the blob it created (`main.rs` calls `ResourceStore::remove`); a blob a previous publication also uses is kept.
 - [x] **Unsigned `content_type`.** Resolved by the resource id (section 2.6): a different type is a different id, and every fetch path verifies it.
 - [ ] **No bounds on record fields** (section 2.5).
+
+> Update 2026-12-08: bounds exist (`NameRecord::validate_size`); see the note in section 2.5. Not ticked here: no vector covers a record at each bound.
 - [ ] **Unsigned link metadata** (section 2.3).
 - [ ] **Client dials publisher-chosen addresses over plaintext TCP** with no outbound policy (section 3.3).
 - [ ] **Resource bytes are not replicated.** The mesh carries records; a record's endpoints point at origins that must stay up (section 3.1).
