@@ -296,7 +296,8 @@ impl<T> Labelled<T> {
 
 impl Labelled<Vec<u8>> {
     /// The same bytes as text, keeping the label, if they are valid UTF-8; the
-    /// original value otherwise.
+    /// original value otherwise, as `String::from_utf8` hands back its bytes.
+    #[allow(clippy::result_large_err)]
     pub fn into_text(self) -> Result<Labelled<String>, Self> {
         match String::from_utf8(self.content) {
             Ok(text) => Ok(Labelled {
@@ -417,7 +418,7 @@ fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
