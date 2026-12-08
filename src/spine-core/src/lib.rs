@@ -84,6 +84,7 @@ pub async fn serve(config: SpineConfig) -> anyhow::Result<()> {
             "SPINE_SHUTDOWN_TIMEOUT",
             "SPINE_SEEDS",
             "SPINE_ADVERTISE",
+            "SPINE_CAPABILITY_ADMISSION_BITS",
         ] {
             command.env_remove(key);
         }

@@ -417,6 +417,54 @@ pub struct MeshNameResolver {
     /// Injected clock (Unix seconds), so record freshness is testable without
     /// waiting out real TTLs.
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
+    /// The capability admission requirement, shared with the service (spec 02,
+    /// section 11). Held here too so the blocking evaluation is made before the
+    /// service lock is taken.
+    admission: Option<Arc<spine_name::AdmissionPolicy>>,
+}
+
+/// Run the evaluation `record` needs, if any, on a blocking thread, and remember
+/// it in `policy`'s cache, so that the verdict taken later (under the service
+/// lock, on whatever thread) is a cache hit. `Err` only when the evaluation
+/// could not run: [`spine_name::AdmissionError::Busy`] (no permit within the
+/// bound; the record is refused rather than queued) or a failed hash. A stamp
+/// refused before hashing is left for the verdict to count. Never evaluates on
+/// an executor thread.
+pub async fn warm_admission(
+    policy: &Arc<spine_name::AdmissionPolicy>,
+    record: &NameRecord,
+    now: u64,
+) -> Result<(), spine_name::AdmissionError> {
+    if !policy.needs_evaluation(record, now) {
+        return Ok(());
+    }
+    let (policy, record) = (policy.clone(), record.clone());
+    tokio::task::spawn_blocking(move || policy.warm(&record, now))
+        .await
+        .unwrap_or_else(|e| {
+            Err(spine_name::AdmissionError::Hash(format!(
+                "verification task failed: {e}"
+            )))
+        })
+}
+
+/// [`spine_name::AdmissionPolicy::peek`] on a blocking thread.
+pub async fn peek_admission(
+    policy: &Arc<spine_name::AdmissionPolicy>,
+    record: &NameRecord,
+    now: u64,
+) -> Result<(), spine_name::AdmissionError> {
+    if !policy.needs_evaluation(record, now) {
+        return policy.peek(record, now);
+    }
+    let (policy, record) = (policy.clone(), record.clone());
+    tokio::task::spawn_blocking(move || policy.peek(&record, now))
+        .await
+        .unwrap_or_else(|e| {
+            Err(spine_name::AdmissionError::Hash(format!(
+                "verification task failed: {e}"
+            )))
+        })
 }
 
 impl std::fmt::Debug for MeshNameResolver {
@@ -455,7 +503,23 @@ impl MeshNameResolver {
                     .map(|d| d.as_secs())
                     .unwrap_or(0)
             }),
+            admission: None,
         }
+    }
+
+    /// Require a capability admission stamp of every record that advertises a
+    /// capability and is published here or announced to this node (spec 02,
+    /// section 11), and withhold from re-announcement a held record that would
+    /// not be admitted now. Share `policy` with the node's local resolver.
+    pub fn with_admission(mut self, policy: Arc<spine_name::AdmissionPolicy>) -> Self {
+        self.service.get_mut().set_admission(policy.clone());
+        self.admission = Some(policy);
+        self
+    }
+
+    /// What the admission policy has done, when one is set.
+    pub fn admission_counts(&self) -> Option<spine_name::AdmissionCounts> {
+        self.admission.as_ref().map(|policy| policy.counts())
     }
 
     /// Override the lookup timeout.
@@ -831,6 +895,15 @@ impl MeshNameResolver {
     /// and succeeds, which is what owner renewal and start-up rely on.
     pub async fn publish(&self, record: NameRecord) -> Result<ReplicationReport, NameMeshError> {
         let now = self.now();
+        // The admission cost is evaluated here, on a blocking thread and before
+        // the service lock; the verdict under the lock is then a cache hit.
+        if let Some(policy) = &self.admission {
+            if record.validate(now).is_ok() {
+                warm_admission(policy, &record, now)
+                    .await
+                    .map_err(spine_name::NameError::from)?;
+            }
+        }
         {
             let mut service = self.service.lock().await;
             let outcome = service.publish(record.clone(), now)?;
@@ -880,6 +953,13 @@ impl MeshNameResolver {
     /// start-up re-offers every persisted record this way.
     pub async fn publish_local(&self, record: NameRecord) -> Result<(), NameMeshError> {
         let now = self.now();
+        if let Some(policy) = &self.admission {
+            if record.validate(now).is_ok() {
+                warm_admission(policy, &record, now)
+                    .await
+                    .map_err(spine_name::NameError::from)?;
+            }
+        }
         self.service.lock().await.publish(record, now)?;
         Ok(())
     }
@@ -891,6 +971,15 @@ impl MeshNameResolver {
     /// the ones a stale table omits, and they are the ones that will be asked
     /// for the record.
     pub async fn replicate(&self, record: &NameRecord) -> ReplicationReport {
+        // A capability record this node would not admit now (its stamp has aged
+        // out, or the requirement was raised) is not announced onward: a node
+        // does not re-announce what it would refuse.
+        if let Some(policy) = &self.admission {
+            if let Err(refused) = peek_admission(policy, record, self.now()).await {
+                policy.count_refusal(&refused);
+                return ReplicationReport::default();
+            }
+        }
         let key = record.name.key();
         // The log travels with the record when the name has one, so a receiver
         // never has to ask for it. None, and no lookup, for a name without one.
@@ -1472,6 +1561,23 @@ impl MeshNameResolver {
                 // The announcement carries the name's succession log when it has
                 // one; it is bounded, checked and verified inside, and only for
                 // an announcement this node is responsible for.
+                // The stamp is evaluated on a blocking thread before the service
+                // lock is taken, so the verdict below is a cache hit. A record
+                // that cannot be evaluated now (no permit within the bound) is
+                // refused, not queued.
+                let to_warm = {
+                    let service = self.service.lock().await;
+                    service.admission_to_warm(&announced.record, now)
+                };
+                if let Some(policy) = to_warm {
+                    if warm_admission(&policy, &announced.record, now)
+                        .await
+                        .is_err()
+                    {
+                        self.metrics.lock().await.announcements_rejected += 1;
+                        return true;
+                    }
+                }
                 let outcome = self.service.lock().await.accept_announcement_with_log(
                     announced.record.clone(),
                     announced.log.clone(),
@@ -2021,6 +2127,20 @@ mod tests {
 
     impl Harness {
         fn new(count: u8) -> Self {
+            Self::build(count, None)
+        }
+
+        /// A harness whose node `index` requires a capability admission stamp
+        /// under `policy`.
+        fn with_admission(
+            count: u8,
+            index: usize,
+            policy: Arc<spine_name::AdmissionPolicy>,
+        ) -> Self {
+            Self::build(count, Some((index, policy)))
+        }
+
+        fn build(count: u8, admitting: Option<(usize, Arc<spine_name::AdmissionPolicy>)>) -> Self {
             let board = Arc::new(Switchboard::default());
             let mut nodes = Vec::new();
             let mut identities = Vec::new();
@@ -2032,9 +2152,13 @@ mod tests {
                 let transport = Arc::new(SwitchTransport {
                     board: board.clone(),
                 });
-                nodes.push(Arc::new(
-                    MeshNameResolver::new(mesh, transport).with_clock(|| NOW),
-                ));
+                let mut node = MeshNameResolver::new(mesh, transport).with_clock(|| NOW);
+                if let Some((index, policy)) = &admitting {
+                    if *index == usize::from(i) {
+                        node = node.with_admission(policy.clone());
+                    }
+                }
+                nodes.push(Arc::new(node));
             }
             Self {
                 board,
@@ -2078,6 +2202,119 @@ mod tests {
         fn listen(&self, i: usize, endpoint: &str) {
             self.board.listen(endpoint, *self.nodes[i].node.agent_id());
         }
+    }
+
+    /// The one admission stamp these tests share: key seed 1, the epoch of
+    /// `NOW`, at least 1 bit, mined once (about two Argon2id evaluations at the
+    /// real parameters).
+    fn stamp_of_seed_1() -> spine_name::AdmissionStamp {
+        static STAMP: std::sync::OnceLock<spine_name::AdmissionStamp> = std::sync::OnceLock::new();
+        *STAMP.get_or_init(|| {
+            let key = SigningKey::from_bytes(&[1; 32]).verifying_key().to_bytes();
+            spine_name::AdmissionStamp::mine(&key, spine_name::admission::epoch_of(NOW), 1, 1 << 8)
+                .expect("a 1-bit stamp within 256 attempts")
+        })
+    }
+
+    /// A capability record of seed 1 at `seq`, carrying that stamp.
+    fn stamped_record(seq: u64) -> NameRecord {
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let mut rec = NameRecord::new(SpineUri::did(key.verifying_key().to_bytes()), seq, NOW)
+            .unwrap()
+            .with_ttl(3600)
+            .with_endpoint(Endpoint::new("tcp", "10.0.0.1:9440"))
+            .with_capability("web.search");
+        rec = stamp_of_seed_1().attach(rec);
+        rec.sign(&key).unwrap();
+        rec
+    }
+
+    /// A node that requires a stamp does not store, count as accepted, or
+    /// announce onward a capability record that has none; the refusal is
+    /// counted; a record with a valid stamp is stored; and its renewal, the same
+    /// key, epoch and nonce, is answered from the verification cache.
+    #[tokio::test]
+    async fn a_node_that_requires_a_stamp_refuses_a_capability_announcement_without_one() {
+        let policy = Arc::new(spine_name::AdmissionPolicy::new(1).unwrap());
+        let h = Harness::with_admission(3, 1, policy.clone());
+        h.introduce(1, 2).await;
+
+        let bare = record(1, &["web.search"]);
+        let envelope = h.nodes[0].node.announce_name(bare.clone()).unwrap();
+        assert!(h.nodes[1].handle_envelope(&envelope, NOW).await);
+        assert_eq!(h.nodes[1].record_count().await, 0, "not stored");
+        assert_eq!(h.nodes[1].metrics().await.announcements_rejected, 1);
+        assert_eq!(h.nodes[1].metrics().await.announcements_accepted, 0);
+        let counts = policy.counts();
+        assert_eq!(counts.refused[0], 1, "counted as missing: {counts:?}");
+        assert_eq!(counts.evaluations, 0, "a missing stamp costs no evaluation");
+
+        // Not announced onward either: replicating it sends nothing and walks
+        // nothing.
+        let report = h.nodes[1].replicate(&bare).await;
+        assert_eq!((report.sent, report.capability_sent), (0, 0));
+        assert!(h.board.is_empty(), "nothing was queued for any peer");
+
+        // A record that advertises no capability is never asked for a stamp.
+        let plain = record(2, &[]);
+        let envelope = h.nodes[0].node.announce_name(plain).unwrap();
+        assert!(h.nodes[1].handle_envelope(&envelope, NOW).await);
+        assert_eq!(h.nodes[1].record_count().await, 1);
+
+        // With a valid stamp it is stored, after exactly one evaluation.
+        let stamped = stamped_record(1);
+        let envelope = h.nodes[0].node.announce_name(stamped.clone()).unwrap();
+        assert!(h.nodes[1].handle_envelope(&envelope, NOW).await);
+        assert_eq!(h.nodes[1].record_count().await, 2);
+        let held = h.nodes[1].service.lock().await.held(&stamped.name).cloned();
+        assert_eq!(held, Some(stamped));
+        let counts = policy.counts();
+        assert_eq!((counts.verified, counts.evaluations), (1, 1), "{counts:?}");
+
+        // The renewal needs no second evaluation.
+        let renewal = stamped_record(2);
+        let envelope = h.nodes[0].node.announce_name(renewal.clone()).unwrap();
+        assert!(h.nodes[1].handle_envelope(&envelope, NOW).await);
+        let held = h.nodes[1].service.lock().await.held(&renewal.name).cloned();
+        assert_eq!(held, Some(renewal));
+        let counts = policy.counts();
+        assert_eq!(counts.evaluations, 1, "answered from the cache: {counts:?}");
+        assert!(counts.cache_hits >= 1, "{counts:?}");
+        assert_eq!(counts.verified, 2);
+        assert_eq!(h.nodes[1].admission_counts(), Some(counts));
+    }
+
+    /// The node's own publication of a capability record is held to the same
+    /// requirement: refused without a stamp, before anything is stored or sent.
+    #[tokio::test]
+    async fn a_node_that_requires_a_stamp_will_not_publish_a_capability_record_without_one() {
+        let policy = Arc::new(spine_name::AdmissionPolicy::new(1).unwrap());
+        let h = Harness::with_admission(2, 0, policy.clone());
+        h.introduce(0, 1).await;
+
+        let refused = h.nodes[0].publish(record(1, &["web.search"])).await;
+        assert!(
+            matches!(
+                refused,
+                Err(NameMeshError::Name(spine_name::NameError::Admission(
+                    spine_name::AdmissionError::Missing
+                )))
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(h.nodes[0].record_count().await, 0);
+        assert!(h.board.is_empty());
+        assert!(h.nodes[0]
+            .publish_local(record(1, &["web.search"]))
+            .await
+            .is_err());
+        // With the requirement off, nothing changes: the same record is held.
+        let plain = Harness::new(1);
+        plain.nodes[0]
+            .publish_local(record(1, &["web.search"]))
+            .await
+            .unwrap();
+        assert_eq!(plain.nodes[0].record_count().await, 1);
     }
 
     /// A publisher whose own store is full, and refuses the record because it is

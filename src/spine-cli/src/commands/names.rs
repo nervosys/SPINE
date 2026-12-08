@@ -41,6 +41,14 @@ pub enum NameAction {
         /// (which must already exist) and the record carries the log's head claim.
         #[arg(long)]
         log: Option<PathBuf>,
+        /// Mine a capability admission stamp of this many leading zero bits into
+        /// the record before it is signed, for a node that requires one
+        /// (`namespace.capability_admission_bits`; `docs/spec/02-names.md`,
+        /// section 11). 0, the default, adds none. Only a record that advertises
+        /// a capability is stamped. Mining takes about 2^N Argon2id evaluations
+        /// of 19 MiB each, bounded at 2^(N+4); the stamp is good for the day.
+        #[arg(long, default_value_t = 0)]
+        admission_bits: u8,
     },
     /// Rotate a name's key: append a signed `rotate` entry to its succession log.
     ///
@@ -133,6 +141,14 @@ pub enum NameAction {
         /// Succession log of a rotated name: sign as its current key.
         #[arg(long)]
         log: Option<PathBuf>,
+        /// Mine a capability admission stamp of this many leading zero bits into
+        /// the record before it is signed, for a node that requires one
+        /// (`namespace.capability_admission_bits`; `docs/spec/02-names.md`,
+        /// section 11). 0, the default, adds none. Only a record that advertises
+        /// a capability is stamped. Mining takes about 2^N Argon2id evaluations
+        /// of 19 MiB each, bounded at 2^(N+4); the stamp is good for the day.
+        #[arg(long, default_value_t = 0)]
+        admission_bits: u8,
     },
     Upload {
         record: PathBuf,
@@ -287,6 +303,7 @@ pub async fn run(addr: String, action: NameAction) -> Result<()> {
         content_type,
         ttl,
         log,
+        admission_bits,
     } = action
     {
         ensure!(
@@ -319,6 +336,14 @@ pub async fn run(addr: String, action: NameAction) -> Result<()> {
         if let Some(resource) = resource {
             record =
                 record.with_content_hash(resource_id(&content_type, &std::fs::read(resource)?)?);
+        }
+        if admission_bits > 0 {
+            // The stamp is in the signed `meta`, so it goes in before signing.
+            eprintln!(
+                "mining an admission stamp of {admission_bits} bits (about 2^{admission_bits} attempts)..."
+            );
+            record = spine_agent::admission::mine_admission_stamp(record, now()?, admission_bits)
+                .await?;
         }
         match &logged {
             Some((_, state)) => record.sign_current(&signing, state)?,
@@ -479,6 +504,7 @@ pub async fn run(addr: String, action: NameAction) -> Result<()> {
             output,
             ttl,
             log,
+            admission_bits,
         } => {
             ensure!(
                 ttl > 0 && ttl <= MAX_RECORD_TTL_SECS && !output.exists(),
@@ -490,6 +516,25 @@ pub async fn run(addr: String, action: NameAction) -> Result<()> {
             let renewed = match &logged {
                 Some((_, state)) => current.renewed_current(&signing, state, now()?, ttl)?,
                 None => current.renewed(&signing, now()?, ttl)?,
+            };
+            // A stamp the record carries is kept while it is current and strong
+            // enough; otherwise one is mined and the record signed again.
+            let renewed = if admission_bits > 0 {
+                let mut stamped = spine_agent::admission::mine_admission_stamp(
+                    renewed.clone(),
+                    now()?,
+                    admission_bits,
+                )
+                .await?;
+                if stamped != renewed {
+                    match &logged {
+                        Some((_, state)) => stamped.sign_current(&signing, state)?,
+                        None => stamped.sign(&signing)?,
+                    }
+                }
+                stamped
+            } else {
+                renewed
             };
             // Save before publishing so a network failure cannot lose the new
             // sequence. The saved record can be re-published idempotently.

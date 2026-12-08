@@ -248,6 +248,10 @@ struct BrowserState {
     /// The authority carrier: the mode, and in mode `audit` the gate, the node
     /// key and the counters.
     authority: Arc<AuthorityNode>,
+    /// The capability admission requirement (`namespace.capability_admission_bits`),
+    /// shared by the local resolver, the mesh service and the renewal task.
+    /// `None` when it is 0: no stamp is looked at.
+    admission: Option<Arc<spine_name::AdmissionPolicy>>,
 }
 
 impl KnowledgeEntry {
@@ -556,6 +560,30 @@ async fn publication_report(
         "replication_acknowledged": 0, "durable": false,
         "retry": "mesh maintenance reoffers live records; remote persistence is not acknowledged"
     })
+}
+
+/// The capability admission cost of a record about to be published here
+/// (spec 02, section 11). Run before anything is stored: the evaluation the
+/// record's stamp needs is made on a blocking thread, behind the policy's
+/// permits, and remembered, so the verdict `LocalResolver::publish` takes next is
+/// a cache hit. A refusal is the same `record_rejected` a record refused by
+/// policy gets, its message beginning `capability admission:`; the wire code
+/// table is unchanged. With no requirement set this does nothing.
+async fn admit_publication(
+    state: &BrowserState,
+    record: &spine_name::NameRecord,
+) -> Result<(), WireError> {
+    let Some(policy) = &state.admission else {
+        return Ok(());
+    };
+    let now = unix_now();
+    if record.validate(now).is_err() {
+        // Not worth an evaluation; the publication says why it is refused.
+        return Ok(());
+    }
+    spine_mesh::naming_mesh::warm_admission(policy, record, now)
+        .await
+        .map_err(|e| fail(ERR_RECORD_REJECTED, format!("record rejected: {e}")))
 }
 
 /// Resolve one name, honouring a caller-supplied content-hash validator.
@@ -919,6 +947,15 @@ async fn handle_command(
             data,
         } => {
             type Published = (spine_name::NameRecord, Option<spine_name::SuccessionLog>);
+            // The admission cost, before the bytes are stored (the closure
+            // below is synchronous). A record that does not parse is left for
+            // the closure to refuse.
+            if state.admission.is_some() {
+                if let Ok(parsed) = serde_json::from_value::<spine_name::NameRecord>(record.clone())
+                {
+                    admit_publication(state, &parsed).await?;
+                }
+            }
             let result = (|| -> Result<Published, WireError> {
                 // As in `PublishName`: the succession log may ride beside the
                 // record's fields.
@@ -1095,6 +1132,7 @@ async fn handle_command(
                     if record.is_expired(unix_now()) {
                         return Err(fail(ERR_RECORD_EXPIRED, "record is expired".into()));
                     }
+                    admit_publication(state, &record).await?;
                     let published = match log.clone() {
                         Some(log) => state.names.publish_with_log(record.clone(), log),
                         None => state.names.publish(record.clone()),
@@ -1790,6 +1828,11 @@ async fn metrics_snapshot(state: &Arc<BrowserState>) -> spine_core::operations::
             evictions: cache.evictions,
         },
         activity: state.namespace_counters.snapshot(),
+        admission: state
+            .admission
+            .as_ref()
+            .map(|policy| policy.counts())
+            .unwrap_or_default(),
         authority: state.authority.counts(),
         mesh,
     }
@@ -1934,6 +1977,23 @@ async fn main() -> Result<()> {
             )))
         };
     let namespace_counters = Arc::new(namespace::NamespaceCounters::default());
+    // The optional admission cost for a capability record (spec 02, section
+    // 11). Off by default; when on, every path that accepts a capability record
+    // shares this one policy and its verification cache.
+    let admission: Option<Arc<spine_name::AdmissionPolicy>> = match config
+        .namespace
+        .capability_admission_bits
+    {
+        0 => None,
+        bits => {
+            info!(
+                    "capability admission is required: a record that advertises a capability needs a \
+                     proof-of-work stamp of at least {bits} leading zero bits for its publisher's key \
+                     and the current day, or it is refused (namespace.capability_admission_bits)"
+                );
+            Some(Arc::new(spine_name::AdmissionPolicy::new(bits)?))
+        }
+    };
     let mesh_names = if config.namespace.enabled {
         match namespace::join_with_application(
             &config.namespace,
@@ -1941,6 +2001,7 @@ async fn main() -> Result<()> {
             application,
             mesh_log_store,
             namespace_counters.clone(),
+            admission.clone(),
         )
         .await
         {
@@ -1954,10 +2015,11 @@ async fn main() -> Result<()> {
         None
     };
 
-    let names = Arc::new(spine_name::LocalResolver::persistent(
-        unix_now,
-        name_backend.clone(),
-    )?);
+    let mut local_names = spine_name::LocalResolver::persistent(unix_now, name_backend.clone())?;
+    if let Some(policy) = &admission {
+        local_names = local_names.with_admission(policy.clone());
+    }
+    let names = Arc::new(local_names);
     if let Some(mesh) = &mesh_names {
         for record in names.published_records()? {
             if !record.is_expired(unix_now()) {
@@ -1970,7 +2032,20 @@ async fn main() -> Result<()> {
                 if let Some(log) = log {
                     mesh.offer_log(log).await?;
                 }
-                mesh.publish_local(record).await?;
+                // A record already held from before the requirement was set, or
+                // from an earlier day, may carry no current stamp: it stays in
+                // the local store but is not offered to the mesh, and owner
+                // renewal makes it a stamp when it next renews. Anything else
+                // that fails is fatal, as before.
+                match mesh.publish_local(record).await {
+                    Ok(()) => {}
+                    Err(spine_mesh::naming_mesh::NameMeshError::Name(
+                        spine_name::NameError::Admission(refused),
+                    )) => {
+                        warn!("a held capability record is not offered to the mesh: {refused}");
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
     }
@@ -1979,6 +2054,7 @@ async fn main() -> Result<()> {
         mesh_names.clone(),
         &config.namespace,
         namespace_counters.clone(),
+        admission.clone(),
     )?;
     let authority = Arc::new(build_authority(&config, &name_backend)?);
     info!("{}", authority.startup_summary());
@@ -2040,6 +2116,7 @@ async fn main() -> Result<()> {
         mesh_names,
         namespace_counters,
         authority,
+        admission,
     });
 
     state.load_sessions().context("load retained sessions")?;
@@ -3477,6 +3554,7 @@ mod tests {
             mesh_names: None,
             namespace_counters: Arc::new(namespace::NamespaceCounters::default()),
             authority,
+            admission: None,
         })
     }
 

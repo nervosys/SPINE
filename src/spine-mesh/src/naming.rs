@@ -916,6 +916,9 @@ pub struct NameService {
     /// Where the log book is kept across restarts, if anywhere (the replica
     /// records are never stored).
     log_store: Option<Arc<dyn LogBookStore>>,
+    /// The capability admission requirement, if the operator set one (spec 02,
+    /// section 11). `None`: no stamp is looked at, as before it existed.
+    admission: Option<Arc<spine_name::AdmissionPolicy>>,
 }
 
 impl NameService {
@@ -934,7 +937,61 @@ impl NameService {
             succession: SuccessionStats::default(),
             wants: LogWants::default(),
             log_store: None,
+            admission: None,
         }
+    }
+
+    /// Require a capability admission stamp of every record that advertises a
+    /// capability, whether published here ([`NameService::publish`]) or
+    /// announced by someone else ([`NameService::accept_announcement`]). Share
+    /// the policy with the node's other record paths so its verification cache
+    /// and counters are one.
+    pub fn set_admission(&mut self, policy: Arc<spine_name::AdmissionPolicy>) {
+        self.admission = Some(policy);
+    }
+
+    /// The admission policy, when this announcement would be judged by it: a
+    /// requirement is set, the record advertises a capability, passes the cheap
+    /// size and time checks and is one this node is responsible for. The
+    /// caller (the mesh resolver) then runs `AdmissionPolicy::warm` on a
+    /// blocking thread *before* taking the service lock, so the evaluation is
+    /// not made on an async executor thread or under the lock.
+    pub fn admission_to_warm(
+        &self,
+        record: &NameRecord,
+        now: u64,
+    ) -> Option<Arc<spine_name::AdmissionPolicy>> {
+        let policy = self.admission.as_ref().filter(|p| p.required_bits() > 0)?;
+        if record.capabilities.is_empty() || record.validate(now).is_err() {
+            return None;
+        }
+        let responsible = self.is_responsible_for(&record.name.key())
+            || capability_placement_keys(record)
+                .iter()
+                .any(|k| self.is_responsible_for(k));
+        responsible.then(|| policy.clone())
+    }
+
+    /// The admission cost, judged after the cheap checks: a record the store
+    /// would refuse (it does not verify against the name's log) or would not
+    /// replace (an equal or newer one is held) is left to the store, so it
+    /// costs no evaluation.
+    fn admit(&self, record: &NameRecord, now: u64) -> Result<(), spine_name::NameError> {
+        let Some(policy) = &self.admission else {
+            return Ok(());
+        };
+        if self.store.logs().authorise(record).is_err() {
+            return Ok(());
+        }
+        if self
+            .store
+            .get(&record.name)
+            .is_some_and(|held| !record.supersedes(held))
+        {
+            return Ok(());
+        }
+        policy.check(record, now)?;
+        Ok(())
     }
 
     /// A service whose store holds at most `capacity` records, for tests that
@@ -979,6 +1036,7 @@ impl NameService {
         // `published_at` are checked here so a record a peer would refuse is
         // never stored or replicated.
         record.validate(now)?;
+        self.admit(&record, now)?;
         match self.store.put(record, now)? {
             spine_name::PutOutcome::Rejected => Err(spine_name::NameError::Capacity),
             outcome => Ok(outcome),
@@ -1051,6 +1109,9 @@ impl NameService {
             );
         }
         let key = record.name.public_key().copied();
+        // The admission cost: after the cheap checks above and the log is held,
+        // before anything is stored or can be re-announced.
+        self.admit(&record, now)?;
         let outcome = self.store.put(record, now);
         Self::count_refusal(&mut self.succession, &outcome);
         // The record is held, so its log is: nothing is wanted for the name.
@@ -2871,6 +2932,60 @@ mod tests {
             "a node must be able to serve what it publishes, wherever it sits"
         );
         assert_eq!(service.record_count(), 1);
+    }
+
+    /// The admission cost at the service: a capability record without a valid
+    /// stamp is neither stored nor re-announced whether it is announced to the
+    /// node or published by it; a record with no capability is never asked for
+    /// one; with no requirement set a stamp is not looked at.
+    #[test]
+    fn the_admission_cost_gates_what_the_service_stores() {
+        use spine_name::{AdmissionError, AdmissionPolicy, AdmissionStamp, NameError};
+        let policy = Arc::new(AdmissionPolicy::new(1).unwrap());
+        let mut service = NameService::new(NameKey::of(b"admitting"));
+        service.set_admission(policy.clone());
+
+        let bare = record(1, 1, 1_000, &["web.search"]);
+        assert_eq!(
+            service.accept_announcement(bare.clone(), 1_000),
+            Err(NameError::Admission(AdmissionError::Missing))
+        );
+        assert_eq!(
+            service.publish(bare.clone(), 1_000),
+            Err(NameError::Admission(AdmissionError::Missing))
+        );
+        assert_eq!(service.record_count(), 0);
+
+        // A malformed stamp is refused before any evaluation.
+        let key = SigningKey::from_bytes(&[1; 32]);
+        let mut junk = record(1, 1, 1_000, &["web.search"]).with_meta("spine.pow", "v1:0:ZZ");
+        junk.sign(&key).unwrap();
+        assert!(matches!(
+            service.accept_announcement(junk, 1_000),
+            Err(NameError::Admission(AdmissionError::Malformed(_)))
+        ));
+        assert_eq!(policy.counts().evaluations, 0);
+
+        // No capability, no stamp asked for.
+        service
+            .accept_announcement(record(2, 1, 1_000, &[]), 1_000)
+            .unwrap();
+        assert_eq!(service.record_count(), 1);
+
+        // Mined for this key and epoch 0 (the epoch of `now` = 1_000): stored.
+        let own = key.verifying_key().to_bytes();
+        let mine = AdmissionStamp::mine(&own, 0, 1, 1 << 8).unwrap();
+        let mut stamped = mine.attach(record(1, 2, 1_000, &["web.search"]));
+        stamped.sign(&key).unwrap();
+        assert!(service.accept_announcement(stamped.clone(), 1_000).is_ok());
+        assert_eq!(service.held(&stamped.name), Some(&stamped));
+
+        // A service with no requirement looks at no stamp.
+        let mut open = NameService::new(NameKey::of(b"open"));
+        assert_eq!(
+            open.accept_announcement(bare, 1_000).unwrap(),
+            spine_name::PutOutcome::Inserted
+        );
     }
 
     /// A node's own publication is refused, with the capacity error, when its

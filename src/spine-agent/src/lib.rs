@@ -12,6 +12,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tracing::instrument;
+pub mod admission;
 pub mod authority;
 pub mod budget;
 pub mod names;

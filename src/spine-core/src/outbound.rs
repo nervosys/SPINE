@@ -855,6 +855,7 @@ mod tests {
             records_held: 0,
             cache: crate::operations::CacheCounts::default(),
             activity: crate::operations::NamespaceCounts::default(),
+            admission: spine_name::AdmissionCounts::default(),
             authority: crate::operations::AuthorityCounts::default(),
             mesh: None,
         });

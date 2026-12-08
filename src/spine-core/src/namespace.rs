@@ -41,7 +41,7 @@ use spine_mesh::logbook_store::{LogBookRows, LogBookStore, LogStoreError};
 use spine_mesh::mesh::{MeshConfig, MeshNode};
 use spine_mesh::mesh_tcp::{serve_node_with, EncryptionConfig, Security, TcpNameTransport};
 use spine_mesh::naming_mesh::{BootstrapReport, MaintenancePolicy, MeshNameResolver};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use zeroize::Zeroizing;
 
 use crate::config::NamespaceConfig;
@@ -224,6 +224,7 @@ pub async fn join_with_application(
     application: Option<Arc<dyn spine_mesh::naming_mesh::MeshApplication>>,
     log_store: Option<Arc<dyn LogBookStore>>,
     counters: Arc<NamespaceCounters>,
+    admission: Option<Arc<spine_name::AdmissionPolicy>>,
 ) -> Result<Arc<MeshNameResolver>> {
     // Held as a `SigningKey`, which wipes itself on drop, not as a bare seed
     // kept alive across the awaits below. `from_seed` takes the seed by value,
@@ -250,6 +251,11 @@ pub async fn join_with_application(
         resolver = resolver
             .with_log_store(log_store)
             .map_err(|e| anyhow::anyhow!("namespace succession log book: {e}"))?;
+    }
+    // The capability admission cost (spec 02, section 11), on before the
+    // listener starts so no announcement is accepted without it.
+    if let Some(policy) = admission {
+        resolver = resolver.with_admission(policy);
     }
     let resolver = Arc::new(resolver);
 
@@ -480,16 +486,57 @@ pub fn owned_renewals(
     Ok(plan.renewed)
 }
 
+/// Renewed capability records of a node that requires an admission stamp carry
+/// a current one: the stamp of the record being renewed is kept while it is
+/// current and strong enough, else a new one is mined (on a blocking thread,
+/// bounded by `default_max_attempts`) and the record is signed again. A record
+/// whose stamp cannot be made is dropped from the batch with an error logged,
+/// since peers would refuse it. See `spine_name::ensure_stamp`.
+async fn stamp_renewed(
+    names: &Arc<spine_name::LocalResolver>,
+    signing: &ed25519_dalek::SigningKey,
+    policy: &spine_name::AdmissionPolicy,
+    record: spine_name::NameRecord,
+    now: u64,
+) -> Result<spine_name::NameRecord> {
+    if record.capabilities.is_empty() {
+        return Ok(record);
+    }
+    let bits = policy.required_bits();
+    let (names, signing) = (names.clone(), signing.clone());
+    tokio::task::spawn_blocking(move || -> Result<spine_name::NameRecord> {
+        let mut record = record;
+        if !spine_name::admission::ensure_stamp(&mut record, now, bits)? {
+            return Ok(record);
+        }
+        // The stamp is signed, so the record is signed again, as it was: a
+        // rotated name's record by the current key with its head claim.
+        let state = record
+            .name
+            .public_key()
+            .and_then(|key| names.succession_state(key))
+            .filter(|state| state.index() > 0);
+        match &state {
+            Some(state) => record.sign_current(&signing, state)?,
+            None => record.sign(&signing)?,
+        }
+        Ok(record)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("stamp task failed: {e}"))?
+}
+
 /// One pass of owner renewal: plan, persist what was renewed (up to `budget`
 /// records), publish it to the mesh when there is one. Every outcome is logged
 /// and counted in `counters`.
 async fn renew_pass(
-    names: &spine_name::LocalResolver,
+    names: &Arc<spine_name::LocalResolver>,
     mesh: Option<&MeshNameResolver>,
     signing: &ed25519_dalek::SigningKey,
     window: u64,
     budget: usize,
     counters: &NamespaceCounters,
+    admission: Option<&Arc<spine_name::AdmissionPolicy>>,
 ) {
     match plan_owned_renewals(names, signing, names.now(), window) {
         Ok(plan) => {
@@ -503,6 +550,19 @@ async fn renew_pass(
                 warn!(error = %rotated_error(name), "owner renewal skipped a rotated name");
             }
             for record in plan.renewed.into_iter().take(budget) {
+                let record = match admission {
+                    Some(policy) if policy.required_bits() > 0 => {
+                        match stamp_renewed(names, signing, policy, record, names.now()).await {
+                            Ok(record) => record,
+                            Err(error) => {
+                                counters.renewals_failed.fetch_add(1, Ordering::Relaxed);
+                                error!(%error, "owner renewal could not make an admission stamp; not publishing a record peers would refuse");
+                                continue;
+                            }
+                        }
+                    }
+                    _ => record,
+                };
                 if let Err(error) = names.publish(record.clone()) {
                     counters.renewals_failed.fetch_add(1, Ordering::Relaxed);
                     warn!(%error, "owner renewal could not be persisted");
@@ -540,6 +600,7 @@ pub fn spawn_owner_renewal(
     mesh: Option<Arc<MeshNameResolver>>,
     cfg: &NamespaceConfig,
     counters: Arc<NamespaceCounters>,
+    admission: Option<Arc<spine_name::AdmissionPolicy>>,
 ) -> Result<()> {
     if !cfg.renew_owned_records {
         return Ok(());
@@ -553,7 +614,16 @@ pub fn spawn_owner_renewal(
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             ticker.tick().await;
-            renew_pass(&names, mesh.as_deref(), &signing, window, budget, &counters).await;
+            renew_pass(
+                &names,
+                mesh.as_deref(),
+                &signing,
+                window,
+                budget,
+                &counters,
+                admission.as_ref(),
+            )
+            .await;
         }
     });
     Ok(())
@@ -830,11 +900,13 @@ mod tests {
         let current = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
         let next = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
         let other = ed25519_dalek::SigningKey::from_bytes(&[4; 32]);
-        let names = spine_name::LocalResolver::persistent(
-            || 200,
-            Arc::new(spine_storage::InMemoryBackend::new()),
-        )
-        .unwrap();
+        let names = Arc::new(
+            spine_name::LocalResolver::persistent(
+                || 200,
+                Arc::new(spine_storage::InMemoryBackend::new()),
+            )
+            .unwrap(),
+        );
         let counters = NamespaceCounters::default();
 
         // A name of the node key that is due: renewed, with no mesh to tell.
@@ -843,7 +915,7 @@ mod tests {
             .with_ttl(50);
         mine.sign(&other).unwrap();
         names.publish(mine).unwrap();
-        renew_pass(&names, None, &other, 25, 8, &counters).await;
+        renew_pass(&names, None, &other, 25, 8, &counters, None).await;
         let snapshot = counters.snapshot();
         assert_eq!(
             (snapshot.renewals_renewed, snapshot.renewals_failed),
@@ -881,7 +953,7 @@ mod tests {
                 .with_ttl(50);
         fresh.sign_current(&current, &state).unwrap();
         names.publish(fresh).unwrap();
-        renew_pass(&names, None, &inception, 25, 8, &counters).await;
+        renew_pass(&names, None, &inception, 25, 8, &counters, None).await;
         let snapshot = counters.snapshot();
         assert_eq!(snapshot.renewals_skipped_rotated, 1);
         assert_eq!(snapshot.renewals_renewed, 1, "nothing was signed");

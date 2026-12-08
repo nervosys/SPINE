@@ -219,6 +219,8 @@ pub struct MetricsSnapshot {
     pub records_held: usize,
     pub cache: CacheCounts,
     pub activity: NamespaceCounts,
+    /// Capability admission verdicts (all zero when the node asks no cost).
+    pub admission: spine_name::AdmissionCounts,
     pub authority: AuthorityCounts,
     pub mesh: Option<MeshSnapshot>,
 }
@@ -577,6 +579,36 @@ pub fn render_metrics(m: &MetricsSnapshot) -> String {
             ("skipped_rotated", m.activity.renewals_skipped_rotated),
         ],
     );
+    counter(
+        out,
+        "capability_admission_verified_total",
+        "Capability records whose admission stamp met this node's requirement.",
+        m.admission.verified,
+    );
+    let refused: Vec<(&str, u64)> = spine_name::admission::REFUSAL_REASONS
+        .iter()
+        .copied()
+        .zip(m.admission.refused)
+        .collect();
+    counter_family(
+        out,
+        "capability_admission_refused_total",
+        "Capability records refused for want of an admission stamp, by reason: missing, malformed, epoch, insufficient_work, busy (no verification permit) or error.",
+        "reason",
+        &refused,
+    );
+    counter(
+        out,
+        "capability_admission_evaluations_total",
+        "Argon2id evaluations run to check admission stamps (about 19 MiB each).",
+        m.admission.evaluations,
+    );
+    counter(
+        out,
+        "capability_admission_cache_hits_total",
+        "Admission stamps answered from the verification cache without an evaluation.",
+        m.admission.cache_hits,
+    );
     render_authority(out, &m.authority);
     gauge(
         out,
@@ -804,6 +836,7 @@ mod tests {
                 seeds_reached: 1,
                 seeds_failed: 4,
             },
+            admission: spine_name::AdmissionCounts::default(),
             authority: AuthorityCounts {
                 enforcing: false,
                 required_refused: 11,

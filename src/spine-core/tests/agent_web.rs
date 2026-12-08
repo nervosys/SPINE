@@ -4396,3 +4396,65 @@ async fn a_node_whose_peer_is_killed_keeps_its_cache_and_answers_unknown_names()
     .await
     .expect("node loss acceptance deadline exceeded");
 }
+
+// ---- capability admission cost (spec 02, section 11) ----
+
+/// A node whose configuration asks for an admission stamp refuses a record that
+/// advertises a capability without one, with the code a record refused by policy
+/// gets and a message that says why; takes the same record once it carries a
+/// stamp, and answers `find_providers` with it; and never asks a record with no
+/// capability for a stamp. The stamp is mined at one bit, so the test costs a
+/// few Argon2id evaluations in this debug build and a few in the daemon's.
+#[tokio::test]
+async fn a_node_that_asks_for_a_capability_admission_stamp_refuses_a_record_without_one() {
+    let _isolated = PROCESS_TEST.lock().await;
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, mesh) = (origin_port(), port());
+        let config = format!(
+            "[server]\nhost = \"127.0.0.1\"\nport = {origin}\nmetrics_port = {}\n\
+             [namespace]\nenabled = true\nport = {mesh}\nseeds = []\nmaintain_secs = 1\n\
+             capability_admission_bits = 1\n",
+            port()
+        );
+        std::fs::write(dir.path().join("spine.toml"), config).unwrap();
+        let mut node = launch(dir.path());
+        let mut client = connect(&mut node, dir.path(), origin).await;
+
+        let key = SigningKey::from_bytes(&[61; 32]);
+        let now = unix_now();
+        let build = |stamped: bool| {
+            let mut record = NameRecord::new(SpineUri::did(key.verifying_key().to_bytes()), 1, now)
+                .unwrap()
+                .with_endpoint(Endpoint::new("tcp", "127.0.0.1:9"))
+                .with_capability("test.admission");
+            if stamped {
+                record = spine_agent::admission::with_admission_stamp(record, now, 1).unwrap();
+            }
+            record.sign(&key).unwrap();
+            serde_json::to_value(&record).unwrap()
+        };
+
+        let refused = client.publish_name(build(false)).await.unwrap_err();
+        let (code, message) = refusal(&refused);
+        assert_eq!(code, "record_rejected");
+        assert!(message.contains("capability admission"), "{message}");
+
+        client.publish_name(build(true)).await.unwrap();
+        let providers = client.find_providers("test.admission", None).await.unwrap();
+        assert_eq!(providers["count"].as_u64(), Some(1), "{providers}");
+
+        // No capability, no stamp asked for.
+        let other = SigningKey::from_bytes(&[62; 32]);
+        let mut plain = NameRecord::new(SpineUri::did(other.verifying_key().to_bytes()), 1, now)
+            .unwrap()
+            .with_endpoint(Endpoint::new("tcp", "127.0.0.1:9"));
+        plain.sign(&other).unwrap();
+        client
+            .publish_name(serde_json::to_value(&plain).unwrap())
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("capability admission acceptance deadline exceeded");
+}

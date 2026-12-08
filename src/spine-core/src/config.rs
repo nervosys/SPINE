@@ -355,6 +355,17 @@ pub struct NamespaceConfig {
     /// stopped, so a store larger than the batch is covered across several
     /// ticks rather than having its tail starved.
     pub maintain_batch: usize,
+    /// The admission cost this node asks for a capability record: a proof of
+    /// work of at least this many leading zero bits, bound to the publisher's
+    /// key and the day (`docs/spec/02-names.md`, section 11). 0, the default,
+    /// asks nothing: no stamp is looked at and records with or without one are
+    /// accepted, exactly as before the cost existed. At most
+    /// `spine_name::MAX_DIFFICULTY_BITS` (32). Only a record that advertises a
+    /// capability is ever asked for a stamp. Each node sets its own price;
+    /// mining takes about `2^bits` Argon2id evaluations (19 MiB each), so a few
+    /// bits is seconds and twenty is a long time. Environment:
+    /// `SPINE_CAPABILITY_ADMISSION_BITS`.
+    pub capability_admission_bits: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -557,6 +568,7 @@ impl Default for NamespaceConfig {
             maintain_secs: 3600,
             lapse_window_secs: 900,
             maintain_batch: 64,
+            capability_admission_bits: 0,
         }
     }
 }
@@ -765,6 +777,11 @@ impl SpineConfig {
             "task worker requires an enabled namespace and explicit peer keys"
         );
         self.namespace.seed_pins()?;
+        anyhow::ensure!(
+            self.namespace.capability_admission_bits <= spine_name::MAX_DIFFICULTY_BITS,
+            "namespace.capability_admission_bits must be at most {} (0 asks no admission cost)",
+            spine_name::MAX_DIFFICULTY_BITS
+        );
         Ok(())
     }
 
@@ -852,6 +869,13 @@ impl SpineConfig {
         }
         if let Ok(v) = std::env::var("SPINE_ADVERTISE") {
             config.namespace.advertise = split_list(&v);
+        }
+        // A price that is silently ignored is worse than none, so unlike the
+        // numeric overrides above an unreadable value is an error.
+        if let Ok(v) = std::env::var("SPINE_CAPABILITY_ADMISSION_BITS") {
+            config.namespace.capability_admission_bits = v.trim().parse().map_err(|_| {
+                anyhow::anyhow!("SPINE_CAPABILITY_ADMISSION_BITS must be an integer from 0 to 32")
+            })?;
         }
 
         config.validate()?;
@@ -1091,6 +1115,33 @@ seeds = ["spine://host:seed.example.org:9440/", "10.0.0.7:9440"]
             config.namespace.seed_addresses(),
             vec!["not a name or an address"]
         );
+    }
+
+    #[test]
+    fn capability_admission_is_off_by_default_and_bounded() {
+        let config = SpineConfig::default();
+        assert_eq!(config.namespace.capability_admission_bits, 0);
+        config.validate().unwrap();
+        let on: SpineConfig =
+            toml::from_str("[namespace]\ncapability_admission_bits = 12\n").unwrap();
+        assert_eq!(on.namespace.capability_admission_bits, 12);
+        on.validate().unwrap();
+        let max = SpineConfig {
+            namespace: NamespaceConfig {
+                capability_admission_bits: spine_name::MAX_DIFFICULTY_BITS,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        max.validate().unwrap();
+        let over = SpineConfig {
+            namespace: NamespaceConfig {
+                capability_admission_bits: spine_name::MAX_DIFFICULTY_BITS + 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(over.validate().is_err());
     }
 
     /// A `cap:` or `did:` name carries no address, so it must not be mistaken

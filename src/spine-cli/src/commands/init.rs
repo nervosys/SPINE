@@ -39,6 +39,15 @@ port_offset = 1000
 region = "us-west"
 skills = ["research", "synthesis", "scraping"]
 
+# Optional admission cost for publishing a capability (off by default). With
+# `capability_admission_bits` set under [namespace], this node refuses a record
+# that advertises a capability unless it carries a proof-of-work stamp of at
+# least that many leading zero bits, bound to the publisher's key and the day.
+# Mining takes about 2^bits Argon2id evaluations (19 MiB each); 0 asks nothing.
+# Environment: SPINE_CAPABILITY_ADMISSION_BITS. See docs/spec/02-names.md.
+# [namespace]
+# capability_admission_bits = 0
+
 [logging]
 format = "pretty"
 level = "info"
@@ -84,6 +93,15 @@ mutual_tls = true
 port_offset = 1000
 region = "us-west"
 skills = ["research", "synthesis", "scraping"]
+
+# Optional admission cost for publishing a capability (off by default). With
+# `capability_admission_bits` set under [namespace], this node refuses a record
+# that advertises a capability unless it carries a proof-of-work stamp of at
+# least that many leading zero bits, bound to the publisher's key and the day.
+# Mining takes about 2^bits Argon2id evaluations (19 MiB each); 0 asks nothing.
+# Environment: SPINE_CAPABILITY_ADMISSION_BITS. See docs/spec/02-names.md.
+# [namespace]
+# capability_admission_bits = 0
 
 [logging]
 format = "json"
