@@ -563,12 +563,17 @@ impl Drop for Node {
     }
 }
 
+/// A port for a test daemon, with `p + 1` and `p + 1000` free too. The range
+/// ends at 31,999 so that none of the three falls in an operating system's
+/// ephemeral range (Linux from 32,768, macOS and Windows from 49,152): an
+/// outgoing connection of another test could otherwise take the port between
+/// this check and the daemon's bind.
 fn port() -> u16 {
     static USED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u16>>> =
         std::sync::OnceLock::new();
     let mut used = USED.get_or_init(Default::default).lock().unwrap();
     loop {
-        let p = 20000 + rand::random::<u16>() % 30000;
+        let p = 20000 + rand::random::<u16>() % 11000;
         if [p, p + 1, p + 1000].iter().any(|v| used.contains(v)) {
             continue;
         }
