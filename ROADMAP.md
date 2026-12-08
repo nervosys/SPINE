@@ -276,7 +276,7 @@ Current local work is tracked in [the completion checklist](COMPLETION_PLAN.md) 
 
 ### Phase 18 — Observability Dashboard ✅
 
-- [x] **Grafana dashboard**: Pre-built `deploy/grafana/spine-dashboard.json` with 12 panels (sessions, latency, throughput, errors, memory, CPU, prediction, cache, protocol, connections)
+- [x] **Grafana dashboard**: Pre-built `deploy/grafana/spine-dashboard.json` with 6 panels (active sessions, commands processed, active connections, command latency, command rate, error rate)
 - [x] **Prometheus config**: `deploy/prometheus/prometheus.yml` with spine-core + gateway scrape targets
 - [x] **Gateway `/metrics` endpoint**: Prometheus-format exposition (uptime, active sessions, requests, errors counters)
 - [x] **Gateway request counting**: `AtomicU64` counters for total requests and errors across all API handlers
