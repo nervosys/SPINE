@@ -49,6 +49,8 @@ There is no general object type. Content is an opaque byte string identified by 
 
 Name authorities (`spine-name/src/uri.rs:35-48`): `did:` (Ed25519 key, base32), `blob:` (SHA-256, base32), `cap:` (capability term), `host:` (bootstrap address, unsigned). Only `did:` names can carry a record (`record.rs:90-93`). A `blob:` name is accepted syntactically, but `LocalResolver::resolve` has no `blob:` branch (`resolver.rs:296-333`): it falls through to the cache and store, where no record under a `blob:` name can exist. Whether any other code resolves `blob:` names is Undetermined from the files read (searched `spine-name/src/resolver.rs`, `spine-core/src/main.rs`).
 
+> Resolved 2026-12-08: No. Nothing in the workspace resolves a `blob:` name to bytes. `LocalResolver::resolve` has no `blob:` branch (it handles `cap:` as an error and `host:` from the name itself, then the cache and the store), `NameRecord::new` refuses any name that is not `did:`, so no record can be stored under a `blob:` name and the answer is `NameError::NotFound`; `SpineUri::content_hash` is read only by tests and the example `agent_web`, and `Authority::is_immutable` only by the cache and the mesh expiry check. The `blob` code in `spine-core` `resources.rs` stores resources by resource id, not by `blob:` name. (`src/spine-name/src/resolver.rs` `LocalResolver::resolve`, `src/spine-name/src/record.rs` `NameRecord::new`.)
+
 ### 2.3 What the signature covers
 
 `signing_bytes` (`record.rs:200-248`) is built field by field, not by serializing the struct. Layout, in order:
@@ -102,6 +104,8 @@ Verification (`record.rs:269-282`) uses the public key inside the `did:` name; t
 
 Bounds on the record itself (count of endpoints, links, capabilities, size of `meta`, length of strings): none found in `spine-name/src/record.rs`, `store.rs`, `resolver.rs` or `uri.rs`. A record is therefore bounded only by the message limit and, for mesh announcements, by the mesh frame limit (4 MiB, `docs/NATIVE_OPERATIONS.md`, "Connection and TLS policy"). Whether the mesh announcement path adds a record-size check is Undetermined (searched `spine-agentic/src/naming_mesh.rs` handling of `NameAnnounce`, lines 938-955, and `spine-agentic/src/naming.rs` only by that call; `accept_announcement` itself was not read).
 
+> Resolved 2026-12-08: Yes, and the first sentence of this paragraph is stale: records are bounded. `NameRecord::validate_size` limits endpoints (`MAX_ENDPOINTS`, 16), links (`MAX_LINKS`, 64), capability terms including those on links (`MAX_CAPABILITIES`, 64), meta entries (`MAX_META_ENTRIES`, 64) and every string (`MAX_FIELD_BYTES`, 1024 bytes). The mesh announcement path calls it first: `NameService::accept_announcement_with_log` begins with `NameRecord::validate`, which runs `validate_size`, `validate_lifetime` and `validate_not_postdated`; `LocalResolver::publish`, the gateway and the daemon publish path call `validate` as well. Test: `an_oversized_record_is_rejected`. The announcement code now lives in `spine-mesh` (`naming.rs`, `naming_mesh.rs`), not `spine-agentic`. (`src/spine-name/src/record.rs` `NameRecord::validate_size`, `src/spine-mesh/src/naming.rs` `NameService::accept_announcement_with_log`.)
+
 Quota accounting detail. The store counts serialized bytes (`resources.rs:49-64`). `Blob.data` is a plain `Vec<u8>` with no byte-string attribute (`resources.rs:12-16`) and is stored with `serde_json`, which writes an array of decimal integers. Each data byte therefore occupies between 2 and 4 bytes of stored value. The quota check reads every stored value in the namespace on each insert (`resources.rs:55-60`). When this was written nothing deleted a stored resource; the store now has `delete` (section 4.4) and `delete_resource` reaches it from the wire.
 
 ## 3. Transfer protocol
@@ -127,6 +131,8 @@ Origin processing (`main.rs:630-659`), in order:
 5. Replicate: if a mesh is present, `mesh.publish(record)`, or `mesh.publish_with_log(record, log)` when a log came with the record, and report counts (`main.rs`, `publication_report`).
 
 Success response: a JSON object with `status: "published"`, `name`, `stored: true`, `local_persistent`, `replicas`, `replication_sent`, `replication_failed`, `replication_broadcast`, `replication_error`, `replication_acknowledged` (always 0), `durable` (always false) and a `retry` string (`main.rs:413-420`). Only the record is replicated to peers; resource bytes are not sent to them (Undetermined in the strict sense: `MeshNameResolver::publish` was not read, but the announcement payload is `NameAnnounce(AnnouncedRecord)` which carries a record, `spine-agentic/src/mesh.rs:216-220`).
+
+> Resolved 2026-12-08: It transmits the record and, when the name has one, its succession log, and nothing else. `MeshNameResolver::publish` stores the record locally and calls `replicate`, which sends `NameAnnounce(AnnouncedRecord { record, log })` envelopes to the closest nodes (or one broadcast if there are none), after first walking the keyspace with name lookups (`find_node`); no resource bytes are sent. Test: `publishing_places_copies_at_the_closest_nodes`. (`src/spine-mesh/src/naming_mesh.rs` `MeshNameResolver::publish`, `MeshNameResolver::replicate`; `src/spine-mesh/src/naming.rs` `AnnouncedRecord`.)
 
 Ordering consequence: step 3 completes before step 4. If step 4 fails (for example `StalePublication`) and step 3 created the blob, the handler removes it again; content that was already stored stays.
 
@@ -307,6 +313,9 @@ Serialization: `serde` derive (`lib.rs:30`), so externally tagged enums when wri
 Observed consequences of the code, for a reader relying on the output:
 
 - `script` and `style` elements are not special-cased, so their text appears as `Text` inside a `Container { tag: "script" }` or `"style"` (`lib.rs:279-294`). Whether the `scraper` crate excludes such text from `Node::Text` was not checked.
+
+> Still undetermined (2026-12-08): the `scraper` 0.18 source is not in the checkout or the local cargo registry, and `parse_node` has no branch for `script` or `style`, so it passes on whatever child nodes `scraper` builds. A test in `spine-parser` that parses `<div><script>x</script><style>y</style></div>` and prints the result would establish it; no existing test in `spine-parser/src` mentions either element.
+
 - Nothing distinguishes hidden content (for example elements hidden by attributes or CSS) from visible content. The parser reads no `style`, `hidden` or `aria` attributes.
 - There is no depth limit in `parse_node`; recursion depth follows document nesting. Bounds on input size come only from the callers (1 MiB for the tool, `tools.rs:26`; 2 MiB default fetch, `docs/NATIVE_OPERATIONS.md`).
 - No field records the source of the HTML, whether it was signed, or any provenance.
@@ -451,3 +460,13 @@ Further defects and unsafe properties found while reading (not in the requested 
 | Whether `scraper` yields `script` and `style` text as text nodes | Not checked; no vendored source read |
 | Wire size of a `ResourceChunk` response | Derived from `main.rs:616`; not measured |
 | Contents and limits of `session_store.rs` | Referenced through `docs/NATIVE_OPERATIONS.md` only |
+
+> Section 8 notes, 2026-12-08, in the order of the table.
+> 1. Resolved: no code resolves a `blob:` name; see the note under section 2.2 (`src/spine-name/src/resolver.rs` `LocalResolver::resolve`).
+> 2. Resolved: yes, a size check applies; see the note under section 2.5 (`src/spine-name/src/record.rs` `NameRecord::validate_size`, called from `src/spine-mesh/src/naming.rs` `NameService::accept_announcement_with_log`).
+> 3. Resolved: the record and its succession log only; see the note under section 3.1 (`src/spine-mesh/src/naming_mesh.rs` `MeshNameResolver::replicate`).
+> 4. Still undetermined: see the note under section 6.2; a parser test on `<script>` and `<style>` would establish it.
+> 5. Resolved: `ResourceChunk.data` is a CBOR byte string (`#[serde(with = "crate::wirefmt::bytes")]`), not an array of integers, so a 64 KiB chunk's reply body is its bytes plus an envelope of under 160 bytes, as the test `a_chunk_costs_its_bytes_plus_an_envelope` asserts on `response_ok_body` (the 11-byte frame header and any compression are not included). The paragraph under section 3.2 that says `data` crosses as a JSON array of integers is stale. (`src/spine-protocol/src/resource.rs` `ResourceChunk`.)
+> 6. Resolved: `session_store.rs` holds the persistence helpers for `spine-core`'s session snapshot. `write` serialises JSON through a `BoundedWriter` that fails past `MAX_SNAPSHOT_BYTES` (64 MiB) into a temporary file in the same directory, syncs it, atomically renames it over the target and, on Unix, syncs the directory; `read` refuses a file over a caller-given limit, checked by metadata and again on a `take(limit + 1)` read; `valid_id` accepts 1 to 128 ASCII alphanumerics, `-` and `_`; `restored_age` returns the age of a detached session or `None` when it is at or past the retention period (a zero or future timestamp counts as age 0); `MAX_LEGACY_BYTES` (16 MiB) bounds each pre-manifest file. The daemon writes one manifest, `spine-sessions-v1.json`, and reads it at start, migrating older per-session files in the `sessions` and `knowledge` directories once. Tests: `restore_handles_legacy_future_and_expired_timestamps`, `replacement_is_authoritative_and_failed_write_preserves_previous_snapshot`, `ids_and_streaming_byte_limits_are_bounded`. (`src/spine-core/src/session_store.rs`; `src/spine-core/src/main.rs` `AppState::save_sessions`, `AppState::load_sessions`.)
+
+Status 2026-12-08: 6 entries; 5 resolved, 0 are decisions, 1 still undetermined.
