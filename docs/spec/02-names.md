@@ -237,6 +237,8 @@ Provenance values: `Cache`, `StaleCache`, `Local`, `Network`, `Address` (resolve
 
 Routing table insertion (routing.rs:89-122): a known node is refreshed if the new `last_seen` is not older. When a bucket is full a newcomer replaces the entry with the smallest `last_seen` only if the newcomer's `last_seen` is strictly greater. `last_seen` is a value supplied by whoever described the node (see section 8.8).
 
+> Update 2026-12-07: superseded. See the update under section 8.4: a referral's `last_seen` is ignored and a full bucket gives up only an entry this node marked unreachable.
+
 ### 4.3 Messages
 
 Payload variants carried in a signed `MeshEnvelope` (mesh.rs:220-224 and builders mesh.rs:640-724). The envelope and its signature are defined by spine-mesh (`src/spine-mesh`, mesh.rs) and are about to change; they are not specified here, and this layer does not depend on their layout.
@@ -295,6 +297,8 @@ Driver (`MeshNameResolver::run_lookup`, naming_mesh.rs:738-785): first tries loc
 | `Revoked{record, provenance, log}` | A fresh tombstone is held (`NameError::Revoked`), locally or found on the mesh; the record is the tombstone (`LocalResolver::tombstone`), the log is the one held (decision 53). Before 2026-11-24 this was `Invalid`. |
 
 Consequence: "absent" is reported when every peer in a non-empty routing table was unreachable or when the walk ended without an answer, and it is then negatively cached for 30 s. "Unavailable" is reported only for an empty table or a timeout. COMPLETION_STATUS.md describes disconnected lookup as unavailable and notes that partial visibility cannot prove global absence; the code agrees with the second statement and only partly with the first.
+
+> Update 2026-12-07: a name lookup that ends `NotFound` with no peer having answered is now an error (`MeshNameResolver::settled`, "no peer answered the lookup"), so it is neither reported nor cached as an absence. An absence reported after at least one peer answered is still not a proof that the name does not exist.
 
 ### 4.8 Batches and capability queries at the origin
 
@@ -426,7 +430,11 @@ Resolved for names (3.5, 3.7): record lifetime is capped at 7 days, and an owner
 - The only bounds are store capacity (10,000 records, store.rs:39) with distance-based eviction (store.rs:89-145), proximity filtering of announcements (naming.rs:488-496, 792-800), and the 20-provider cap on a lookup (naming.rs:367). None is an admission cost. With an empty routing table every key counts as "near" (naming.rs:792-800).
 - Providers are ranked by endpoint count, then recency, then name (store.rs:178-185, main.rs:763-769). Endpoint count is self-declared and unsigned by anyone else, so a spammer wins ranking by listing many endpoints. There is no vouch, stake, proof of work or reputation field. Note (2026-12-07): a caller can now rank providers by its own trust policy and a seeded tie-break instead of endpoint count ("Caller trust policy"); the node's ordering and truncation under a `limit` are unchanged, and there is still no admission cost, so this stays open.
 - Capability routing defect: a capability lookup is routed toward `SHA-256("cap:" + term)` (naming.rs:80-82), but replication places a record only at the nodes closest to `record.name.key()` (naming_mesh.rs:602-603). No code path stores a record under the capability key. So remote capability discovery succeeds only if a queried node happens to hold the provider's record for other reasons; nodes near the capability key are not given provider records. The mesh test at naming_mesh.rs:1617 exercises a small mesh; its behaviour at scale was not examined (Undetermined for network-scale behaviour). In practice `FindProviders` mostly returns local providers.
+
+> Update 2026-12-07: fixed. `capability_placement_keys` gives one key per advertised term, and replication and accepted announcements place a record at those keys as well as at its name key.
 - Eclipse and poisoning exposure in the DHT, relevant to any naming use: referrals are unauthenticated hints. Every `closer` entry from any response is inserted into the peer map and routing table (naming.rs:726-729, 340-420). `NodeInfo.last_seen` is attacker-supplied, and a full bucket replaces the stalest contact whenever the newcomer's `last_seen` is greater (routing.rs:108-121), so a peer can claim a huge `last_seen` to displace established contacts. The agent-id to key mapping is taken from the referral (naming.rs:727). The peers map (`NameService.peers`) has no size cap (naming.rs:437), unlike the transport address book (mesh_tcp.rs:67). Whether the transport later rejects an agent whose key does not match its claimed `agent_id` was not determined here (Undetermined; identity.rs derives `AgentId` by hashing the seed, identity.rs:167, lib.rs:245-249, so the id is not derivable from the public key by a verifier).
+
+> Update 2026-12-07: the `last_seen` replacement rule described above no longer exists. `RoutingTable::insert` ignores a referral's `last_seen`, does not touch a node it already holds, and in a full bucket replaces only an entry this node has itself marked unreachable (`RoutingTable::mark_unreachable`). Only `RoutingTable::insert_observed`, called for a node this node has heard from, sets `last_seen`, and it uses the local clock. Referrals remain unauthenticated hints.
 
 > Update 2026-11-21: the open question is answered and the id is now derivable. `AgentId::from_public_key` (first 16 bytes of SHA-256(`"spine-agent-id-v1\0"` || key)) is the id of every identity that signs mesh envelopes, and the resolver drops any `KeyspacePeer` referral, hello, ack or registration whose `agent_id` is not that derivation of its key (`ResolverMetrics::agent_id_mismatches`) before it reaches the peer map, the routing table or a transport. Referrals remain unsigned hints about endpoints; the `last_seen` and unbounded-peer-map observations above are unchanged.
 
