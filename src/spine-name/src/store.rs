@@ -379,9 +379,8 @@ impl RecordStore {
 
     /// Every fresh record advertising a capability term.
     ///
-    /// Ranked by endpoint count then by recency: a provider reachable over more
-    /// transports is likelier to be usable, and a fresher record is likelier to
-    /// still be true.
+    /// Ordered by name, which is not a ranking: the store prefers no provider.
+    /// Ranking belongs to the caller's trust policy.
     pub fn providers_of(&self, term: &str, now: u64) -> Vec<&NameRecord> {
         let want = term.to_ascii_lowercase();
         let Some(keys) = self.by_capability.get(&want) else {
@@ -392,13 +391,9 @@ impl RecordStore {
             .filter_map(|k| self.by_key.get(k))
             .filter(|r| !r.is_expired(now))
             .collect();
-        out.sort_by(|a, b| {
-            b.endpoints
-                .len()
-                .cmp(&a.endpoints.len())
-                .then(b.published_at.cmp(&a.published_at))
-                .then(a.name.to_string().cmp(&b.name.to_string()))
-        });
+        // Ordered by name only: nothing a provider declares about itself
+        // (endpoint count, publication time) moves it up the list.
+        out.sort_by_cached_key(|r| r.name.to_string());
         out
     }
 
@@ -636,8 +631,9 @@ mod tests {
 
         let providers = s.providers_of("web.search", 1_000);
         assert_eq!(providers.len(), 2);
-        // Better-connected provider ranks first.
-        assert_eq!(providers[0].endpoints.len(), 2);
+        // The order is by name; a provider declaring more endpoints gains
+        // nothing by it.
+        assert!(providers[0].name.to_string() < providers[1].name.to_string());
         assert_eq!(s.providers_of("WEB.CRAWL", 1_000).len(), 1);
         assert!(s.providers_of("nothing.here", 1_000).is_empty());
     }

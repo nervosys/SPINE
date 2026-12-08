@@ -1029,13 +1029,11 @@ async fn handle_command(
                             }
                         }
                     }
-                    providers.sort_by(|a, b| {
-                        b.endpoints
-                            .len()
-                            .cmp(&a.endpoints.len())
-                            .then(b.published_at.cmp(&a.published_at))
-                            .then(a.name.to_string().cmp(&b.name.to_string()))
-                    });
+                    // Ordered by name only. Nothing a provider declares about
+                    // itself (endpoint count, publication time) moves it up
+                    // the list or decides who survives `limit`; ranking is the
+                    // caller's (`spine_agent::TrustPolicy`).
+                    providers.sort_by_cached_key(|r| r.name.to_string());
                     if let Some(n) = limit {
                         providers.truncate(n);
                     }

@@ -221,6 +221,8 @@ Provenance values: `Cache`, `StaleCache`, `Local`, `Network`, `Address` (resolve
 
 `find_providers(term)`: store only; fresh records whose capability set contains the lowercased term, sorted by endpoint count (descending), then `published_at` (descending), then name string (store.rs:168-186). The resolver cache is not consulted.
 
+> Update 2026-12-07 (later the same day): the node-side order changed. `FindProviders` and `RecordStore::providers_of` now order by name only, so endpoint count and publication time no longer decide position or who survives `limit`. A provider can still pick a key whose name sorts early, so `limit` remains a weak cut; `find_providers_ranked` asks for the full set and ranks by the caller's policy.
+
 ### 4.2 Network lookup parameters
 
 | Parameter | Value | Source |
@@ -369,6 +371,8 @@ Plan Stage 10: ranking is computed by the caller's trust policy. Nothing here ch
 ### Where ordering happens today
 
 - **Node side.** The daemon's `FindProviders` handler (`spine-core/src/main.rs`) merges the local store and the mesh answer, sorts by endpoint count (descending), then `published_at` (descending), then name, and then truncates to the caller's `limit` if one was sent. `RecordStore::providers_of` (`spine-name/src/store.rs`) and the `Resolver::find_providers` of `LocalResolver` use the same order. Endpoint count is declared by the provider.
+
+> Update 2026-12-07 (later the same day): the node-side order changed. `FindProviders` and `RecordStore::providers_of` now order by name only, so endpoint count and publication time no longer decide position or who survives `limit`. A provider can still pick a key whose name sorts early, so `limit` remains a weak cut; `find_providers_ranked` asks for the full set and ranks by the caller's policy.
 - **Truncation.** The SDK's `find_providers(capability, limit)` passes `limit` to the node, so a caller that sends one gets the first `limit` providers by the self-declared order: a provider that lists many endpoints is kept and others are cut before the client sees them. With no limit the client receives the full set the node holds (the `FindProviders` mesh lookup has its own cap of 20 answers per lookup, section 8.4, which is not an endpoint-count ordering). The SDK returns the raw JSON of the answer; it does no ranking.
 - **Remaining weakness.** The node-side ordering and the truncation under a caller's `limit` are still by the self-declared value. Replacing it with a neutral order (for example by key) would be a node-side change that is not a wire change; it was not made here, and it is the owner's call.
 
@@ -429,6 +433,8 @@ Resolved for names (3.5, 3.7): record lifetime is capped at 7 days, and an owner
 - Any `did:` key can publish a record claiming any capability terms and any number of them. The code states the premise itself: minting a `did:` name costs one keygen (store.rs:35-38, naming.rs:478-487).
 - The only bounds are store capacity (10,000 records, store.rs:39) with distance-based eviction (store.rs:89-145), proximity filtering of announcements (naming.rs:488-496, 792-800), and the 20-provider cap on a lookup (naming.rs:367). None is an admission cost. With an empty routing table every key counts as "near" (naming.rs:792-800).
 - Providers are ranked by endpoint count, then recency, then name (store.rs:178-185, main.rs:763-769). Endpoint count is self-declared and unsigned by anyone else, so a spammer wins ranking by listing many endpoints. There is no vouch, stake, proof of work or reputation field. Note (2026-12-07): a caller can now rank providers by its own trust policy and a seeded tie-break instead of endpoint count ("Caller trust policy"); the node's ordering and truncation under a `limit` are unchanged, and there is still no admission cost, so this stays open.
+
+> Update 2026-12-07 (later the same day): the node-side order changed. `FindProviders` and `RecordStore::providers_of` now order by name only, so endpoint count and publication time no longer decide position or who survives `limit`. A provider can still pick a key whose name sorts early, so `limit` remains a weak cut; `find_providers_ranked` asks for the full set and ranks by the caller's policy.
 - Capability routing defect: a capability lookup is routed toward `SHA-256("cap:" + term)` (naming.rs:80-82), but replication places a record only at the nodes closest to `record.name.key()` (naming_mesh.rs:602-603). No code path stores a record under the capability key. So remote capability discovery succeeds only if a queried node happens to hold the provider's record for other reasons; nodes near the capability key are not given provider records. The mesh test at naming_mesh.rs:1617 exercises a small mesh; its behaviour at scale was not examined (Undetermined for network-scale behaviour). In practice `FindProviders` mostly returns local providers.
 
 > Update 2026-12-07: fixed. `capability_placement_keys` gives one key per advertised term, and replication and accepted announcements place a record at those keys as well as at its name key.

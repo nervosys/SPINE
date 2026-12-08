@@ -915,7 +915,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capability_lookup_ranks_providers() {
+    async fn capability_lookup_orders_providers_by_name() {
         let r = LocalResolver::at_time(1_000);
         r.publish(signed(1, 1_000, 100, &["web.search"], 1))
             .unwrap();
@@ -926,7 +926,10 @@ mod tests {
 
         let found = r.find_providers("web.search").await.unwrap();
         assert_eq!(found.len(), 2);
-        assert_eq!(found[0].endpoints.len(), 3, "best-connected first");
+        assert!(
+            found[0].name.to_string() < found[1].name.to_string(),
+            "ordered by name, not by declared endpoints"
+        );
         assert!(r.find_providers("nothing").await.unwrap().is_empty());
     }
 
