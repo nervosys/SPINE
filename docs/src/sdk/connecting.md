@@ -109,6 +109,31 @@ content hashes end to end (`publish_resource` and `read_resource` are the
 `publish_resource` and `read_resource` wire commands). The public `conn` field is
 the underlying `Connection<S>` for direct frame access.
 
+## Ranking providers by your own trust policy
+
+`find_providers` returns the node's answer, which the node orders by the number
+of endpoints each provider declares about itself, and cuts to `limit` in that
+order. `find_providers_ranked` orders by your policy instead:
+
+```rust
+use spine_agent::TrustPolicy;
+
+let policy = TrustPolicy::new()
+    .trust(friend_key, 10)
+    .distrust(bad_key)
+    .require_trusted(false)
+    .with_seed(my_random_seed); // spreads unknown providers per caller
+let providers = client.find_providers_ranked("web.search", &policy, Some(5)).await?;
+```
+
+Distrusted providers are removed, trusted ones come first by weight, and the
+rest are ordered by a hash of your seed and their key, never by anything the
+provider declares. It asks the node for the full set, checks each record's
+signature, and applies `limit` after ranking. The policy cannot tell you whom to
+trust, and without attestations or an admission cost many fresh keys still make
+many unknown providers: set `require_trusted(true)` where that matters. See
+`docs/spec/02-names.md`, "Caller trust policy".
+
 ## Errors
 
 When the daemon answers `{err: {code, message}}` the returned `anyhow::Error`

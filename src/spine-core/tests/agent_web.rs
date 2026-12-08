@@ -1026,6 +1026,24 @@ async fn discover_fetch_restart_and_renew_over_independent_nodes() {
                 .data,
             bytes
         );
+        // Providers ranked by the caller's policy: a trusted provider is kept
+        // under `require_trusted`, a distrusted one is removed.
+        let publisher = key.verifying_key().to_bytes();
+        let trusting = spine_agent::TrustPolicy::new()
+            .trust(publisher, 1)
+            .require_trusted(true);
+        let ranked = agent
+            .find_providers_ranked("test.documents", &trusting, None)
+            .await
+            .unwrap();
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].name, name);
+        let distrusting = spine_agent::TrustPolicy::new().distrust(publisher);
+        assert!(agent
+            .find_providers_ranked("test.documents", &distrusting, None)
+            .await
+            .unwrap()
+            .is_empty());
         // The same fetch, labelled: a signed record, by the publisher's key,
         // checked by this client.
         let labelled = agent

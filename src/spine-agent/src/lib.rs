@@ -17,9 +17,11 @@ pub mod budget;
 pub mod names;
 pub mod provenance;
 pub mod resources;
+pub mod trust;
 
 pub use budget::{FetchBudget, ResourceError};
 pub use provenance::{estimate_tokens, Labelled, Origin, Provenance};
+pub use trust::TrustPolicy;
 
 // Re-export the compiler for convenience
 pub use spine_compiler::Compiler;

@@ -358,6 +358,43 @@ Not covered by vectors: distance and bucket arithmetic (key.rs tests assert rela
 
 No wire encoding for naming messages is specified independently of serde JSON of Rust types; no limits on record size or field counts; no rate limits on announcements or lookups; no definition of how `Link` targets are fetched. These matter for a second implementation and are not answered by the code read.
 
+## Caller trust policy (client-side ranking), 2026-12-07
+
+Plan Stage 10: ranking is computed by the caller's trust policy. Nothing here changes the wire, a record or any signed byte. The code is `spine-agent/src/trust.rs`.
+
+### Where ordering happens today
+
+- **Node side.** The daemon's `FindProviders` handler (`spine-core/src/main.rs`) merges the local store and the mesh answer, sorts by endpoint count (descending), then `published_at` (descending), then name, and then truncates to the caller's `limit` if one was sent. `RecordStore::providers_of` (`spine-name/src/store.rs`) and the `Resolver::find_providers` of `LocalResolver` use the same order. Endpoint count is declared by the provider.
+- **Truncation.** The SDK's `find_providers(capability, limit)` passes `limit` to the node, so a caller that sends one gets the first `limit` providers by the self-declared order: a provider that lists many endpoints is kept and others are cut before the client sees them. With no limit the client receives the full set the node holds (the `FindProviders` mesh lookup has its own cap of 20 answers per lookup, section 8.4, which is not an endpoint-count ordering). The SDK returns the raw JSON of the answer; it does no ranking.
+- **Remaining weakness.** The node-side ordering and the truncation under a caller's `limit` are still by the self-declared value. Replacing it with a neutral order (for example by key) would be a node-side change that is not a wire change; it was not made here, and it is the owner's call.
+
+### The policy
+
+`TrustPolicy::new()` is neutral. `trust(key, weight)`, `distrust(key)`, `require_trusted(bool)` and `with_seed([u8; 32])` build it; `rank(Vec<NameRecord>)` applies it. `AgentClient::find_providers_ranked(capability, &policy, limit)` is the call that uses it.
+
+1. Distrusted providers are removed.
+2. With `require_trusted(true)`, providers whose key the policy does not trust are removed.
+3. The rest are ordered by the caller's weight, highest first; unknown providers come after every trusted one (a trusted key of weight 0 still precedes an unknown provider).
+4. Ties are broken by SHA-256 over the 32-byte seed followed by the provider's key, compared as bytes; then by name. A provider cannot influence this: its key is its identity, and so unknown providers are ordered pseudo-randomly per seed, not by anything self-declared. The default seed is all zeros, so every caller with the default sees the same order; a caller that wants its load spread across providers should set its own key or a random value as the seed.
+5. Endpoint count, metadata and publication time are never read. `rank` has no clock and no randomness.
+
+`find_providers_ranked` asks the node with no limit, so the node's ordering cannot cut the list first, then keeps only records that are unexpired, advertise the capability and verify under the key in their name (a record that claims a key rotation cannot be judged without the log and is dropped), then ranks, then applies `limit`. The existing `find_providers` and the node's ordering are unchanged.
+
+### What it does not do
+
+- No attestations: provider records carry none (a record format change).
+- No admission cost for publishing `cap:` records (section 8.4): an attacker with many keys still fills the unknown set, which the policy orders pseudo-randomly rather than refuses. Use `require_trusted` where that matters.
+- No change to the node's ordering or truncation (above).
+- The keys in a policy come from the caller; nothing here tells a caller whom to trust.
+
+### Provisional decisions (the owner's to overturn)
+
+1. The default ordering of the existing `find_providers` is unchanged. Changing it is open.
+2. Ranking is client-side, by key only, with a SHA-256 tie-break under a seed that defaults to zeros.
+3. Unknown providers rank below every trusted one, including a trusted key of weight 0.
+4. Records of rotated names are dropped by `find_providers_ranked` for want of a log.
+5. `find_providers_ranked` always asks the node for the full set.
+
 ## 8. Gaps against the target design
 
 Target design reference: docs/FIRST_PRINCIPLES.md layer 2 and layer 6. Each item states what the code does today.
@@ -387,7 +424,7 @@ Resolved for names (3.5, 3.7): record lifetime is capped at 7 days, and an owner
 
 - Any `did:` key can publish a record claiming any capability terms and any number of them. The code states the premise itself: minting a `did:` name costs one keygen (store.rs:35-38, naming.rs:478-487).
 - The only bounds are store capacity (10,000 records, store.rs:39) with distance-based eviction (store.rs:89-145), proximity filtering of announcements (naming.rs:488-496, 792-800), and the 20-provider cap on a lookup (naming.rs:367). None is an admission cost. With an empty routing table every key counts as "near" (naming.rs:792-800).
-- Providers are ranked by endpoint count, then recency, then name (store.rs:178-185, main.rs:763-769). Endpoint count is self-declared and unsigned by anyone else, so a spammer wins ranking by listing many endpoints. There is no vouch, stake, proof of work or reputation field.
+- Providers are ranked by endpoint count, then recency, then name (store.rs:178-185, main.rs:763-769). Endpoint count is self-declared and unsigned by anyone else, so a spammer wins ranking by listing many endpoints. There is no vouch, stake, proof of work or reputation field. Note (2026-12-07): a caller can now rank providers by its own trust policy and a seeded tie-break instead of endpoint count ("Caller trust policy"); the node's ordering and truncation under a `limit` are unchanged, and there is still no admission cost, so this stays open.
 - Capability routing defect: a capability lookup is routed toward `SHA-256("cap:" + term)` (naming.rs:80-82), but replication places a record only at the nodes closest to `record.name.key()` (naming_mesh.rs:602-603). No code path stores a record under the capability key. So remote capability discovery succeeds only if a queried node happens to hold the provider's record for other reasons; nodes near the capability key are not given provider records. The mesh test at naming_mesh.rs:1617 exercises a small mesh; its behaviour at scale was not examined (Undetermined for network-scale behaviour). In practice `FindProviders` mostly returns local providers.
 - Eclipse and poisoning exposure in the DHT, relevant to any naming use: referrals are unauthenticated hints. Every `closer` entry from any response is inserted into the peer map and routing table (naming.rs:726-729, 340-420). `NodeInfo.last_seen` is attacker-supplied, and a full bucket replaces the stalest contact whenever the newcomer's `last_seen` is greater (routing.rs:108-121), so a peer can claim a huge `last_seen` to displace established contacts. The agent-id to key mapping is taken from the referral (naming.rs:727). The peers map (`NameService.peers`) has no size cap (naming.rs:437), unlike the transport address book (mesh_tcp.rs:67). Whether the transport later rejects an agent whose key does not match its claimed `agent_id` was not determined here (Undetermined; identity.rs derives `AgentId` by hashing the seed, identity.rs:167, lib.rs:245-249, so the id is not derivable from the public key by a verifier).
 
