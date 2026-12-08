@@ -180,6 +180,47 @@ pub const MAX_STRING_DATA_BYTES: usize = 64 * 1024;
 /// count. `WasmRuntime::execute_event` calls only such entries.
 pub const EVENT_ENTRY_PREFIX: &str = "on:";
 
+/// Longest event handler name `execute_event` looks up, in bytes. A handler
+/// is the name of an HLS function, so this is far above any real one; it
+/// keeps an absurd name from being searched for or echoed back.
+pub const MAX_EVENT_HANDLER_NAME_BYTES: usize = 256;
+
+/// Whether `name` has the shape of an HLS identifier (letters, digits and
+/// `_`, as the compiler's lexer takes them) and is at most
+/// [`MAX_EVENT_HANDLER_NAME_BYTES`] long. A name with a separator, a space, a
+/// control character or the `on:` prefix of the export itself has no such
+/// shape, so it can never be spliced into the export name to reach another.
+fn is_handler_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_EVENT_HANDLER_NAME_BYTES
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// `name` as it is shown in a refusal: escaped, and cut to 64 characters.
+fn shown_handler_name(name: &str) -> String {
+    let mut shown: String = name.chars().take(64).flat_map(char::escape_debug).collect();
+    if name.chars().nth(64).is_some() {
+        shown.push_str("...");
+    }
+    shown
+}
+
+/// Whether `entry` is a trampoline as the HLS compiler writes it for the
+/// handler function at `target`: `[Pop,] CallTarget(target), Pop, Return`
+/// (the `Pop` first only for a handler without a parameter). Anything else
+/// exported under `on:NAME` is not an event entry.
+fn is_event_trampoline(instructions: &[Instruction], entry: usize, target: usize) -> bool {
+    let call = if matches!(instructions.get(entry), Some(Instruction::Pop)) {
+        entry + 1
+    } else {
+        entry
+    };
+    matches!(instructions.get(call), Some(Instruction::CallTarget(t)) if *t == target)
+        && target < instructions.len()
+        && matches!(instructions.get(call + 1), Some(Instruction::Pop))
+        && matches!(instructions.get(call + 2), Some(Instruction::Return))
+}
+
 /// Fuel charged for every host call, on top of the guest instructions
 /// wasmtime already meters. Host calls also pay one unit per byte they
 /// read or scan.
@@ -2033,7 +2074,13 @@ impl WasmRuntime {
     /// entry for it under `on:NAME` that takes the payload whatever the
     /// handler's own parameter count is); `render`, a name with no such entry
     /// and any other function are refused with `unknown event handler`
-    /// before anything runs, so the entry called is always one the program
+    /// before anything runs. A name that is not an identifier of at most
+    /// [`MAX_EVENT_HANDLER_NAME_BYTES`] bytes (so none with `:` or the `on:`
+    /// prefix) is refused the same way, without being looked up. The entry
+    /// found must be the trampoline of the function exported under the
+    /// handler's own name (`[Pop,] CallTarget, Pop, Return`), or the run is
+    /// refused; a payload over [`MAX_VALUE_BYTES`] or [`MAX_VALUE_DEPTH`] is
+    /// refused up front. So the entry called is always one the program
     /// exported for this, never an arbitrary instruction.
     ///
     /// Every budget of `execute` (fuel, deadline, call depth, live bytes, the
@@ -2048,7 +2095,9 @@ impl WasmRuntime {
     ) -> Result<WasmExecutionResult> {
         let compile_start = std::time::Instant::now();
 
-        let entry = if handler == "render" {
+        // The name is checked before it is put into the export name, and
+        // the payload before anything runs, so a refusal has no effect.
+        let entry = if handler == "render" || !is_handler_name(handler) {
             None
         } else {
             binary
@@ -2057,8 +2106,26 @@ impl WasmRuntime {
                 .copied()
         };
         let Some(entry) = entry else {
-            anyhow::bail!("unknown event handler '{handler}'");
+            anyhow::bail!("unknown event handler '{}'", shown_handler_name(handler));
         };
+        // The entry must be the trampoline of the function exported under
+        // the handler's own name, not any instruction a sender numbered.
+        let target = binary.exported_functions.get(handler).copied();
+        if target.is_none_or(|t| !is_event_trampoline(&binary.instructions, entry, t)) {
+            anyhow::bail!(
+                "event handler entry {entry} of '{}' is not a handler trampoline",
+                shown_handler_name(handler)
+            );
+        }
+        match value_size(&payload, 0) {
+            Some(n) if n <= MAX_VALUE_BYTES => {}
+            Some(n) => anyhow::bail!(
+                "host budget exceeded: MAX_VALUE_BYTES (event payload of {n} bytes, limit {MAX_VALUE_BYTES})"
+            ),
+            None => anyhow::bail!(
+                "host budget exceeded: MAX_VALUE_DEPTH (event payload nested deeper than {MAX_VALUE_DEPTH})"
+            ),
+        }
 
         let wat = HlbToWatCompiler::compile_launching(binary, Some(entry))?;
         let wasm_bytes = wat::parse_str(&wat).context("Failed to parse WAT")?;
@@ -4728,6 +4795,160 @@ mod tests {
         binary.exported_functions.insert("on:h".to_string(), past);
         let msg = err_text(runtime.execute_event(&binary, "h", serde_json::Value::Null));
         assert!(msg.contains("event handler entry"), "got: {msg}");
+    }
+
+    #[test]
+    fn test_handler_names_of_a_wrong_shape_are_refused() {
+        let runtime = WasmRuntime::new().unwrap();
+        let mut binary = event_binary(false);
+        // Even with these exported, no handler string can reach them.
+        binary.exported_functions.insert("on:on:h".to_string(), 1);
+        binary.exported_functions.insert("on:h h".to_string(), 1);
+        binary.exported_functions.insert("on:h\n".to_string(), 1);
+        let long = "h".repeat(MAX_EVENT_HANDLER_NAME_BYTES + 1);
+        for name in [
+            "on:h",
+            "on:on:h",
+            "h h",
+            "h\n",
+            "h:",
+            "h/../render",
+            long.as_str(),
+        ] {
+            let msg = err_text(runtime.execute_event(&binary, name, serde_json::Value::Null));
+            assert!(msg.contains("unknown event handler"), "{name:?}: {msg}");
+            assert!(msg.len() < 200, "the name is echoed cut short: {msg}");
+        }
+        assert!(runtime
+            .execute_event(&binary, "h", serde_json::Value::Null)
+            .is_ok());
+    }
+
+    #[test]
+    fn test_an_exported_on_entry_that_is_not_a_trampoline_is_refused() {
+        let runtime = WasmRuntime::new().unwrap();
+        let mut binary = event_binary(false);
+        // `on:h` pointed at the handler's body, at the top level, at render
+        // and at a call of another function: none is the trampoline of `h`.
+        let body = binary.exported_functions["h"];
+        let render = binary.exported_functions["render"];
+        let top = binary.instructions.len() - 1;
+        for entry in [body, render, top, 0] {
+            binary.exported_functions.insert("on:h".to_string(), entry);
+            let msg = err_text(runtime.execute_event(&binary, "h", serde_json::Value::Null));
+            assert!(msg.contains("not a handler trampoline"), "{entry}: {msg}");
+        }
+        // The right entry, with `h` exported as another function.
+        let good = event_binary(false);
+        let mut binary = good.clone();
+        binary
+            .exported_functions
+            .insert("h".to_string(), good.exported_functions["render"]);
+        let msg = err_text(runtime.execute_event(&binary, "h", serde_json::Value::Null));
+        assert!(msg.contains("not a handler trampoline"), "{msg}");
+    }
+
+    #[test]
+    fn test_a_handler_cannot_run_a_non_event_export() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = event_binary(false);
+        let result = runtime
+            .execute_event(&binary, "h", serde_json::Value::Null)
+            .unwrap();
+        // The top level, the handler and `render` ran; nothing else did.
+        assert_eq!(event_names(&result), ["top", "handled", "rendered"]);
+        // `h` is exported, but not as a handler.
+        let msg = err_text(runtime.execute_event(&binary, "render", serde_json::Value::Null));
+        assert!(msg.contains("unknown event handler 'render'"), "{msg}");
+    }
+
+    #[test]
+    fn test_an_oversized_or_too_deep_payload_is_refused_before_anything_runs() {
+        let runtime = WasmRuntime::new().unwrap();
+        let binary = event_binary(false);
+        let big = serde_json::Value::String("x".repeat(MAX_VALUE_BYTES + 1));
+        let msg = err_text(runtime.execute_event(&binary, "h", big));
+        assert!(msg.contains("event payload of"), "{msg}");
+        let mut deep = serde_json::Value::Null;
+        for _ in 0..(MAX_VALUE_DEPTH + 2) {
+            deep = serde_json::json!([deep]);
+        }
+        let msg = err_text(runtime.execute_event(&binary, "h", deep));
+        assert!(msg.contains("MAX_VALUE_DEPTH"), "{msg}");
+    }
+
+    /// A handler that loops forever is stopped by fuel, and the budget is
+    /// the run's, not each phase's.
+    #[test]
+    fn test_a_looping_handler_is_stopped_by_fuel() {
+        let runtime = WasmRuntime::with_fuel(1_000_000).unwrap();
+        let mut binary = event_binary(false);
+        // The handler's body becomes `Jump(itself)`.
+        let body = binary.exported_functions["h"];
+        binary.instructions[body] = Instruction::Jump(body);
+        let started = Instant::now();
+        let msg = err_text(runtime.execute_event(&binary, "h", serde_json::Value::Null));
+        assert!(started.elapsed() < Duration::from_secs(5), "took too long");
+        assert!(msg.to_lowercase().contains("fuel"), "got: {msg}");
+    }
+
+    /// The least fuel with which `run` succeeds, found by doubling and then
+    /// bisection.
+    fn least_fuel(run: impl Fn(&WasmRuntime) -> Result<WasmExecutionResult>) -> u64 {
+        let ok = |fuel: u64| run(&WasmRuntime::with_fuel(fuel).unwrap()).is_ok();
+        let mut high = 1_000u64;
+        while !ok(high) {
+            high *= 2;
+            assert!(high < 1 << 40, "never fits");
+        }
+        let mut low = high / 2;
+        while high - low > high / 100 + 1 {
+            let mid = low + (high - low) / 2;
+            if ok(mid) {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        high
+    }
+
+    /// Fuel is one budget for the top level, the handler and `render`: a run
+    /// whose phases each fit in a budget fails once they are added together.
+    #[test]
+    fn test_fuel_is_cumulative_across_top_level_handler_and_render() {
+        let phase = |name: &str| -> Vec<Instruction> { (0..300).map(|_| event(name)).collect() };
+        // Top level: 300 events. Handler body: 300 events. Render: 300.
+        let mut instructions = vec![Instruction::Jump(0)];
+        let body = instructions.len();
+        instructions.extend(phase("handled"));
+        instructions.push(push(serde_json::Value::Null));
+        instructions.push(Instruction::Return);
+        let entry = instructions.len();
+        instructions.extend([
+            Instruction::CallTarget(body),
+            Instruction::Pop,
+            Instruction::Return,
+        ]);
+        let render = instructions.len();
+        instructions.extend(phase("rendered"));
+        instructions.push(push(serde_json::Value::Null));
+        instructions.push(Instruction::Return);
+        let top = instructions.len();
+        instructions[0] = Instruction::Jump(top);
+        instructions.extend(phase("top"));
+        let mut binary = render_binary(instructions, render);
+        binary.exported_functions.insert("on:h".to_string(), entry);
+        binary.exported_functions.insert("h".to_string(), body);
+
+        // What the top level alone needs (`execute` runs it and render).
+        let two = least_fuel(|rt| rt.execute(&binary));
+        let three = least_fuel(|rt| rt.execute_event(&binary, "h", serde_json::Value::Null));
+        // Three equal phases cost about half as much again as two.
+        assert!(three > two + two / 4, "two phases {two}, three {three}");
+        let rt = WasmRuntime::with_fuel(three - three / 10).unwrap();
+        let msg = err_text(rt.execute_event(&binary, "h", serde_json::Value::Null));
+        assert!(msg.to_lowercase().contains("fuel"), "got: {msg}");
     }
 
     #[test]

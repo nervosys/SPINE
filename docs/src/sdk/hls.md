@@ -381,9 +381,13 @@ Dispatch is in the backend only:
 
 `handler` is the name an element's `on:EVENT` attribute carries. A name that
 has no `on:NAME` export, or is `render`, is an error (`unknown event handler
-'x'`) returned before anything runs. `execute` itself runs no handler. Every
-budget (fuel, deadline, call depth, live bytes) covers the whole run, and the
-payload is counted like any value (`MAX_VALUE_BYTES`).
+'x'`) returned before anything runs, as is a name that is not an identifier of
+at most 256 bytes (so none with `:`, a space or a control character), and an
+`on:NAME` export that is not the trampoline of the function called `NAME`. A
+payload over `MAX_VALUE_BYTES` or nested deeper than `MAX_VALUE_DEPTH` is
+refused up front. `execute` itself runs no handler. Every budget (fuel,
+deadline, call depth, live bytes) covers the whole run: fuel and the deadline
+are one allowance for the top level, the handler and `render` together.
 
 Limits. Nothing persists between runs: a handler's changes to globals are seen
 by `render` in that same run and are gone afterwards, as the program is

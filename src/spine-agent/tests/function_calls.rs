@@ -1687,3 +1687,59 @@ fn render() {
     let err = try_run_event(source, "reset", serde_json::Value::Null).expect_err("not a handler");
     assert!(format!("{err:#}").contains("unknown event handler 'reset'"));
 }
+
+#[test]
+fn handler_names_with_separators_or_odd_characters_or_over_long_are_refused() {
+    let long = "h".repeat(10_000);
+    for name in [
+        "on:bump",
+        "on:on:bump",
+        "bump ",
+        " bump",
+        "bump\n",
+        "bump:render",
+        "bump/../render",
+        "b\u{0}ump",
+        long.as_str(),
+    ] {
+        let err = try_run_event(COUNTER, name, serde_json::Value::Null)
+            .expect_err("not the name of a handler");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("unknown event handler"), "{name:?}: {msg}");
+        assert!(msg.len() < 200, "the name is echoed cut short: {msg}");
+    }
+    // The plain name still runs.
+    assert!(try_run_event(COUNTER, "bump", serde_json::json!({"amount": 1.0})).is_ok());
+}
+
+#[test]
+fn an_oversized_payload_is_refused_before_anything_runs() {
+    let big = serde_json::Value::String("x".repeat(spine_wasm::MAX_VALUE_BYTES + 1));
+    let err = try_run_event(COUNTER, "bump", big).expect_err("too large");
+    assert!(format!("{err:#}").contains("MAX_VALUE_BYTES"), "{err:#}");
+}
+
+#[test]
+fn a_handler_that_loops_forever_is_stopped_by_the_fuel_cap() {
+    let source = "fn spin(ev) {
+  let i = 0
+  while i < 1 {
+    i = 0
+  }
+}
+element Button {
+  on click spin
+}
+";
+    let binary = Compiler::compile(source).unwrap_or_else(|e| panic!("does not compile: {e}"));
+    let runtime = WasmRuntime::with_fuel(1_000_000).expect("runtime");
+    let started = std::time::Instant::now();
+    let err = runtime
+        .execute_event(&binary, "spin", serde_json::Value::Null)
+        .expect_err("the loop must be stopped");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert!(
+        format!("{err:#}").to_lowercase().contains("fuel"),
+        "{err:#}"
+    );
+}
