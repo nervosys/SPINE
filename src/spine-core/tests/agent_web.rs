@@ -65,6 +65,28 @@ async fn native_navigation_enforces_outbound_policy() {
         let long_url = format!("http://127.0.0.1:1/{}", "a".repeat(9000));
         assert_eq!(code_of(&client.navigate(&long_url).await.unwrap_err()), "outbound_url_limit");
         assert_eq!(client.get_raw_html().await.unwrap(), "<h1>hello</h1>");
+        // The labelled page: unsigned third-party content from the URL this
+        // client asked for (the refused navigations did not change it).
+        assert_eq!(client.page_url(), Some(allowed.as_str()));
+        let page = client.get_raw_html_labelled().await.unwrap();
+        assert_eq!(page.content(), "<h1>hello</h1>");
+        let label = page.provenance();
+        assert!(label.is_third_party() && !label.is_signed() && !label.verified);
+        assert_eq!(label.size_bytes, 14);
+        assert_eq!(label.approx_tokens, Some(4));
+        match &label.origin {
+            spine_agent::Origin::UnsignedThirdParty { url, .. } => assert_eq!(url, &allowed),
+            other => panic!("page label is {other:?}"),
+        }
+        let parsed = client.get_ur_labelled().await.unwrap();
+        match &parsed.provenance().origin {
+            spine_agent::Origin::Derived { from, by, .. } => {
+                assert_eq!(by, "spine.html/parse");
+                assert_eq!(&**from, label);
+            }
+            other => panic!("parse label is {other:?}"),
+        }
+        assert!(parsed.provenance().is_third_party() && !parsed.provenance().verified);
         server.await.unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let health: serde_json::Value = http.get(format!("http://127.0.0.1:{metrics_port}/health")).send().await.unwrap().json().await.unwrap();
@@ -999,6 +1021,40 @@ async fn discover_fetch_restart_and_renew_over_independent_nodes() {
                 .data,
             bytes
         );
+        // The same fetch, labelled: a signed record, by the publisher's key,
+        // checked by this client.
+        let labelled = agent
+            .fetch_resource_labelled_with(
+                &name.to_string(),
+                spine_agent::resources::FetchPolicy::allow_private(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(labelled.content(), &bytes);
+        let label = labelled.provenance();
+        assert!(label.is_signed() && label.verified && !label.is_third_party());
+        assert_eq!(label.size_bytes, bytes.len() as u64);
+        assert_eq!(label.approx_tokens, None);
+        match &label.origin {
+            spine_agent::Origin::SignedRecord {
+                name: labelled_name,
+                signer,
+                sequence,
+                content_hash,
+                content_type,
+                ..
+            } => {
+                assert_eq!(labelled_name, &name.to_string());
+                assert_eq!(signer, &key.verifying_key().to_bytes());
+                assert_eq!(*sequence, 1);
+                assert_eq!(
+                    content_hash,
+                    &resource_id("application/octet-stream", &bytes).unwrap()
+                );
+                assert_eq!(content_type, "application/octet-stream");
+            }
+            other => panic!("resource label is {other:?}"),
+        }
         eprintln!("resource acceptance: remote resource fetched; restarting publisher");
         drop(origin);
         drop(first);

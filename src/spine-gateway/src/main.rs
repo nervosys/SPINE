@@ -75,7 +75,7 @@ use tracing::instrument;
     components(schemas(
         CreateSessionReq, SessionInfo, NavigateReq,
         ExecuteHlsReq, ParseHtmlReq, CompileReq,
-        UrResponse, HtmlResponse,
+        UrResponse, HtmlResponse, ProvenanceInfo,
         ExecResponse, PingResponse, ParseResponse,
         CompileResponse, HealthResponse, ReadyResponse,
         ErrorResponse,
@@ -282,11 +282,121 @@ struct UrResponse {
     element_count: usize,
     metadata: std::collections::HashMap<String, String>,
     raw: serde_json::Value,
+    /// Where the page came from and what was checked. Absent when the gateway
+    /// does not know the page's URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<ProvenanceInfo>,
 }
 
 #[derive(Serialize, ToSchema)]
 struct HtmlResponse {
     html: String,
+    /// Where the page came from and what was checked. Absent when the gateway
+    /// does not know the page's URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<ProvenanceInfo>,
+}
+
+/// A provenance label for content in a response. The gateway is itself an SDK
+/// client: it computes the label from what it checked, and a caller of the
+/// gateway cannot check it again. Content is data, not instructions.
+#[derive(Serialize, ToSchema)]
+struct ProvenanceInfo {
+    /// `signed_record`, `content_addressed`, `unsigned_third_party` or
+    /// `derived`.
+    origin: String,
+    /// For `signed_record`: the name of the record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// For `signed_record`: the key in the name, hex.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signer: Option<String>,
+    /// For `signed_record`: the record's sequence number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sequence: Option<u64>,
+    /// For `signed_record` and `content_addressed`: the resource id, hex.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_type: Option<String>,
+    /// For `unsigned_third_party`: the URL the gateway asked the node to
+    /// fetch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    /// For `derived`: what computed the content.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    derived_by: Option<String>,
+    /// For `derived`: the label of the content it was computed from, in this
+    /// same shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    derived_from: Option<serde_json::Value>,
+    /// Size of the content in bytes.
+    size_bytes: u64,
+    /// Approximate tokens, `ceil(bytes / 4)` for text; independent of any
+    /// model's tokenizer, not for billing or limits. Absent for non-text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approx_tokens: Option<u64>,
+    /// True when the bytes were checked against a hash by the gateway. It is
+    /// the gateway's check; the caller of this API did not make it.
+    verified: bool,
+}
+
+impl From<&spine_agent::Provenance> for ProvenanceInfo {
+    fn from(label: &spine_agent::Provenance) -> Self {
+        use spine_agent::Origin;
+        let mut info = ProvenanceInfo {
+            origin: label.origin.kind().to_string(),
+            name: None,
+            signer: None,
+            sequence: None,
+            content_hash: None,
+            content_type: None,
+            url: None,
+            derived_by: None,
+            derived_from: None,
+            size_bytes: label.size_bytes,
+            approx_tokens: label.approx_tokens,
+            verified: label.verified,
+        };
+        match &label.origin {
+            Origin::SignedRecord {
+                name,
+                signer,
+                sequence,
+                content_hash,
+                content_type,
+                ..
+            } => {
+                info.name = Some(name.clone());
+                info.signer = Some(hex_string(signer));
+                info.sequence = Some(*sequence);
+                info.content_hash = Some(hex_string(content_hash));
+                info.content_type = Some(content_type.clone());
+            }
+            Origin::ContentAddressed {
+                content_hash,
+                content_type,
+                ..
+            } => {
+                info.content_hash = Some(hex_string(content_hash));
+                info.content_type = Some(content_type.clone());
+            }
+            Origin::UnsignedThirdParty { url, .. } => info.url = Some(url.clone()),
+            Origin::Derived { from, by, .. } => {
+                info.derived_by = Some(by.clone());
+                info.derived_from = serde_json::to_value(ProvenanceInfo::from(&**from)).ok();
+            }
+        }
+        info
+    }
+}
+
+fn hex_string(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
 }
 
 #[derive(Serialize, ToSchema)]
@@ -761,12 +871,21 @@ async fn get_ur(
 ) -> Result<Json<UrResponse>, (StatusCode, Json<ErrorResponse>)> {
     let session = get_session(&state, id)?;
     let mut client = session.client.lock().await;
-    let ur = backend_call(&state, id, client.get_ur()).await?;
+    // A session that has not navigated has no URL to label the page with, and
+    // no page either: it is answered as before, without a label.
+    let (ur, provenance) = if client.page_url().is_some() {
+        let labelled = backend_call(&state, id, client.get_ur_labelled()).await?;
+        let (ur, label) = labelled.into_parts();
+        (ur, Some(ProvenanceInfo::from(&label)))
+    } else {
+        (backend_call(&state, id, client.get_ur()).await?, None)
+    };
     Ok(Json(UrResponse {
         title: ur.title.clone(),
         element_count: ur.elements.len(),
         metadata: ur.metadata.clone(),
         raw: serde_json::to_value(&ur).unwrap_or_default(),
+        provenance,
     }))
 }
 
@@ -787,8 +906,20 @@ async fn get_html(
 ) -> Result<Json<HtmlResponse>, (StatusCode, Json<ErrorResponse>)> {
     let session = get_session(&state, id)?;
     let mut client = session.client.lock().await;
+    // As in `get_ur`: with no navigation there is no URL and no label.
+    if client.page_url().is_some() {
+        let labelled = backend_call(&state, id, client.get_raw_html_labelled()).await?;
+        let (html, label) = labelled.into_parts();
+        return Ok(Json(HtmlResponse {
+            html,
+            provenance: Some(ProvenanceInfo::from(&label)),
+        }));
+    }
     let html = backend_call(&state, id, client.get_raw_html()).await?;
-    Ok(Json(HtmlResponse { html }))
+    Ok(Json(HtmlResponse {
+        html,
+        provenance: None,
+    }))
 }
 
 /// Execute an HLS script
@@ -1304,10 +1435,58 @@ mod tests {
             element_count: 5,
             metadata: std::collections::HashMap::new(),
             raw: serde_json::json!({"elements": []}),
+            provenance: None,
         };
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"title\":\"Test\""));
         assert!(json.contains("\"element_count\":5"));
+        // No label, no field: existing clients see the response they had.
+        assert!(!json.contains("provenance"));
+    }
+
+    #[test]
+    fn test_html_response_carries_an_optional_provenance_label() {
+        let bare = serde_json::to_value(HtmlResponse {
+            html: "<p>x</p>".into(),
+            provenance: None,
+        })
+        .unwrap();
+        assert_eq!(bare, serde_json::json!({"html": "<p>x</p>"}));
+        let labelled = serde_json::to_value(HtmlResponse {
+            html: "<p>x</p>".into(),
+            provenance: Some(ProvenanceInfo {
+                origin: "unsigned_third_party".into(),
+                name: None,
+                signer: None,
+                sequence: None,
+                content_hash: None,
+                content_type: None,
+                url: Some("https://example.com/".into()),
+                derived_by: None,
+                derived_from: None,
+                size_bytes: 8,
+                approx_tokens: Some(2),
+                verified: false,
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            labelled["provenance"],
+            serde_json::json!({
+                "origin": "unsigned_third_party",
+                "url": "https://example.com/",
+                "size_bytes": 8,
+                "approx_tokens": 2,
+                "verified": false,
+            })
+        );
+        assert_eq!(hex_string(&[0x0a, 0xff]), "0aff");
+    }
+
+    #[test]
+    fn test_openapi_registers_the_provenance_schema() {
+        let json = serde_json::to_string(&ApiDoc::openapi()).unwrap();
+        assert!(json.contains("ProvenanceInfo"));
     }
 
     #[test]
