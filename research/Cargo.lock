@@ -5636,6 +5636,7 @@ dependencies = [
 name = "spine-name"
 version = "2.0.2"
 dependencies = [
+ "argon2",
  "async-trait",
  "ed25519-dalek",
  "serde",

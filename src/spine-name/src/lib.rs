@@ -65,6 +65,7 @@
 //!
 //! [`Authority`]: crate::uri::Authority
 
+pub mod admission;
 pub mod base32;
 pub mod cache;
 pub mod frontier;
@@ -79,6 +80,10 @@ pub mod store;
 pub mod succession;
 pub mod uri;
 
+pub use admission::{
+    check_admission, ensure_stamp, AdmissionCounts, AdmissionError, AdmissionPolicy,
+    AdmissionStamp, ADMISSION_META_KEY, MAX_DIFFICULTY_BITS,
+};
 pub use cache::{CacheLookup, CacheStats, ResolverCache};
 pub use frontier::{CrawlBudget, CrawlFrontier, Skipped, Visit};
 pub use key::{Distance, NameKey};
@@ -282,6 +287,11 @@ pub enum NameError {
     /// is allowed to and cannot take another.
     #[error("succession log table is full")]
     SuccessionCapacity,
+
+    /// A node that requires an admission stamp (spec 02, section 11) refused a
+    /// record that advertises a capability.
+    #[error("{0}")]
+    Admission(#[from] crate::admission::AdmissionError),
 }
 
 #[cfg(test)]

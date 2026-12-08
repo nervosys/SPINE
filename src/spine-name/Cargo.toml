@@ -18,6 +18,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 sha2 = "0.10"
+# Argon2id for the optional capability admission stamp (admission.rs). Already in
+# Cargo.lock at 0.5.3 through research/spine-cluster (sybil.rs); no new package.
+argon2 = "0.5"
 ed25519-dalek.workspace = true
 async-trait = "0.1"
 spine-storage = { path = "../spine-storage", version = "2.0.2", default-features = false, optional = true }

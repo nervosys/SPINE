@@ -117,6 +117,9 @@ pub struct LocalResolver {
     /// Injected clock (seconds since epoch), so freshness is testable and this
     /// crate stays free of a time dependency.
     clock: Box<dyn Fn() -> u64 + Send + Sync>,
+    /// The node's capability admission requirement, if it set one (spec 02,
+    /// section 11). `None` is today's behaviour: no stamp is looked at.
+    admission: Option<std::sync::Arc<crate::admission::AdmissionPolicy>>,
     #[cfg(feature = "storage")]
     persistence: Option<std::sync::Arc<dyn spine_storage::StorageBackend>>,
 }
@@ -137,9 +140,28 @@ impl LocalResolver {
             store: Mutex::new(RecordStore::new()),
             cache: Mutex::new(ResolverCache::new(4096)),
             clock: Box::new(clock),
+            admission: None,
             #[cfg(feature = "storage")]
             persistence: None,
         }
+    }
+
+    /// Require a capability admission stamp of every record that advertises a
+    /// capability and is published here (see [`crate::admission`]). The same
+    /// policy should be shared with every other path that accepts records, so
+    /// its verification cache and counters are one. A policy of 0 bits
+    /// changes nothing.
+    pub fn with_admission(
+        mut self,
+        policy: std::sync::Arc<crate::admission::AdmissionPolicy>,
+    ) -> Self {
+        self.admission = Some(policy);
+        self
+    }
+
+    /// The admission policy this resolver enforces, if any.
+    pub fn admission(&self) -> Option<&std::sync::Arc<crate::admission::AdmissionPolicy>> {
+        self.admission.as_ref()
     }
 
     /// A resolver with a fixed clock — for tests and deterministic replay.
@@ -261,6 +283,13 @@ impl LocalResolver {
             if record != *previous && !record.supersedes(previous) {
                 return Err(NameError::StalePublication);
             }
+        }
+        // The admission cost comes after the cheap checks above (size, lifetime,
+        // signature and succession, sequence) and before anything is stored.
+        // From async code, `AdmissionPolicy::warm` on a blocking thread first
+        // makes this a cache hit.
+        if let Some(policy) = &self.admission {
+            policy.check(&record, self.now())?;
         }
         #[cfg(feature = "storage")]
         if let Some(backend) = &self.persistence {
