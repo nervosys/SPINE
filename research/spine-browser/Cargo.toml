@@ -11,11 +11,11 @@ description = "Experimental GUI browser for SPINE research workspace"
 license.workspace = true
 
 [dependencies]
-spine-agent = { path = "../../src/spine-agent", version = "2.0.2", features = ["research"] }
-spine-human = { path = "../spine-human", version = "2.0.2" }
-spine-wasm = { path = "../../src/spine-wasm", version = "2.0.2" }
-spine-protocol = { path = "../../src/spine-protocol", version = "2.0.2" }
-spine-cluster = { path = "../spine-cluster", version = "2.0.2" }
+spine-agent = { path = "../../src/spine-agent", version = "3.0.0", features = ["research"] }
+spine-human = { path = "../spine-human", version = "3.0.0" }
+spine-wasm = { path = "../../src/spine-wasm", version = "3.0.0" }
+spine-protocol = { path = "../../src/spine-protocol", version = "3.0.0" }
+spine-cluster = { path = "../spine-cluster", version = "3.0.0" }
 eframe = "0.28"
 egui = "0.28"
 tokio = { workspace = true }

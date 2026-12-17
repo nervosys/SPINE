@@ -15,14 +15,14 @@ name = "spine"
 path = "src/main.rs"
 
 [dependencies]
-spine-name = { path = "../spine-name", version = "2.0.2" }
+spine-name = { path = "../spine-name", version = "3.0.0" }
 ed25519-dalek.workspace = true
 rand.workspace = true
-spine-agent = { path = "../spine-agent", version = "2.0.2" }
-spine-protocol = { path = "../spine-protocol", version = "2.0.2", default-features = false }
-spine-parser = { path = "../spine-parser", version = "2.0.2" }
-spine-core = { path = "../spine-core", version = "2.0.2" }
-spine-transport = { path = "../spine-transport", version = "2.0.2" }
+spine-agent = { path = "../spine-agent", version = "3.0.0" }
+spine-protocol = { path = "../spine-protocol", version = "3.0.0", default-features = false }
+spine-parser = { path = "../spine-parser", version = "3.0.0" }
+spine-core = { path = "../spine-core", version = "3.0.0" }
+spine-transport = { path = "../spine-transport", version = "3.0.0" }
 clap = { version = "4", features = ["derive"] }
 tokio.workspace = true
 serde.workspace = true

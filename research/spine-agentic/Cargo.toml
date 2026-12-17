@@ -23,17 +23,17 @@ sha2.workspace = true
 ed25519-dalek.workspace = true
 
 # Internal dependencies
-spine-neural = { path = "../spine-neural", version = "2.0.2" }
-spine-crypto = { path = "../spine-crypto", version = "2.0.2" }
-spine-mesh = { path = "../../src/spine-mesh", version = "2.0.2" }
-spine-compiler = { path = "../../src/spine-compiler", version = "2.0.2" }
-spine-knowledge = { path = "../spine-knowledge", version = "2.0.2" }
-spine-name = { path = "../../src/spine-name", version = "2.0.2" }
+spine-neural = { path = "../spine-neural", version = "3.0.0" }
+spine-crypto = { path = "../spine-crypto", version = "3.0.0" }
+spine-mesh = { path = "../../src/spine-mesh", version = "3.0.0" }
+spine-compiler = { path = "../../src/spine-compiler", version = "3.0.0" }
+spine-knowledge = { path = "../spine-knowledge", version = "3.0.0" }
+spine-name = { path = "../../src/spine-name", version = "3.0.0" }
 # Optional: real sandboxed execution for Action::Execute (fuel-metered WASM).
 # Default-on so the runtime executes out of the box; disable default-features to
 # drop the wasmtime dependency (Action::Execute then returns an honest error,
 # never a fake success).
-spine-wasm = { path = "../../src/spine-wasm", version = "2.0.2", optional = true }
+spine-wasm = { path = "../../src/spine-wasm", version = "3.0.0", optional = true }
 
 # Agent-specific
 uuid = { version = "1", features = ["v4", "serde"] }

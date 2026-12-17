@@ -619,3 +619,111 @@ async fn native_edge_cases_malformed_frames_interrupted_chunks_and_consumer_canc
     .await
     .expect("native edge cases test timed out");
 }
+
+/// Stage 13 `2.0.x -> 3.0.0` upgrade verification:
+/// 1. Legacy 2.0.x `spine-mesh-hs-v1` handshake messages are cleanly refused by
+///    the 3.0.0 `spine-mesh-noise-v2\0` responder (explicit breaking wire upgrade).
+/// 2. Legacy 2.0.x unversioned SQLite databases (v0, no `spine-meta-v1` row)
+///    migrate cleanly to schema v2 on `spine-core` 3.0.0 startup without losing
+///    persisted name records or content-addressed resources.
+#[tokio::test]
+async fn upgrade_from_2_0_x_rejects_legacy_v1_handshake_and_preserves_state() {
+    let _isolated = PROCESS_TEST.lock().await;
+
+    // 1. Legacy 2.0.x mesh handshake (`spine-mesh-hs-v1`) is cleanly rejected.
+    let mut legacy_v1_msg = Vec::new();
+    legacy_v1_msg.extend_from_slice(b"spine-mesh-hs-v1");
+    legacy_v1_msg.extend_from_slice(&[0u8; 64]);
+    let responder_key = SigningKey::from_bytes(&[250; 32]);
+    let err = spine_session::handshake::Responder::accept(&responder_key, &legacy_v1_msg)
+        .expect_err("3.0.0 noise-v2 responder must reject legacy 2.0.x spine-mesh-hs-v1 frames");
+    assert!(
+        matches!(
+            err,
+            spine_session::handshake::HandshakeError::WrongProtocol
+                | spine_session::handshake::HandshakeError::Malformed
+        ),
+        "unexpected error for legacy v1 handshake: {err:?}"
+    );
+
+    // 2. Seed an unversioned 2.0.x SQLite database (no `spine-meta-v1` table),
+    //    then boot a real `spine-core` 3.0.0 daemon on it and verify migration + data.
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-2-0-x.db");
+        let now = unix_now();
+
+        let pub_key = SigningKey::from_bytes(&[251; 32]);
+        let pub_bytes = pub_key.verifying_key().to_bytes();
+        let legacy_name = SpineUri::did(pub_bytes).with_path("/legacy-2-0-2");
+        let legacy_payload = b"persisted under 2.0.2 unversioned sqlite".to_vec();
+        let legacy_hash = resource_id("text/plain", &legacy_payload).unwrap();
+        let mut legacy_rec = NameRecord::new(legacy_name.clone(), 1, now)
+            .unwrap()
+            .with_content_hash(legacy_hash)
+            .with_endpoint(Endpoint::new("tcp", "127.0.0.1:8080"));
+        legacy_rec.sign(&pub_key).unwrap();
+
+        {
+            let backend: Arc<dyn StorageBackend> =
+                Arc::new(SqliteBackend::open(db_path.to_str().unwrap()).unwrap());
+            assert_eq!(schema_version(backend.as_ref()).unwrap(), 0);
+            let resolver = LocalResolver::persistent(move || now, backend.clone()).unwrap();
+            resolver.publish(legacy_rec.clone()).unwrap();
+            let resources = ResourceStore::new(backend.clone());
+            resources
+                .put_as(
+                    publisher_of(&legacy_rec),
+                    &legacy_rec,
+                    "text/plain",
+                    &legacy_payload,
+                )
+                .unwrap();
+            // Confirm schema is still legacy unversioned (0) before 3.0.0 boots.
+            assert_eq!(schema_version(backend.as_ref()).unwrap(), 0);
+        }
+
+        let origin_port = free_origin_port();
+        let mut metrics_port = free_port();
+        while (origin_port..=origin_port + 2).contains(&metrics_port) {
+            metrics_port = free_port();
+        }
+        let mut config = spine_core::SpineConfig::default();
+        config.server.host = "127.0.0.1".into();
+        config.server.port = origin_port;
+        config.server.metrics_port = metrics_port;
+        config.namespace.enabled = false;
+        config.namespace.records_path = db_path.to_string_lossy().into_owned();
+        std::fs::write(
+            dir.path().join("spine.toml"),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        let mut node = NodeGuard::launch(dir.path());
+        let mut client = connect_node(&mut node, origin_port).await;
+
+        let res = client
+            .resolve_name(&legacy_name.to_string(), None)
+            .await
+            .unwrap();
+        let resolved_rec = match res {
+            spine_protocol::NameResolution::Resolved { record, .. } => {
+                serde_json::from_value::<NameRecord>(record).unwrap()
+            }
+            other => panic!("legacy 2.0.x record did not survive upgrade: {other:?}"),
+        };
+        assert_eq!(resolved_rec.content_hash, Some(legacy_hash));
+        let retrieved = client.read_resource(resolved_rec).await.unwrap();
+        assert_eq!(retrieved.data, legacy_payload);
+
+        drop(client);
+        node.crash();
+
+        // Confirm the SQLite DB was upgraded to CURRENT_SCHEMA_VERSION (2) on disk.
+        let reopened = SqliteBackend::open(db_path.to_str().unwrap()).unwrap();
+        assert_eq!(schema_version(&reopened).unwrap(), CURRENT_SCHEMA_VERSION);
+    })
+    .await
+    .expect("2.0.x -> 3.0.0 upgrade test timed out");
+}

@@ -362,28 +362,16 @@ jobs:
           restore-keys: ${{ runner.os }}-${{ matrix.target }}-release-
 
       - name: Build release binaries
-        run: cargo build --release --target ${{ matrix.target }} -p spine-core -p spine-cli -p spine-gateway
+        run: cargo build --locked --release --target ${{ matrix.target }} -p spine-core -p spine-cli -p spine-gateway
 
-      - name: Package (Unix)
+      - name: Package release artifact (Unix)
         if: runner.os != 'Windows'
-        run: |
-          mkdir -p dist/${{ matrix.artifact }}
-          cp target/${{ matrix.target }}/release/spine-core${{ matrix.ext }} dist/${{ matrix.artifact }}/
-          cp target/${{ matrix.target }}/release/spine${{ matrix.ext }} dist/${{ matrix.artifact }}/
-          cp target/${{ matrix.target }}/release/spine-gateway${{ matrix.ext }} dist/${{ matrix.artifact }}/
-          cp README.md ARCHITECTURE.md HLS_SPEC.md THREAT_MODEL.md dist/${{ matrix.artifact }}/
-          cd dist && tar -czvf ${{ matrix.artifact }}.tar.gz ${{ matrix.artifact }}
+        run: python3 scripts/package_candidate.py --no-build --target ${{ matrix.target }} --output-dir dist --name ${{ matrix.artifact }}
 
-      - name: Package (Windows)
+      - name: Package release artifact (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist/${{ matrix.artifact }}
-          Copy-Item target/${{ matrix.target }}/release/spine-core${{ matrix.ext }} dist/${{ matrix.artifact }}/
-          Copy-Item target/${{ matrix.target }}/release/spine${{ matrix.ext }} dist/${{ matrix.artifact }}/
-          Copy-Item target/${{ matrix.target }}/release/spine-gateway${{ matrix.ext }} dist/${{ matrix.artifact }}/
-          Copy-Item README.md, ARCHITECTURE.md, HLS_SPEC.md, THREAT_MODEL.md dist/${{ matrix.artifact }}/
-          Compress-Archive -Path dist/${{ matrix.artifact }} -DestinationPath dist/${{ matrix.artifact }}.zip
+        run: python scripts/package_candidate.py --no-build --target ${{ matrix.target }} --output-dir dist --name ${{ matrix.artifact }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v6
@@ -482,9 +470,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/spine-linux-x64/*.tar.gz
-            artifacts/spine-windows-x64/*.zip
-            artifacts/spine-macos-arm64/*.tar.gz
+            artifacts/spine-linux-x64/*
+            artifacts/spine-windows-x64/*
+            artifacts/spine-macos-arm64/*
 
   # ── Release version guard ───────────────────────────────────────────────────
   # Fails a release whose tag disagrees with the workspace manifest.

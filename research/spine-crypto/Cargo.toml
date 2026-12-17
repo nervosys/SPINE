@@ -11,8 +11,8 @@ authors.workspace = true
 description = "Advanced cryptographic primitives for SPINE including transformer prediction and post-quantum key evolution"
 
 [dependencies]
-spine-neural = { path = "../spine-neural", version = "2.0.2" }
-spine-session = { path = "../../src/spine-session", version = "2.0.2" }
+spine-neural = { path = "../spine-neural", version = "3.0.0" }
+spine-session = { path = "../../src/spine-session", version = "3.0.0" }
 serde.workspace = true
 log.workspace = true
 rand.workspace = true

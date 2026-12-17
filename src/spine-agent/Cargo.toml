@@ -19,14 +19,14 @@ default = []
 research = ["dep:spine-agentic"]
 
 [dependencies]
-spine-name = { path = "../spine-name", version = "2.0.2" }
-spine-authority = { path = "../spine-authority", version = "2.0.2" }
-spine-protocol = { path = "../spine-protocol", version = "2.0.2", default-features = false }
-spine-parser = { path = "../spine-parser", version = "2.0.2" }
-spine-compiler = { path = "../spine-compiler", version = "2.0.2" }
-spine-wasm = { path = "../spine-wasm", version = "2.0.2" }
-spine-agentic = { path = "../../research/spine-agentic", version = "2.0.2", optional = true }
-spine-transport = { path = "../spine-transport", version = "2.0.2" }
+spine-name = { path = "../spine-name", version = "3.0.0" }
+spine-authority = { path = "../spine-authority", version = "3.0.0" }
+spine-protocol = { path = "../spine-protocol", version = "3.0.0", default-features = false }
+spine-parser = { path = "../spine-parser", version = "3.0.0" }
+spine-compiler = { path = "../spine-compiler", version = "3.0.0" }
+spine-wasm = { path = "../spine-wasm", version = "3.0.0" }
+spine-agentic = { path = "../../research/spine-agentic", version = "3.0.0", optional = true }
+spine-transport = { path = "../spine-transport", version = "3.0.0" }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

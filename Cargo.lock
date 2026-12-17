@@ -4083,7 +4083,7 @@ dependencies = [
 
 [[package]]
 name = "spine-agent"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -4109,7 +4109,7 @@ dependencies = [
 
 [[package]]
 name = "spine-agentic"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4140,7 +4140,7 @@ dependencies = [
 
 [[package]]
 name = "spine-authority"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -4153,7 +4153,7 @@ dependencies = [
 
 [[package]]
 name = "spine-cache"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -4162,7 +4162,7 @@ dependencies = [
 
 [[package]]
 name = "spine-cbor"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "ciborium",
  "serde",
@@ -4172,7 +4172,7 @@ dependencies = [
 
 [[package]]
 name = "spine-cli"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4199,7 +4199,7 @@ dependencies = [
 
 [[package]]
 name = "spine-cluster"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -4218,7 +4218,7 @@ dependencies = [
 
 [[package]]
 name = "spine-compiler"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "nom 8.0.0",
@@ -4229,7 +4229,7 @@ dependencies = [
 
 [[package]]
 name = "spine-core"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4277,7 +4277,7 @@ dependencies = [
 
 [[package]]
 name = "spine-crypto"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "hkdf",
@@ -4301,7 +4301,7 @@ dependencies = [
 
 [[package]]
 name = "spine-ffi"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -4313,7 +4313,7 @@ dependencies = [
 
 [[package]]
 name = "spine-gateway"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "axum 0.8.9",
@@ -4345,7 +4345,7 @@ dependencies = [
 
 [[package]]
 name = "spine-gpu"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4355,7 +4355,7 @@ dependencies = [
 
 [[package]]
 name = "spine-grpc"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "async-stream",
  "bytes",
@@ -4376,7 +4376,7 @@ dependencies = [
 
 [[package]]
 name = "spine-human"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "cssparser",
@@ -4393,7 +4393,7 @@ dependencies = [
 
 [[package]]
 name = "spine-k8s"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4401,7 +4401,7 @@ dependencies = [
 
 [[package]]
 name = "spine-kernel"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "atomic",
  "bytemuck",
@@ -4415,7 +4415,7 @@ dependencies = [
 
 [[package]]
 name = "spine-knowledge"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4431,7 +4431,7 @@ dependencies = [
 
 [[package]]
 name = "spine-mechgen"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4441,7 +4441,7 @@ dependencies = [
 
 [[package]]
 name = "spine-mesh"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4469,7 +4469,7 @@ dependencies = [
 
 [[package]]
 name = "spine-name"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -4487,7 +4487,7 @@ dependencies = [
 
 [[package]]
 name = "spine-neural"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "rand 0.8.8",
  "serde",
@@ -4496,11 +4496,11 @@ dependencies = [
 
 [[package]]
 name = "spine-nostd"
-version = "2.0.2"
+version = "3.0.0"
 
 [[package]]
 name = "spine-parser"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "ego-tree",
@@ -4517,7 +4517,7 @@ dependencies = [
 
 [[package]]
 name = "spine-protocol"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "ciborium",
@@ -4543,7 +4543,7 @@ dependencies = [
 
 [[package]]
 name = "spine-protocol-research"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4567,7 +4567,7 @@ dependencies = [
 
 [[package]]
 name = "spine-recursive"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -4585,7 +4585,7 @@ dependencies = [
 
 [[package]]
 name = "spine-session"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "curve25519-dalek",
@@ -4602,7 +4602,7 @@ dependencies = [
 
 [[package]]
 name = "spine-storage"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "rocksdb",
@@ -4613,7 +4613,7 @@ dependencies = [
 
 [[package]]
 name = "spine-stream"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -4635,7 +4635,7 @@ dependencies = [
 
 [[package]]
 name = "spine-transport"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "bincode",
@@ -4666,7 +4666,7 @@ dependencies = [
 
 [[package]]
 name = "spine-wasm"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "anyhow",
  "log",
@@ -4680,7 +4680,7 @@ dependencies = [
 
 [[package]]
 name = "spine-web"
-version = "2.0.2"
+version = "3.0.0"
 dependencies = [
  "spine-agent",
  "spine-agentic",

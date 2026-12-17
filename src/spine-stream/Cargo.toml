@@ -3,7 +3,7 @@ name = "spine-stream"
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-version = "2.0.2"
+version = "3.0.0"
 readme = "README.md"
 edition = "2021"
 description = "High-performance streaming layer for SPINE bioinspired agentic web stack"
@@ -34,8 +34,8 @@ thiserror = "2.0"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # Internal dependencies
-spine-protocol = { path = "../spine-protocol", version = "2.0.2", default-features = false }
-spine-transport = { path = "../spine-transport", version = "2.0.2" }
+spine-protocol = { path = "../spine-protocol", version = "3.0.0", default-features = false }
+spine-transport = { path = "../spine-transport", version = "3.0.0" }
 
 [dev-dependencies]
 tokio-test = "0.4"
