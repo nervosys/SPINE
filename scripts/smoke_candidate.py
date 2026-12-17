@@ -49,11 +49,15 @@ def main():
         env["SPINE_MANAGED_CHILD"] = "1"
         used = set()
 
+        import random
+        rng = random.SystemRandom()
+
         def port(offsets=(0,)):
-            for _ in range(500):
-                with socket.socket() as probe:
-                    probe.bind(("127.0.0.1", 0))
-                    value = probe.getsockname()[1]
+            # Probe below Linux/macOS/Windows ephemeral ranges (20000..30900)
+            # so high Windows ephemeral counters never exceed 65535 - 1000.
+            base = rng.randrange(20000, 30000)
+            for step in range(0, 2000):
+                value = 20000 + ((base - 20000 + step * 4) % 10900)
                 if value + max(offsets) > 65535 or any(value + n in used for n in offsets):
                     continue
                 try:

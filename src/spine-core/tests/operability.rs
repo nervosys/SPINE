@@ -46,16 +46,25 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Reserve a base port where `port`, `port+1` (WS), and `port+2` (QUIC) are free.
+/// Reserve a base port where `port`, `port+1` (WS), `port+2` (QUIC), and
+/// `port+1000` (cluster port-offset validation) are simultaneously free.
+/// Probes `20_000..30_990` (below Linux/macOS/Windows OS ephemeral ranges) so
+/// high OS ephemeral counters never exhaust the retry budget.
 fn free_origin_port() -> u16 {
-    for _ in 0..256 {
-        let p = free_port();
-        if p > u16::MAX - 1004 {
-            continue;
-        }
-        if std::net::TcpListener::bind(("127.0.0.1", p + 1)).is_ok()
-            && std::net::TcpListener::bind(("127.0.0.1", p + 2)).is_ok()
-        {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static CURSOR: AtomicU16 = AtomicU16::new(0);
+    const RANGE_START: u16 = 20_000;
+    const RANGE_LEN: u16 = 10_980;
+    let seed = ((std::process::id() as u16).wrapping_mul(137)) % RANGE_LEN;
+    for _ in 0..2_500 {
+        let step = CURSOR.fetch_add(4, Ordering::Relaxed);
+        let p = RANGE_START + (seed.wrapping_add(step) % RANGE_LEN);
+        if let (Ok(_a), Ok(_b), Ok(_c), Ok(_d)) = (
+            std::net::TcpListener::bind(("127.0.0.1", p)),
+            std::net::TcpListener::bind(("127.0.0.1", p + 1)),
+            std::net::TcpListener::bind(("127.0.0.1", p + 2)),
+            std::net::TcpListener::bind(("127.0.0.1", p + 1000)),
+        ) {
             return p;
         }
     }
