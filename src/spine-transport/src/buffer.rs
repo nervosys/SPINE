@@ -5,7 +5,7 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 use crossbeam_queue::ArrayQueue;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{BufferAllocator, BufferStats};
 
@@ -13,137 +13,113 @@ use crate::{BufferAllocator, BufferStats};
 // RING BUFFER
 // =============================================================================
 
-/// Lock-free ring buffer for zero-copy I/O
-///
-/// Uses a pre-allocated circular buffer with atomic head/tail pointers.
-/// Suitable for single-producer single-consumer scenarios.
-pub struct RingBuffer {
-    /// Backing storage
+struct RingBufferInner {
     data: Box<[u8]>,
-    /// Capacity (power of 2 for fast modulo)
+    read_pos: usize,
+    write_pos: usize,
+}
+
+/// Thread-safe circular byte buffer for streaming I/O.
+///
+/// Uses a pre-allocated power-of-two circular buffer protected by a fast
+/// `parking_lot::Mutex` so shared `&self` access is sound across threads with
+/// zero `unsafe` code.
+pub struct RingBuffer {
+    inner: parking_lot::Mutex<RingBufferInner>,
     capacity: usize,
-    /// Mask for fast modulo (capacity - 1)
     mask: usize,
-    /// Read position
-    read_pos: AtomicUsize,
-    /// Write position  
-    write_pos: AtomicUsize,
 }
 
 impl RingBuffer {
     /// Create a new ring buffer with the given capacity (rounded up to power of 2)
     pub fn new(capacity: usize) -> Self {
-        let capacity = capacity.next_power_of_two();
+        let capacity = capacity.max(1).next_power_of_two();
         Self {
-            data: vec![0u8; capacity].into_boxed_slice(),
+            inner: parking_lot::Mutex::new(RingBufferInner {
+                data: vec![0u8; capacity].into_boxed_slice(),
+                read_pos: 0,
+                write_pos: 0,
+            }),
             capacity,
             mask: capacity - 1,
-            read_pos: AtomicUsize::new(0),
-            write_pos: AtomicUsize::new(0),
         }
     }
 
     /// Get available space for writing
     pub fn write_available(&self) -> usize {
-        let read = self.read_pos.load(Ordering::Acquire);
-        let write = self.write_pos.load(Ordering::Acquire);
-        self.capacity - (write.wrapping_sub(read))
+        let guard = self.inner.lock();
+        self.capacity - guard.write_pos.wrapping_sub(guard.read_pos)
     }
 
     /// Get available data for reading
     pub fn read_available(&self) -> usize {
-        let read = self.read_pos.load(Ordering::Acquire);
-        let write = self.write_pos.load(Ordering::Acquire);
-        write.wrapping_sub(read)
+        let guard = self.inner.lock();
+        guard.write_pos.wrapping_sub(guard.read_pos)
     }
 
     /// Write data to the buffer (returns bytes written)
     pub fn write(&self, data: &[u8]) -> usize {
-        let available = self.write_available();
+        let mut guard = self.inner.lock();
+        let available = self.capacity - guard.write_pos.wrapping_sub(guard.read_pos);
         let to_write = data.len().min(available);
 
         if to_write == 0 {
             return 0;
         }
 
-        let write = self.write_pos.load(Ordering::Acquire);
-        let start = write & self.mask;
-
-        // Handle wrap-around
+        let start = guard.write_pos & self.mask;
         if start + to_write <= self.capacity {
-            // Contiguous write
-            // SAFETY: We have exclusive write access to [start, start+to_write)
-            unsafe {
-                let dst = self.data.as_ptr().add(start) as *mut u8;
-                std::ptr::copy_nonoverlapping(data.as_ptr(), dst, to_write);
-            }
+            guard.data[start..start + to_write].copy_from_slice(&data[..to_write]);
         } else {
-            // Split write at boundary
             let first_part = self.capacity - start;
-            unsafe {
-                let dst1 = self.data.as_ptr().add(start) as *mut u8;
-                std::ptr::copy_nonoverlapping(data.as_ptr(), dst1, first_part);
-
-                let dst2 = self.data.as_ptr() as *mut u8;
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr().add(first_part),
-                    dst2,
-                    to_write - first_part,
-                );
-            }
+            guard.data[start..].copy_from_slice(&data[..first_part]);
+            guard.data[..to_write - first_part].copy_from_slice(&data[first_part..to_write]);
         }
 
-        self.write_pos
-            .store(write.wrapping_add(to_write), Ordering::Release);
+        guard.write_pos = guard.write_pos.wrapping_add(to_write);
         to_write
     }
 
     /// Read data from the buffer (returns bytes read)
     pub fn read(&self, buf: &mut [u8]) -> usize {
-        let available = self.read_available();
+        let mut guard = self.inner.lock();
+        let available = guard.write_pos.wrapping_sub(guard.read_pos);
         let to_read = buf.len().min(available);
 
         if to_read == 0 {
             return 0;
         }
 
-        let read = self.read_pos.load(Ordering::Acquire);
-        let start = read & self.mask;
-
-        // Handle wrap-around
+        let start = guard.read_pos & self.mask;
         if start + to_read <= self.capacity {
-            // Contiguous read
-            buf[..to_read].copy_from_slice(&self.data[start..start + to_read]);
+            buf[..to_read].copy_from_slice(&guard.data[start..start + to_read]);
         } else {
-            // Split read at boundary
             let first_part = self.capacity - start;
-            buf[..first_part].copy_from_slice(&self.data[start..]);
-            buf[first_part..to_read].copy_from_slice(&self.data[..to_read - first_part]);
+            buf[..first_part].copy_from_slice(&guard.data[start..]);
+            buf[first_part..to_read].copy_from_slice(&guard.data[..to_read - first_part]);
         }
 
-        self.read_pos
-            .store(read.wrapping_add(to_read), Ordering::Release);
+        guard.read_pos = guard.read_pos.wrapping_add(to_read);
         to_read
     }
 
     /// Peek at data without consuming it
     pub fn peek(&self, buf: &mut [u8]) -> usize {
-        let available = self.read_available();
+        let guard = self.inner.lock();
+        let available = guard.write_pos.wrapping_sub(guard.read_pos);
         let to_read = buf.len().min(available);
 
         if to_read == 0 {
             return 0;
         }
 
-        let read = self.read_pos.load(Ordering::Acquire);
-        let start = read & self.mask;
-
+        let start = guard.read_pos & self.mask;
         if start + to_read <= self.capacity {
-            buf[..to_read].copy_from_slice(&self.data[start..start + to_read]);
+            buf[..to_read].copy_from_slice(&guard.data[start..start + to_read]);
         } else {
             let first_part = self.capacity - start;
-            buf[..first_part].copy_from_slice(&self.data[start..]);
-            buf[first_part..to_read].copy_from_slice(&self.data[..to_read - first_part]);
+            buf[..first_part].copy_from_slice(&guard.data[start..]);
+            buf[first_part..to_read].copy_from_slice(&guard.data[..to_read - first_part]);
         }
 
         to_read
@@ -151,20 +127,17 @@ impl RingBuffer {
 
     /// Skip n bytes in the read buffer
     pub fn skip(&self, n: usize) -> usize {
-        let available = self.read_available();
+        let mut guard = self.inner.lock();
+        let available = guard.write_pos.wrapping_sub(guard.read_pos);
         let to_skip = n.min(available);
-
-        let read = self.read_pos.load(Ordering::Acquire);
-        self.read_pos
-            .store(read.wrapping_add(to_skip), Ordering::Release);
-
+        guard.read_pos = guard.read_pos.wrapping_add(to_skip);
         to_skip
     }
 
     /// Clear the buffer
     pub fn clear(&self) {
-        let write = self.write_pos.load(Ordering::Acquire);
-        self.read_pos.store(write, Ordering::Release);
+        let mut guard = self.inner.lock();
+        guard.read_pos = guard.write_pos;
     }
 
     /// Get capacity
@@ -182,10 +155,6 @@ impl RingBuffer {
         self.write_available() == 0
     }
 }
-
-// SAFETY: RingBuffer uses atomic operations for synchronization
-unsafe impl Send for RingBuffer {}
-unsafe impl Sync for RingBuffer {}
 
 // =============================================================================
 // SLAB ALLOCATOR

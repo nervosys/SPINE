@@ -124,21 +124,18 @@ impl LatentVector {
             .sqrt()
     }
 
-    /// Serialize to bytes
+    /// Serialize to bytes (little-endian IEEE 754 `f32` elements).
     #[inline]
     pub fn to_bytes(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(4 + self.data.len() * 4);
         buf.put_u32_le(self.dimensions);
-        // Bulk copy using unsafe transmute for zero-cost serialization
-        // Safety: f32 and [u8; 4] have same size and alignment is handled by put_slice
-        let slice = unsafe {
-            std::slice::from_raw_parts(self.data.as_ptr() as *const u8, self.data.len() * 4)
-        };
-        buf.put_slice(slice);
+        for &val in &self.data {
+            buf.put_slice(&val.to_le_bytes());
+        }
         buf.freeze()
     }
 
-    /// Deserialize from bytes
+    /// Deserialize from bytes (little-endian IEEE 754 `f32` elements).
     #[inline]
     pub fn from_bytes(mut data: Bytes) -> StreamResult<Self> {
         if data.len() < 4 {
@@ -148,7 +145,9 @@ impl LatentVector {
         }
 
         let dimensions = data.get_u32_le();
-        let expected_len = dimensions as usize * 4;
+        let expected_len = (dimensions as usize).checked_mul(4).ok_or_else(|| {
+            StreamError::InvalidMessage("latent vector dimension overflow".into())
+        })?;
 
         if data.len() < expected_len {
             return Err(StreamError::InvalidMessage(
@@ -156,17 +155,10 @@ impl LatentVector {
             ));
         }
 
-        // Bulk copy using unsafe transmute for zero-cost deserialization
-        let mut vector_data = vec![0.0f32; dimensions as usize];
-        // Safety: f32 and [u8; 4] have same size
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                data.as_ptr(),
-                vector_data.as_mut_ptr() as *mut u8,
-                expected_len,
-            );
+        let mut vector_data = Vec::with_capacity(dimensions as usize);
+        for _ in 0..dimensions {
+            vector_data.push(data.get_f32_le());
         }
-        data.advance(expected_len);
 
         Ok(Self {
             id: Uuid::new_v4(),

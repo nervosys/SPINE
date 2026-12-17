@@ -29,6 +29,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+static PROCESS_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -314,6 +316,7 @@ async fn sqlite_durability_migration_and_encrypted_backup_restore() {
 
 #[tokio::test]
 async fn sustained_load_metrics_and_crash_recovery_over_real_process() {
+    let _isolated = PROCESS_TEST.lock().await;
     tokio::time::timeout(Duration::from_secs(180), async {
         let dir = tempfile::tempdir().unwrap();
         let origin_port = free_origin_port();
@@ -491,4 +494,128 @@ async fn sustained_load_metrics_and_crash_recovery_over_real_process() {
     })
     .await
     .expect("sustained load & crash recovery test timed out");
+}
+
+#[tokio::test]
+async fn native_edge_cases_malformed_frames_interrupted_chunks_and_consumer_cancel() {
+    let _isolated = PROCESS_TEST.lock().await;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let dir = tempfile::tempdir().unwrap();
+        let origin_port = free_origin_port();
+        let mut metrics_port = free_port();
+        while (origin_port..=origin_port + 2).contains(&metrics_port) {
+            metrics_port = free_port();
+        }
+        let db_path = dir.path().join("edge-cases.db");
+
+        let mut config = spine_core::SpineConfig::default();
+        config.server.host = "127.0.0.1".into();
+        config.server.port = origin_port;
+        config.server.metrics_port = metrics_port;
+        config.namespace.enabled = false;
+        config.namespace.records_path = db_path.to_string_lossy().into_owned();
+        std::fs::write(
+            dir.path().join("spine.toml"),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        let mut node = NodeGuard::launch(dir.path());
+        let mut publisher = connect_node(&mut node, origin_port).await;
+
+        // 1. Malformed frame (invalid protocol version 0xFF) is closed cleanly without harming the server.
+        {
+            let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", origin_port))
+                .await
+                .unwrap();
+            // length = 11 (header only), version = 0xFF, type = HELLO (0x01), flags = 0, req_id = 0
+            let bad_header: [u8; 15] = [0, 0, 0, 11, 0xFF, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0];
+            raw.write_all(&bad_header).await.unwrap();
+            let mut buf = [0u8; 256];
+            let n = tokio::time::timeout(Duration::from_secs(5), raw.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            // Server replies with CLOSE (frame_type == 0x03) or closes EOF cleanly.
+            if n >= 6 {
+                assert_eq!(buf[5], 0x03, "expected CLOSE frame for unsupported version");
+            }
+        }
+
+        // 2. Publish a multi-chunk (>150 KiB) resource, interrupt transfer after chunk 0,
+        //    then verify a new client downloads and verifies all chunks intact.
+        let key = SigningKey::from_bytes(&[240; 32]);
+        let pubkey = key.verifying_key().to_bytes();
+        let big_payload: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        let big_hash = resource_id("application/octet-stream", &big_payload).unwrap();
+        let big_name = SpineUri::did(pubkey).with_path("/large.bin");
+        let mut record = NameRecord::new(big_name.clone(), 1, unix_now())
+            .unwrap()
+            .with_content_hash(big_hash)
+            .with_endpoint(Endpoint::new("tcp", format!("127.0.0.1:{origin_port}")));
+        record.sign(&key).unwrap();
+        publisher
+            .publish_resource(&record, "application/octet-stream", big_payload.clone())
+            .await
+            .unwrap();
+
+        // Client A reads ONLY the first 16 KiB chunk over raw spine-wire and drops the socket mid-transfer.
+        {
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", origin_port))
+                .await
+                .unwrap();
+            let mut conn = spine_protocol::native::client_connect(stream)
+                .await
+                .unwrap();
+            let req = spine_protocol::frame::Frame {
+                frame_type: spine_protocol::frame::FrameType::Request,
+                request_id: 1,
+                body: spine_protocol::native::encode_command(
+                    &spine_protocol::BrowserCommand::ReadResource {
+                        hash: big_hash,
+                        offset: 0,
+                        max_bytes: 16_384,
+                    },
+                )
+                .unwrap(),
+            };
+            spine_protocol::native::send_bounded(&mut conn, req)
+                .await
+                .unwrap();
+            let reply_frame = conn.recv().await.unwrap().unwrap();
+            let reply: spine_protocol::body::Reply<spine_protocol::resource::ResourceChunk> =
+                spine_protocol::native::decode_reply(&reply_frame.body).unwrap();
+            let chunk = match reply {
+                spine_protocol::body::Reply::Ok(c) => c,
+                other => panic!("expected first chunk, got {other:?}"),
+            };
+            assert_eq!(chunk.data.len(), 16_384);
+            assert!(!chunk.complete);
+            // Send StreamCancel for an in-flight/cancelled id and drop connection abruptly.
+            let cancel = spine_protocol::frame::Frame {
+                frame_type: spine_protocol::frame::FrameType::StreamCancel,
+                request_id: 1,
+                body: spine_protocol::cbor::to_vec(&spine_protocol::StreamCancel {
+                    reason: Some("consumer cancelled".into()),
+                })
+                .unwrap(),
+            };
+            let _ = spine_protocol::native::send_bounded(&mut conn, cancel).await;
+            drop(conn);
+        }
+
+        // Client B connects cleanly and retrieves the complete multi-chunk resource intact.
+        let mut reader = connect_retry(origin_port).await;
+        let full = reader.read_resource(record).await.unwrap();
+        assert_eq!(full.data.len(), big_payload.len());
+        assert_eq!(full.data, big_payload);
+        assert!(verify_resource(&big_hash, &full.content_type, &full.data).is_ok());
+
+        // 3. Server stays healthy after malformed frames, cancelled transfers, and dropped sockets.
+        assert!(reader.ping().await.is_ok());
+    })
+    .await
+    .expect("native edge cases test timed out");
 }
