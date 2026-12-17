@@ -1,0 +1,22 @@
+{
+  "channel_context_utf8": "spine-session-vector-channel-v2",
+  "exporter_context_utf8": "v2",
+  "exporter_hex": "839714e5f64315966afd28f9dffd448cfe4d0380c71b0acff5ff85b010d7ffd5",
+  "exporter_label_utf8": "test-export",
+  "frame0_ct_hex": "00000000000000007e3ddaa40241ce7f1d8125ed8bab81cb4dc996c798ea8d4b82300cf1749d00998021aed666",
+  "frame0_plaintext_utf8": "deterministic frame 0",
+  "handshake_hash_hex": "577a6530afc89adf28ccea34e3109aeedeab9b13f60fa8104e537107a0855901",
+  "initiator_rng_seed_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+  "initiator_seed_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+  "msg1_len": 1242,
+  "msg1_sha256": "2062cdcda7bda59203415121e8f4ec1eaabf4854df254238730e0dcf1a287c60",
+  "msg2_len": 1260,
+  "msg2_sha256": "ad7517e4080c55e9651b331dbe27d57d63f65bae77aad51ea33563c5436219f6",
+  "msg3_len": 168,
+  "msg3_sha256": "cbd6348805ffe684a806195fbf72f528fd7dba270bb3f15da3e38c72b19ea17d",
+  "protocol_label": "spine-mesh-noise-v2\\0",
+  "responder_rng_seed_hex": "4444444444444444444444444444444444444444444444444444444444444444",
+  "responder_seed_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+  "spec": "docs/spec/01-session.md",
+  "status": "provisional"
+}

@@ -2903,8 +2903,19 @@ async fn main() -> Result<()> {
                             .await
                             {
                                 Ok(Ok((send, recv))) => {
+                                    let mut cb = [0u8; 32];
+                                    let channel_binding = connection
+                                        .export_keying_material(
+                                            &mut cb,
+                                            spine_protocol::identify::WIRE_CHANNEL_BINDING_LABEL,
+                                            &[],
+                                        )
+                                        .ok()
+                                        .map(|()| cb.to_vec())
+                                        .unwrap_or_default();
                                     let stream = spine_transport::QuicStream::new(send, recv);
-                                    serve_native(stream, quic_state).await;
+                                    serve_native_with_channel(stream, quic_state, channel_binding)
+                                        .await;
                                 }
                                 Ok(Err(e)) => debug!("QUIC stream accept failed: {e}"),
                                 Err(_) => debug!("QUIC stream accept deadline exceeded"),
@@ -3039,7 +3050,8 @@ async fn main() -> Result<()> {
                     if let Some(acceptor) = tls_acceptor {
                         match tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(socket)).await {
                             Ok(Ok(tls_stream)) => {
-                                serve_native(tls_stream, conn_state.clone()).await;
+                                let cb = tls_server_channel_binding(&tls_stream);
+                                serve_native_with_channel(tls_stream, conn_state.clone(), cb).await;
                             }
                             Ok(Err(e)) => debug!("TLS handshake failed: {}", e),
                             Err(_) => debug!("TLS handshake deadline exceeded"),
@@ -3066,7 +3078,10 @@ async fn main() -> Result<()> {
                     let _admission = admission;
                     if let Some(acceptor) = acceptor {
                         match tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(socket)).await {
-                            Ok(Ok(stream)) => handle_websocket(stream, conn_state).await,
+                            Ok(Ok(stream)) => {
+                                let cb = tls_server_channel_binding(&stream);
+                                handle_websocket_with_channel(stream, conn_state, cb).await;
+                            }
                             Ok(Err(e)) => debug!("WebSocket TLS handshake failed: {e}"),
                             Err(_) => debug!("WebSocket TLS handshake deadline exceeded"),
                         }
@@ -3086,8 +3101,35 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// Export the 32-byte RFC 5705 TLS 1.3 channel binding for a server TLS stream.
+fn tls_server_channel_binding(
+    stream: &tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+) -> Vec<u8> {
+    let mut cb = [0u8; 32];
+    stream
+        .get_ref()
+        .1
+        .export_keying_material(
+            &mut cb,
+            spine_protocol::identify::WIRE_CHANNEL_BINDING_LABEL,
+            None,
+        )
+        .map(|out| out.to_vec())
+        .unwrap_or_default()
+}
+
 async fn handle_websocket<S>(stream: S, state: Arc<BrowserState>)
 where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    handle_websocket_with_channel(stream, state, Vec::new()).await;
+}
+
+async fn handle_websocket_with_channel<S>(
+    stream: S,
+    state: Arc<BrowserState>,
+    channel_binding: Vec<u8>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     match tokio::time::timeout(
@@ -3097,7 +3139,7 @@ where
     .await
     {
         Ok(Ok(bridge)) => {
-            serve_native(WebSocketStream::new(bridge), state).await;
+            serve_native_with_channel(WebSocketStream::new(bridge), state, channel_binding).await;
         }
         Ok(Err(e)) => debug!("WebSocket upgrade failed: {e}"),
         Err(_) => debug!("WebSocket upgrade deadline exceeded"),
@@ -3109,6 +3151,13 @@ where
 /// client that does not complete it is sent `CLOSE(timeout)` and dropped, which
 /// releases its admission when the caller's task ends.
 async fn serve_native<S>(stream: S, state: Arc<BrowserState>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_native_with_channel(stream, state, Vec::new()).await;
+}
+
+async fn serve_native_with_channel<S>(stream: S, state: Arc<BrowserState>, channel_binding: Vec<u8>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -3125,6 +3174,12 @@ where
     local.authority = state.authority.mode();
     match Connection::server_handshake(stream, &local, deadline).await {
         Ok(mut conn) => {
+            if !channel_binding.is_empty() {
+                if let Err(e) = conn.set_channel_binding(channel_binding) {
+                    debug!("invalid server channel binding: {e}");
+                    return;
+                }
+            }
             // Admission refused after the handshake: the daemon is draining.
             if state
                 .shutting_down

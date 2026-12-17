@@ -142,6 +142,21 @@ impl AgentClient<TcpStream> {
     }
 }
 
+/// Export the 32-byte RFC 5705 TLS 1.3 channel binding value for a client TLS stream.
+fn tls_channel_binding(stream: &tokio_rustls::client::TlsStream<TcpStream>) -> Vec<u8> {
+    let mut cb = [0u8; 32];
+    stream
+        .get_ref()
+        .1
+        .export_keying_material(
+            &mut cb,
+            spine_protocol::identify::WIRE_CHANNEL_BINDING_LABEL,
+            None,
+        )
+        .map(|out| out.to_vec())
+        .unwrap_or_default()
+}
+
 impl AgentClient<tokio_rustls::client::TlsStream<TcpStream>> {
     /// Connect to a SPINE server using TLS (optionally with mTLS)
     pub async fn connect_tls(
@@ -214,7 +229,79 @@ impl AgentClient<tokio_rustls::client::TlsStream<TcpStream>> {
         .await
         .map_err(|_| anyhow::anyhow!("native TLS handshake deadline exceeded"))??;
 
-        Self::over(tls_stream).await
+        let channel_binding = tls_channel_binding(&tls_stream);
+        Self::over_with_identity_and_channel(tls_stream, None, &channel_binding).await
+    }
+
+    /// Connect to a SPINE server over TLS and prove `identity` with a
+    /// TLS-channel-bound `IDENTIFY` frame (`EXPORTER-spine-wire-v1`).
+    pub async fn connect_tls_with_identity(
+        addr: &str,
+        domain: &str,
+        ca_path: Option<&std::path::Path>,
+        client_cert: Option<(&std::path::Path, &std::path::Path)>,
+        identity: &SigningKey,
+    ) -> anyhow::Result<Self> {
+        let mut root_store = RootCertStore::empty();
+        if let Some(ca) = ca_path {
+            let certs: Vec<_> = CertificateDer::pem_reader_iter(std::fs::File::open(ca)?)
+                .filter_map(Result::ok)
+                .collect();
+            for cert in certs {
+                root_store.add(cert)?;
+            }
+        } else {
+            let loaded = rustls_native_certs::load_native_certs();
+            for error in &loaded.errors {
+                tracing::warn!(%error, "skipping a system root certificate source");
+            }
+            if loaded.certs.is_empty() && !loaded.errors.is_empty() {
+                anyhow::bail!(
+                    "could not load any system root certificates ({} error(s), first: {})",
+                    loaded.errors.len(),
+                    loaded.errors[0]
+                );
+            }
+            for cert in loaded.certs {
+                root_store.add(cert)?;
+            }
+        }
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = if let Some((cert_path, key_path)) = client_cert {
+            let certs: Vec<CertificateDer<'static>> =
+                CertificateDer::pem_reader_iter(std::fs::File::open(cert_path)?)
+                    .filter_map(Result::ok)
+                    .collect();
+            let key: PrivateKeyDer<'static> =
+                PrivatePkcs8KeyDer::pem_reader_iter(std::fs::File::open(key_path)?)
+                    .find_map(Result::ok)
+                    .ok_or_else(|| anyhow::anyhow!("No key"))?
+                    .into();
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
+                .with_root_certificates(root_store)
+                .with_client_auth_cert(certs, key)?
+        } else {
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
+                .with_root_certificates(root_store)
+                .with_no_client_auth()
+        };
+        let connector = TlsConnector::from(Arc::new(config));
+        let stream =
+            tokio::time::timeout(std::time::Duration::from_secs(10), TcpStream::connect(addr))
+                .await
+                .map_err(|_| anyhow::anyhow!("native connection deadline exceeded"))??;
+        let domain = ServerName::try_from(domain.to_owned())?;
+        let tls_stream = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            connector.connect(domain, stream),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("native TLS handshake deadline exceeded"))??;
+
+        let channel_binding = tls_channel_binding(&tls_stream);
+        Self::over_with_identity_and_channel(tls_stream, Some(identity), &channel_binding).await
     }
 
     /// Connect to a SPINE server over TLS with automatic retry and exponential backoff.
@@ -294,7 +381,19 @@ where
     /// that cannot verify the proof closes the connection with
     /// `protocol_violation`, which the first later call reports.
     pub async fn over_with_identity(stream: S, identity: &SigningKey) -> anyhow::Result<Self> {
-        let conn = native::client_connect_with_identity(stream, Some(identity)).await?;
+        Self::over_with_identity_and_channel(stream, Some(identity), &[]).await
+    }
+
+    /// Like [`AgentClient::over_with_identity`], binding `IDENTIFY` to an outer
+    /// transport `channel_binding` (such as an RFC 5705 TLS 1.3 exporter value).
+    pub async fn over_with_identity_and_channel(
+        stream: S,
+        identity: Option<&SigningKey>,
+        channel_binding: &[u8],
+    ) -> anyhow::Result<Self> {
+        let conn =
+            native::client_connect_with_identity_and_channel(stream, identity, channel_binding)
+                .await?;
         Ok(Self {
             conn,
             ping_counter: 0,

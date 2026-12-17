@@ -1,78 +1,72 @@
-//! An authenticated, forward-secret channel for the mesh.
+//! Authenticated, forward-secret hybrid session channel (`spine-mesh-noise-v2`).
 //!
-//! The mesh socket layer carries signed envelopes, so records could never be
-//! forged over it — but it was plaintext, which leaks the thing agents most
-//! need kept private: *what they are looking for*. A passive observer of
-//! resolution traffic learns which names an agent resolves and which
-//! capabilities it hunts for, and that is a direct read on the agent's task.
-//! Confidentiality here is not defence-in-depth; it is the point.
+//! ## Construction: Noise XX-style Hybrid X25519 + ML-KEM-768
 //!
-//! ## The construction
-//!
-//! A signed ephemeral KEM exchange — the classic "sign your ephemeral key"
-//! pattern, with ML-KEM-768 (FIPS 203) as the KEM and Ed25519 for authentication.
-//! Both are already vetted primitives used elsewhere in this workspace.
+//! Replaces the earlier 2-message ML-KEM-only handshake (`spine-mesh-hs-v1`)
+//! with a 3-message Noise XX-style transcript construction combining classical
+//! X25519 (RFC 7748) and post-quantum ML-KEM-768 (FIPS 203), authenticated by
+//! strict Ed25519 signatures over canonical public keys:
 //!
 //! ```text
-//! Initiator                                            Responder
-//!   ephemeral (ek, dk) ← ML-KEM-768.generate()
-//!   ── InitiatorHello { ek, id_i, sig_i } ──────────────────►
-//!                                    verify sig_i over (label ‖ ek ‖ id_i)
-//!                                    (ct, ss) ← Encapsulate(ek)
-//!   ◄──────────── ResponderFinish { ct, id_r, sig_r } ──────
-//!   verify sig_r over (label ‖ H(msg1) ‖ ct ‖ id_r)
-//!   ss ← Decapsulate(dk, ct)
+//! SymmetricState initialized with:
+//!   h_0  = SHA-256(PROTOCOL_LABEL || prologue_channel_binding)
+//!   ck_0 = h_0
 //!
-//!   transcript = SHA-256(msg1 ‖ msg2)
-//!   HKDF-SHA256(salt = transcript, ikm = ss)
-//!     ├─ "spine-mesh-i2r" → initiator→responder key
-//!     └─ "spine-mesh-r2i" → responder→initiator key
+//! Initiator                                            Responder
+//!   e_i ← X25519.ephemeral()
+//!   (dk, ek) ← ML-KEM-768.generate()
+//!   ── Msg 1: [label, E_i, ek] ─────────────────────────────►
+//!                                    h ← MixHash(msg1)
+//!                                    e_r ← X25519.ephemeral()
+//!                                    x_ss ← X25519(e_r, E_i)  [reject 0]
+//!                                    (ct, pq_ss) ← ML-KEM-768.encaps(ek)
+//!                                    h ← MixHash(E_r); h ← MixHash(ct)
+//!                                    (ck, k2) ← MixKey(x_ss || pq_ss)
+//!                                    sig_r ← Ed25519.sign(RESP_SIG || h || id_r)
+//!                                    enc_r ← AEAD(k2, n=0, aad=h, id_r || sig_r)
+//!                                    h ← MixHash(enc_r)
+//!   ◄─────────────── Msg 2: [label, E_r, ct, enc_r] ────────
+//!   verify E_r, ct, decrypt enc_r, check canonical id_r + expected_peer + sig_r
+//!   (ck, k3) ← MixKey(MSG3_DOMAIN)
+//!   confirm_i ← HKDF(ck, CONFIRM_DOMAIN || h)
+//!   sig_i ← Ed25519.sign(INIT_SIG || h || id_i)
+//!   enc_i ← AEAD(k3, n=0, aad=h, id_i || sig_i || confirm_i)
+//!   h ← MixHash(enc_i)
+//!   ── Msg 3: [label, enc_i] ───────────────────────────────►
+//!                                    decrypt enc_i, check canonical id_i + sig_i
+//!                                    constant-time verify confirm_i
+//!                                    h ← MixHash(enc_i)
+//!
+//! Both sides split (ck, h) via HKDF-SHA256(salt = h, ikm = ck):
+//!   ├─ INFO_I2R      → initiator→responder AES-256-GCM key
+//!   ├─ INFO_R2I      → responder→initiator AES-256-GCM key
+//!   └─ INFO_EXPORTER → 32-byte session exporter secret
 //! ```
 //!
-//! **Forward secrecy** comes from the KEM keypair being ephemeral per
-//! connection: recovering a node's long-term Ed25519 key later reveals nothing
-//! about past traffic, because that key only ever signed, never decrypted.
+//! ## Security properties
 //!
-//! That argument rests entirely on the ephemeral keypair being unguessable, so
-//! it is generated from the operating system's CSPRNG and from nothing else.
-//! [`Initiator::start_with_rng`] and [`Responder::accept_with_rng`] exist for
-//! deterministic tests and are bounded on [`CryptoRng`] precisely so the seam
-//! cannot quietly become the production path.
+//! - **Hybrid forward secrecy**: traffic remains confidential if either X25519
+//!   or ML-KEM-768 remains secure, and recovering long-term Ed25519 signing
+//!   keys compromises neither past handshakes nor past frames.
+//! - **Identity hiding**: neither `id_i` nor `id_r` appears in cleartext; both
+//!   are encrypted under the hybrid ephemeral secret.
+//! - **Channel binding**: callers running over TLS/QUIC supply an RFC 5705
+//!   exporter value as the handshake prologue so a TLS-terminating relay
+//!   cannot splice a handshake across channels.
+//! - **Replay protection & mutual key confirmation**: Msg 3 binds initiator
+//!   identity and a 32-byte key confirmation tag to responder freshness (`E_r`,
+//!   `ct`), so replaying Msg 1 cannot complete a session.
+//! - **Forward-secret key ratcheting**: directional traffic keys ratchet
+//!   deterministically via HKDF-SHA256 every `rekey_interval` frames (default
+//!   `2^20`), wiping previous keys immediately.
 //!
-//! **Authentication binds to mesh identity.** The Ed25519 key that signs the
-//! handshake is the same key that places a node in the DHT keyspace and signs
-//! its name records, so "the peer I dialed" and "the peer whose records I trust"
-//! are the same fact. A dialer passes the identity it expects and the handshake
-//! fails if the far end cannot prove it.
-//!
-//! **Session binding.** The responder's signature covers a hash of the
-//! initiator's message, which contains a freshly generated ephemeral key, so a
-//! recorded `ResponderFinish` cannot be replayed into a different session.
-//!
-//! ## What this is not
-//!
-//! A recorded `InitiatorHello` *can* be replayed to a responder, which will
-//! complete a handshake with it. This gains an attacker nothing: without the
-//! ephemeral decapsulation key it cannot derive the session key, so it cannot
-//! send or read a single frame. Eliminating even that would need a third
-//! message or a responder-supplied nonce, and neither is worth the round trip.
-//!
-//! This construction uses standard primitives in a standard arrangement, but it
-//! **has not had external cryptographic review**. It is appropriate for a mesh
-//! whose payloads are independently signed; it is not a substitute for TLS in a
-//! setting where the transport is the only thing standing between an adversary
-//! and unauthenticated data.
-//!
-//! That warning has already been earned once. Until Phase 42 the ephemeral
-//! keypair came from `StdRng::seed_from_u64(n)`, where the listener passed a
-//! counter starting at zero — so the Nth connection a node accepted after
-//! start-up always used the same keypair, and anyone able to count connections
-//! could reconstruct the session key. The arrangement was standard; the
-//! randomness was not. Every property below rests on primitives being fed what
-//! they require, which is the part a reader should check hardest.
+//! Provisional: the owner's to overturn (tracked for independent review in
+//! `HANDSHAKE-REVIEW.md`).
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
+use curve25519_dalek::constants::X25519_BASEPOINT;
+use curve25519_dalek::montgomery::MontgomeryPoint;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hkdf::Hkdf;
 use ml_kem::kem::{Decapsulate, DecapsulationKey, Encapsulate, EncapsulationKey};
@@ -82,24 +76,60 @@ use rand::{CryptoRng, RngCore};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-/// Domain separator. Changing it makes old and new implementations refuse to
-/// talk rather than silently negotiate something neither intended.
-pub const PROTOCOL_LABEL: &[u8] = b"spine-mesh-hs-v1";
+/// Domain separator for the Noise XX hybrid handshake (`v2`).
+pub const PROTOCOL_LABEL: &[u8] = b"spine-mesh-noise-v2\0";
 
-const LABEL_INITIATOR: &[u8] = b"spine-mesh-hs-v1/initiator";
-const LABEL_RESPONDER: &[u8] = b"spine-mesh-hs-v1/responder";
-const INFO_I2R: &[u8] = b"spine-mesh-i2r";
-const INFO_R2I: &[u8] = b"spine-mesh-r2i";
+/// Domain separator for HKDF chaining-key mixing.
+pub const DOMAIN_MIX_KEY: &[u8] = b"spine-session-mixkey-v2\0";
 
+/// Domain separator for responder Ed25519 transcript signature.
+pub const DOMAIN_RESP_SIG: &[u8] = b"spine-session-resp-sig-v2\0";
+
+/// Domain separator for initiator Ed25519 transcript signature.
+pub const DOMAIN_INIT_SIG: &[u8] = b"spine-session-init-sig-v2\0";
+
+/// Domain separator for Message 3 AEAD key derivation.
+pub const DOMAIN_MSG3_KEY: &[u8] = b"spine-session-msg3-v2\0";
+
+/// Domain separator for Message 3 initiator key confirmation tag.
+pub const DOMAIN_CONFIRM: &[u8] = b"spine-session-confirm-v2\0";
+
+/// Domain separator for initiator-to-responder traffic key derivation.
+pub const DOMAIN_INFO_I2R: &[u8] = b"spine-session-i2r-v2\0";
+
+/// Domain separator for responder-to-initiator traffic key derivation.
+pub const DOMAIN_INFO_R2I: &[u8] = b"spine-session-r2i-v2\0";
+
+/// Domain separator for session exporter root derivation.
+pub const DOMAIN_INFO_EXPORTER: &[u8] = b"spine-session-exporter-root-v2\0";
+
+/// Domain separator for directional key ratcheting (`Session::rekey`).
+pub const DOMAIN_REKEY: &[u8] = b"spine-session-rekey-v2\0";
+
+/// Domain separator for [`Session::export_keying_material`].
+pub const DOMAIN_EXPORT: &[u8] = b"spine-session-export-v2\0";
+
+/// X25519 public key size (RFC 7748).
+const X25519_LEN: usize = 32;
 /// ML-KEM-768 encapsulation key size (FIPS 203).
 const EK_LEN: usize = 1184;
 /// ML-KEM-768 ciphertext size (FIPS 203).
 const CT_LEN: usize = 1088;
 const ED25519_PUB: usize = 32;
 const ED25519_SIG: usize = 64;
+const AEAD_TAG: usize = 16;
+const CONFIRM_LEN: usize = 32;
+const ENC_RESP_LEN: usize = ED25519_PUB + ED25519_SIG + AEAD_TAG;
+const ENC_INIT_LEN: usize = ED25519_PUB + ED25519_SIG + CONFIRM_LEN + AEAD_TAG;
+
+/// Default frame interval between automatic forward-secret key ratchets (2^20 frames).
+pub const DEFAULT_REKEY_INTERVAL: u64 = 1 << 20;
 
 /// Largest handshake message accepted, bounding an allocation before it is made.
 pub const MAX_HANDSHAKE_BYTES: usize = 4096;
+
+/// Largest channel-binding prologue accepted.
+pub const MAX_CHANNEL_CONTEXT_BYTES: usize = 256;
 
 /// What can go wrong establishing or using a secure channel.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -116,8 +146,14 @@ pub enum HandshakeError {
     #[error("peer identity {got} is not the expected {expected}")]
     WrongPeer { expected: String, got: String },
 
-    #[error("key encapsulation failed")]
+    #[error("key encapsulation or exchange failed")]
     KemFailure,
+
+    #[error("weak or contributory-zero X25519 ephemeral key rejected")]
+    WeakKey,
+
+    #[error("key confirmation tag did not verify")]
+    KeyConfirmationFailed,
 
     #[error("frame failed authentication — corrupted, replayed, or tampered with")]
     BadFrame,
@@ -128,6 +164,47 @@ pub enum HandshakeError {
 
 fn hex16(bytes: &[u8]) -> String {
     bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Constant-time check that `bytes` is not all-zero (RFC 7748 small-order check).
+fn is_all_zero_ct(bytes: &[u8; 32]) -> bool {
+    let mut acc = 0u8;
+    for &b in bytes {
+        acc |= b;
+    }
+    acc == 0
+}
+
+/// Constant-time equality for 32-byte tags.
+fn eq_ct(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// RFC 8032 section 5.1.3 canonical Ed25519 `y < 2^255 - 19` check (P62).
+fn is_canonical_ed25519(bytes: &[u8; 32]) -> bool {
+    // Field prime p = 2^255 - 19 in little-endian:
+    // bytes[0] = 0xed, bytes[1..31] = 0xff, bytes[31] = 0x7f.
+    // The top bit of byte 31 is the sign bit of x, so mask it off for y.
+    const P_MINUS_1: [u8; 32] = [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ];
+    let mut y = *bytes;
+    y[31] &= 0x7f;
+    for i in (0..32).rev() {
+        if y[i] < P_MINUS_1[i] {
+            return true;
+        }
+        if y[i] > P_MINUS_1[i] {
+            return false;
+        }
+    }
+    true
 }
 
 // ───────────────────────────────── Encoding ─────────────────────────────────
@@ -152,14 +229,11 @@ fn take_field<'a>(buf: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], Handsha
     Ok(field)
 }
 
-fn transcript_hash(bytes: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    h.finalize().into()
-}
-
 fn verifying_key(bytes: &[u8]) -> Result<VerifyingKey, HandshakeError> {
     let arr: [u8; 32] = bytes.try_into().map_err(|_| HandshakeError::Malformed)?;
+    if !is_canonical_ed25519(&arr) {
+        return Err(HandshakeError::BadSignature);
+    }
     VerifyingKey::from_bytes(&arr).map_err(|_| HandshakeError::BadSignature)
 }
 
@@ -169,17 +243,148 @@ fn check_signature(vk: &VerifyingKey, message: &[u8], sig: &[u8]) -> Result<(), 
         .map_err(|_| HandshakeError::BadSignature)
 }
 
+// ──────────────────────────── Noise SymmetricState ──────────────────────────
+
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+struct SymmetricState {
+    ck: [u8; 32],
+    h: [u8; 32],
+}
+
+impl SymmetricState {
+    fn initialize(channel_context: &[u8]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(PROTOCOL_LABEL);
+        hasher.update((channel_context.len() as u32).to_be_bytes());
+        hasher.update(channel_context);
+        let h: [u8; 32] = hasher.finalize().into();
+        Self { ck: h, h }
+    }
+
+    fn mix_hash(&mut self, data: &[u8]) {
+        let mut hasher = Sha256::new();
+        hasher.update(self.h);
+        hasher.update((data.len() as u32).to_be_bytes());
+        hasher.update(data);
+        self.h = hasher.finalize().into();
+    }
+
+    fn mix_key(&mut self, ikm: &[u8]) -> [u8; 32] {
+        let hk = Hkdf::<Sha256>::new(Some(&self.ck), ikm);
+        let mut okm = [0u8; 64];
+        hk.expand(DOMAIN_MIX_KEY, &mut okm).expect("HKDF expand 64");
+        self.ck.copy_from_slice(&okm[..32]);
+        let mut temp_k = [0u8; 32];
+        temp_k.copy_from_slice(&okm[32..]);
+        okm.zeroize();
+        temp_k
+    }
+
+    fn confirm_tag(&self) -> [u8; 32] {
+        let hk = Hkdf::<Sha256>::new(Some(&self.h), &self.ck);
+        let mut tag = [0u8; 32];
+        hk.expand(DOMAIN_CONFIRM, &mut tag).expect("HKDF expand 32");
+        tag
+    }
+
+    fn encrypt_and_hash(&mut self, key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+        let nonce = [0u8; 12];
+        let ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &self.h,
+                },
+            )
+            .expect("AES-GCM encrypt");
+        self.mix_hash(&ct);
+        ct
+    }
+
+    fn decrypt_and_hash(
+        &mut self,
+        key: &[u8; 32],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, HandshakeError> {
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(key));
+        let nonce = [0u8; 12];
+        let pt = cipher
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: &self.h,
+                },
+            )
+            .map_err(|_| HandshakeError::BadFrame)?;
+        self.mix_hash(ciphertext);
+        Ok(pt)
+    }
+
+    fn split(&self, peer: [u8; 32], role: Role) -> Session {
+        let hk = Hkdf::<Sha256>::new(Some(&self.h), &self.ck);
+        let mut i2r = [0u8; 32];
+        let mut r2i = [0u8; 32];
+        let mut exporter_secret = [0u8; 32];
+        hk.expand(DOMAIN_INFO_I2R, &mut i2r).expect("HKDF expand");
+        hk.expand(DOMAIN_INFO_R2I, &mut r2i).expect("HKDF expand");
+        hk.expand(DOMAIN_INFO_EXPORTER, &mut exporter_secret)
+            .expect("HKDF expand");
+        let (tx_key, rx_key) = match role {
+            Role::Initiator => (i2r, r2i),
+            Role::Responder => (r2i, i2r),
+        };
+        Session {
+            tx_key,
+            rx_key,
+            exporter_secret,
+            handshake_hash: self.h,
+            tx_counter: 0,
+            rx_counter: 0,
+            tx_epoch: 0,
+            rx_epoch: 0,
+            rekey_interval: DEFAULT_REKEY_INTERVAL,
+            peer,
+        }
+    }
+}
+
+fn sign_transcript(signing: &SigningKey, domain: &[u8], h: &[u8; 32]) -> [u8; 64] {
+    let id = signing.verifying_key().to_bytes();
+    let mut msg = Vec::with_capacity(domain.len() + 32 + ED25519_PUB);
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(h);
+    msg.extend_from_slice(&id);
+    signing.sign(&msg).to_bytes()
+}
+
+fn verify_transcript(
+    vk: &VerifyingKey,
+    domain: &[u8],
+    h: &[u8; 32],
+    id: &[u8],
+    sig: &[u8],
+) -> Result<(), HandshakeError> {
+    let mut msg = Vec::with_capacity(domain.len() + 32 + ED25519_PUB);
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(h);
+    msg.extend_from_slice(id);
+    check_signature(vk, &msg, sig)
+}
+
 // ──────────────────────────────── Initiator ────────────────────────────────
 
-/// The dialing half of a handshake, awaiting the responder's reply.
+/// The dialing half of a Noise XX hybrid handshake, awaiting Msg 2.
 ///
-/// Holds the ephemeral decapsulation key, which is zeroed on drop — the whole
-/// forward-secrecy argument rests on that key not outliving the connection.
+/// Holds the ephemeral X25519 secret and ML-KEM-768 decapsulation key, both
+/// wiped on drop.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Initiator {
+    x25519_secret: [u8; 32],
     dk_bytes: Vec<u8>,
-    #[zeroize(skip)]
-    hello: Vec<u8>,
+    state: SymmetricState,
     #[zeroize(skip)]
     signing: SigningKey,
 }
@@ -190,97 +395,111 @@ impl std::fmt::Debug for Initiator {
     }
 }
 
+/// Result of the initiator processing Msg 2: the established [`Session`] and
+/// Msg 3 bytes to send to the responder for mutual authentication and key
+/// confirmation.
+#[derive(Debug)]
+pub struct InitiatorFinished {
+    /// Msg 3 bytes to send to the responder.
+    pub confirm: Vec<u8>,
+    /// The established encrypted channel.
+    pub session: Session,
+}
+
 impl Initiator {
-    /// Begin a handshake, returning the state and the bytes to send.
-    ///
-    /// The ephemeral keypair comes from the operating system's CSPRNG. Nothing
-    /// about the session survives a predictable one: the decapsulation key
-    /// generated here is the only secret standing between a recorded connection
-    /// and its plaintext, so an attacker who can reproduce this keypair can
-    /// reproduce the session key and read everything.
+    /// Begin a handshake with an empty channel-binding context (bare TCP/WS).
     pub fn start(signing: &SigningKey) -> (Self, Vec<u8>) {
-        Self::start_with_rng(signing, &mut OsRng)
+        Self::start_with_context(signing, &[])
     }
 
-    /// Begin a handshake with a caller-supplied RNG.
-    ///
-    /// The seam exists so a test can drive the construction deterministically.
-    /// The bound is `CryptoRng` and not merely `RngCore` so that seam cannot be
-    /// used to hand production a predictable generator by accident.
+    /// Begin a handshake bound to `channel_context` (e.g. RFC 5705 TLS 1.3
+    /// exporter over QUIC) using the OS CSPRNG.
+    pub fn start_with_context(signing: &SigningKey, channel_context: &[u8]) -> (Self, Vec<u8>) {
+        Self::start_with_rng_and_context(signing, channel_context, &mut OsRng)
+    }
+
+    /// Deterministic test seam bounded on [`CryptoRng`], with empty channel context.
     pub fn start_with_rng<R: CryptoRng + RngCore>(
         signing: &SigningKey,
         rng: &mut R,
     ) -> (Self, Vec<u8>) {
+        Self::start_with_rng_and_context(signing, &[], rng)
+    }
+
+    /// Deterministic test seam bounded on [`CryptoRng`], with caller-supplied
+    /// channel-binding context.
+    pub fn start_with_rng_and_context<R: CryptoRng + RngCore>(
+        signing: &SigningKey,
+        channel_context: &[u8],
+        rng: &mut R,
+    ) -> (Self, Vec<u8>) {
+        let mut x25519_secret = [0u8; 32];
+        rng.fill_bytes(&mut x25519_secret);
+        let x25519_pub = X25519_BASEPOINT.mul_clamped(x25519_secret).to_bytes();
+
         let (dk, ek) = MlKem768::generate(rng);
         let ek_bytes = ek.as_bytes().to_vec();
-        let identity = signing.verifying_key().to_bytes();
 
-        let mut signed = Vec::with_capacity(LABEL_INITIATOR.len() + EK_LEN + ED25519_PUB);
-        signed.extend_from_slice(LABEL_INITIATOR);
-        signed.extend_from_slice(&ek_bytes);
-        signed.extend_from_slice(&identity);
-        let sig = signing.sign(&signed).to_bytes();
+        // Message 1 carries NO initiator identity (identity hiding).
+        let mut msg1 = Vec::with_capacity(64 + X25519_LEN + EK_LEN);
+        put_field(&mut msg1, PROTOCOL_LABEL);
+        put_field(&mut msg1, &x25519_pub);
+        put_field(&mut msg1, &ek_bytes);
 
-        let mut hello = Vec::with_capacity(MAX_HANDSHAKE_BYTES);
-        put_field(&mut hello, PROTOCOL_LABEL);
-        put_field(&mut hello, &ek_bytes);
-        put_field(&mut hello, &identity);
-        put_field(&mut hello, &sig);
+        let mut state = SymmetricState::initialize(channel_context);
+        state.mix_hash(&msg1);
 
         (
             Self {
+                x25519_secret,
                 dk_bytes: dk.as_bytes().to_vec(),
-                hello: hello.clone(),
+                state,
                 signing: signing.clone(),
             },
-            hello,
+            msg1,
         )
     }
 
-    /// Consume the responder's reply and derive the session.
-    ///
-    /// `expected_peer` pins the far end to a known mesh identity. Passing `None`
-    /// accepts whoever answers — appropriate only when dialing a bootstrap
-    /// address whose identity is genuinely not yet known.
-    pub fn finish(
-        self,
-        reply: &[u8],
+    /// Consume Msg 2 from the responder, verify responder identity (and
+    /// optional `expected_peer` pin), produce Msg 3 (`confirm`), and derive
+    /// the established [`Session`].
+    pub fn respond(
+        mut self,
+        msg2: &[u8],
         expected_peer: Option<&[u8; 32]>,
-    ) -> Result<Session, HandshakeError> {
-        if reply.len() > MAX_HANDSHAKE_BYTES {
+    ) -> Result<InitiatorFinished, HandshakeError> {
+        if msg2.len() > MAX_HANDSHAKE_BYTES {
             return Err(HandshakeError::Malformed);
         }
         let mut cursor = 0;
-        let label = take_field(reply, &mut cursor)?;
+        let label = take_field(msg2, &mut cursor)?;
         if label != PROTOCOL_LABEL {
             return Err(HandshakeError::WrongProtocol);
         }
-        let ct = take_field(reply, &mut cursor)?;
-        let identity = take_field(reply, &mut cursor)?;
-        let sig = take_field(reply, &mut cursor)?;
-
-        if ct.len() != CT_LEN || identity.len() != ED25519_PUB || sig.len() != ED25519_SIG {
+        let resp_x25519 = take_field(msg2, &mut cursor)?;
+        let ct = take_field(msg2, &mut cursor)?;
+        let enc_resp = take_field(msg2, &mut cursor)?;
+        if cursor != msg2.len()
+            || resp_x25519.len() != X25519_LEN
+            || ct.len() != CT_LEN
+            || enc_resp.len() != ENC_RESP_LEN
+        {
             return Err(HandshakeError::Malformed);
         }
 
-        // Pin before verifying: refusing an unexpected peer outright is clearer
-        // than verifying a signature we were never going to accept.
-        if let Some(expected) = expected_peer {
-            if identity != expected.as_slice() {
-                return Err(HandshakeError::WrongPeer {
-                    expected: hex16(expected),
-                    got: hex16(identity),
-                });
-            }
-        }
+        self.state.mix_hash(resp_x25519);
+        self.state.mix_hash(ct);
 
-        let vk = verifying_key(identity)?;
-        let mut signed = Vec::with_capacity(LABEL_RESPONDER.len() + 32 + CT_LEN + ED25519_PUB);
-        signed.extend_from_slice(LABEL_RESPONDER);
-        signed.extend_from_slice(&transcript_hash(&self.hello));
-        signed.extend_from_slice(ct);
-        signed.extend_from_slice(identity);
-        check_signature(&vk, &signed, sig)?;
+        let peer_point: [u8; 32] = resp_x25519
+            .try_into()
+            .map_err(|_| HandshakeError::Malformed)?;
+        let mut x25519_ss = MontgomeryPoint(peer_point)
+            .mul_clamped(self.x25519_secret)
+            .to_bytes();
+        if is_all_zero_ct(&x25519_ss) {
+            x25519_ss.zeroize();
+            return Err(HandshakeError::WeakKey);
+        }
 
         let dk_encoded =
             <Encoded<DecapsulationKey<MlKem768Params>>>::try_from(self.dk_bytes.as_slice())
@@ -288,21 +507,63 @@ impl Initiator {
         let dk = DecapsulationKey::<MlKem768Params>::from_bytes(&dk_encoded);
         let ct_typed =
             <ml_kem::Ciphertext<MlKem768>>::try_from(ct).map_err(|_| HandshakeError::Malformed)?;
-        let ss = dk
+        let mlkem_ss = dk
             .decapsulate(&ct_typed)
             .map_err(|_| HandshakeError::KemFailure)?;
 
-        let mut shared = [0u8; 32];
-        shared.copy_from_slice(ss.as_slice());
-        let peer: [u8; 32] = identity.try_into().map_err(|_| HandshakeError::Malformed)?;
+        let mut hybrid_ikm = [0u8; 64];
+        hybrid_ikm[..32].copy_from_slice(&x25519_ss);
+        hybrid_ikm[32..].copy_from_slice(mlkem_ss.as_slice());
+        x25519_ss.zeroize();
 
-        Ok(Session::derive(
-            &shared,
-            &self.hello,
-            reply,
-            peer,
-            Role::Initiator,
-        ))
+        let mut k2 = self.state.mix_key(&hybrid_ikm);
+        hybrid_ikm.zeroize();
+
+        let h_before_resp = self.state.h;
+        let resp_plain = self.state.decrypt_and_hash(&k2, enc_resp)?;
+        k2.zeroize();
+        if resp_plain.len() != ED25519_PUB + ED25519_SIG {
+            return Err(HandshakeError::Malformed);
+        }
+        let resp_id = &resp_plain[..ED25519_PUB];
+        let resp_sig = &resp_plain[ED25519_PUB..];
+
+        if let Some(expected) = expected_peer {
+            if resp_id != expected.as_slice() {
+                return Err(HandshakeError::WrongPeer {
+                    expected: hex16(expected),
+                    got: hex16(resp_id),
+                });
+            }
+        }
+        let resp_vk = verifying_key(resp_id)?;
+        verify_transcript(&resp_vk, DOMAIN_RESP_SIG, &h_before_resp, resp_id, resp_sig)?;
+
+        // Derive Msg 3 key, key confirmation tag, and initiator signature over transcript.
+        let mut k3 = self.state.mix_key(DOMAIN_MSG3_KEY);
+        let confirm_tag = self.state.confirm_tag();
+        let our_id = self.signing.verifying_key().to_bytes();
+        let our_sig = sign_transcript(&self.signing, DOMAIN_INIT_SIG, &self.state.h);
+
+        let mut init_plain = Vec::with_capacity(ED25519_PUB + ED25519_SIG + CONFIRM_LEN);
+        init_plain.extend_from_slice(&our_id);
+        init_plain.extend_from_slice(&our_sig);
+        init_plain.extend_from_slice(&confirm_tag);
+        let enc_init = self.state.encrypt_and_hash(&k3, &init_plain);
+        k3.zeroize();
+        init_plain.zeroize();
+
+        let mut msg3 = Vec::with_capacity(64 + ENC_INIT_LEN);
+        put_field(&mut msg3, PROTOCOL_LABEL);
+        put_field(&mut msg3, &enc_init);
+
+        let peer: [u8; 32] = resp_id.try_into().map_err(|_| HandshakeError::Malformed)?;
+        let session = self.state.split(peer, Role::Initiator);
+
+        Ok(InitiatorFinished {
+            confirm: msg3,
+            session,
+        })
     }
 
     /// This side's own mesh identity.
@@ -313,88 +574,196 @@ impl Initiator {
 
 // ──────────────────────────────── Responder ────────────────────────────────
 
-/// The accepting half. Stateless: one call consumes the hello and produces both
-/// the reply and the established session.
+/// The accepting half of the Noise XX hybrid handshake.
 pub struct Responder;
 
-/// A completed responder handshake.
+/// Intermediate responder state after producing Msg 2, awaiting Msg 3
+/// (`confirm`) for initiator authentication and key confirmation.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct ResponderPending {
+    state: SymmetricState,
+    k3: [u8; 32],
+    expected_confirm: [u8; 32],
+}
+
+impl std::fmt::Debug for ResponderPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponderPending").finish_non_exhaustive()
+    }
+}
+
+/// Output of [`Responder::accept`]: Msg 2 bytes to send to the initiator plus
+/// the pending state that verifies Msg 3.
 #[derive(Debug)]
-pub struct Accepted {
-    /// Bytes to send back to the initiator.
+pub struct ResponderReply {
+    /// Msg 2 bytes to send to the initiator.
     pub reply: Vec<u8>,
-    /// The established channel.
-    pub session: Session,
+    /// Pending responder state awaiting Msg 3.
+    pub pending: ResponderPending,
 }
 
 impl Responder {
-    /// Answer an initiator's hello.
-    ///
-    /// Encapsulation draws from the operating system's CSPRNG; see
-    /// [`Initiator::start`] for why nothing weaker will do.
-    pub fn accept(signing: &SigningKey, hello: &[u8]) -> Result<Accepted, HandshakeError> {
-        Self::accept_with_rng(signing, hello, &mut OsRng)
+    /// Answer an initiator's Msg 1 with an empty channel-binding context.
+    pub fn accept(signing: &SigningKey, msg1: &[u8]) -> Result<ResponderReply, HandshakeError> {
+        Self::accept_with_context(signing, msg1, &[])
     }
 
-    /// Answer an initiator's hello with a caller-supplied RNG.
+    /// Answer an initiator's Msg 1 bound to `channel_context`.
+    pub fn accept_with_context(
+        signing: &SigningKey,
+        msg1: &[u8],
+        channel_context: &[u8],
+    ) -> Result<ResponderReply, HandshakeError> {
+        Self::accept_with_rng_and_context(signing, msg1, channel_context, &mut OsRng)
+    }
+
+    /// Deterministic test seam bounded on [`CryptoRng`], with empty channel context.
     pub fn accept_with_rng<R: CryptoRng + RngCore>(
         signing: &SigningKey,
-        hello: &[u8],
+        msg1: &[u8],
         rng: &mut R,
-    ) -> Result<Accepted, HandshakeError> {
-        if hello.len() > MAX_HANDSHAKE_BYTES {
+    ) -> Result<ResponderReply, HandshakeError> {
+        Self::accept_with_rng_and_context(signing, msg1, &[], rng)
+    }
+
+    /// Deterministic test seam bounded on [`CryptoRng`], with caller-supplied
+    /// channel-binding context.
+    pub fn accept_with_rng_and_context<R: CryptoRng + RngCore>(
+        signing: &SigningKey,
+        msg1: &[u8],
+        channel_context: &[u8],
+        rng: &mut R,
+    ) -> Result<ResponderReply, HandshakeError> {
+        if msg1.len() > MAX_HANDSHAKE_BYTES {
             return Err(HandshakeError::Malformed);
         }
         let mut cursor = 0;
-        let label = take_field(hello, &mut cursor)?;
+        let label = take_field(msg1, &mut cursor)?;
         if label != PROTOCOL_LABEL {
             return Err(HandshakeError::WrongProtocol);
         }
-        let ek_bytes = take_field(hello, &mut cursor)?;
-        let identity = take_field(hello, &mut cursor)?;
-        let sig = take_field(hello, &mut cursor)?;
-
-        if ek_bytes.len() != EK_LEN || identity.len() != ED25519_PUB || sig.len() != ED25519_SIG {
+        let init_x25519 = take_field(msg1, &mut cursor)?;
+        let ek_bytes = take_field(msg1, &mut cursor)?;
+        if cursor != msg1.len() || init_x25519.len() != X25519_LEN || ek_bytes.len() != EK_LEN {
             return Err(HandshakeError::Malformed);
         }
 
-        let vk = verifying_key(identity)?;
-        let mut signed = Vec::with_capacity(LABEL_INITIATOR.len() + EK_LEN + ED25519_PUB);
-        signed.extend_from_slice(LABEL_INITIATOR);
-        signed.extend_from_slice(ek_bytes);
-        signed.extend_from_slice(identity);
-        check_signature(&vk, &signed, sig)?;
+        let mut state = SymmetricState::initialize(channel_context);
+        state.mix_hash(msg1);
+
+        let mut x25519_secret = [0u8; 32];
+        rng.fill_bytes(&mut x25519_secret);
+        let resp_x25519 = X25519_BASEPOINT.mul_clamped(x25519_secret).to_bytes();
+
+        let peer_point: [u8; 32] = init_x25519
+            .try_into()
+            .map_err(|_| HandshakeError::Malformed)?;
+        let mut x25519_ss = MontgomeryPoint(peer_point)
+            .mul_clamped(x25519_secret)
+            .to_bytes();
+        x25519_secret.zeroize();
+        if is_all_zero_ct(&x25519_ss) {
+            x25519_ss.zeroize();
+            return Err(HandshakeError::WeakKey);
+        }
 
         let ek_encoded = <Encoded<EncapsulationKey<MlKem768Params>>>::try_from(ek_bytes)
             .map_err(|_| HandshakeError::KemFailure)?;
         let ek = EncapsulationKey::<MlKem768Params>::from_bytes(&ek_encoded);
-        let (ct, ss) = ek
+        let (ct, mlkem_ss) = ek
             .encapsulate(rng)
             .map_err(|_| HandshakeError::KemFailure)?;
-
         let ct_bytes = ct.to_vec();
-        let our_identity = signing.verifying_key().to_bytes();
 
-        // Signing over a hash of the initiator's message binds this reply to
-        // this session — a recorded reply cannot be replayed into another.
-        let mut to_sign = Vec::with_capacity(LABEL_RESPONDER.len() + 32 + CT_LEN + ED25519_PUB);
-        to_sign.extend_from_slice(LABEL_RESPONDER);
-        to_sign.extend_from_slice(&transcript_hash(hello));
-        to_sign.extend_from_slice(&ct_bytes);
-        to_sign.extend_from_slice(&our_identity);
-        let our_sig = signing.sign(&to_sign).to_bytes();
+        state.mix_hash(&resp_x25519);
+        state.mix_hash(&ct_bytes);
 
-        let mut reply = Vec::with_capacity(MAX_HANDSHAKE_BYTES);
+        let mut hybrid_ikm = [0u8; 64];
+        hybrid_ikm[..32].copy_from_slice(&x25519_ss);
+        hybrid_ikm[32..].copy_from_slice(mlkem_ss.as_slice());
+        x25519_ss.zeroize();
+
+        let mut k2 = state.mix_key(&hybrid_ikm);
+        hybrid_ikm.zeroize();
+
+        let our_id = signing.verifying_key().to_bytes();
+        let our_sig = sign_transcript(signing, DOMAIN_RESP_SIG, &state.h);
+        let mut resp_plain = Vec::with_capacity(ED25519_PUB + ED25519_SIG);
+        resp_plain.extend_from_slice(&our_id);
+        resp_plain.extend_from_slice(&our_sig);
+        let enc_resp = state.encrypt_and_hash(&k2, &resp_plain);
+        k2.zeroize();
+        resp_plain.zeroize();
+
+        let k3 = state.mix_key(DOMAIN_MSG3_KEY);
+        let expected_confirm = state.confirm_tag();
+
+        let mut reply = Vec::with_capacity(64 + X25519_LEN + CT_LEN + ENC_RESP_LEN);
         put_field(&mut reply, PROTOCOL_LABEL);
+        put_field(&mut reply, &resp_x25519);
         put_field(&mut reply, &ct_bytes);
-        put_field(&mut reply, &our_identity);
-        put_field(&mut reply, &our_sig);
+        put_field(&mut reply, &enc_resp);
 
-        let mut shared = [0u8; 32];
-        shared.copy_from_slice(ss.as_slice());
-        let peer: [u8; 32] = identity.try_into().map_err(|_| HandshakeError::Malformed)?;
+        Ok(ResponderReply {
+            reply,
+            pending: ResponderPending {
+                state,
+                k3,
+                expected_confirm,
+            },
+        })
+    }
+}
 
-        let session = Session::derive(&shared, hello, &reply, peer, Role::Responder);
-        Ok(Accepted { reply, session })
+impl ResponderPending {
+    /// Verify Msg 3 (`confirm`) from the initiator (encrypted identity, strict
+    /// Ed25519 signature over full transcript, and constant-time key
+    /// confirmation tag) and return the established [`Session`].
+    pub fn finish(
+        mut self,
+        msg3: &[u8],
+        expected_initiator: Option<&[u8; 32]>,
+    ) -> Result<Session, HandshakeError> {
+        if msg3.len() > MAX_HANDSHAKE_BYTES {
+            return Err(HandshakeError::Malformed);
+        }
+        let mut cursor = 0;
+        let label = take_field(msg3, &mut cursor)?;
+        if label != PROTOCOL_LABEL {
+            return Err(HandshakeError::WrongProtocol);
+        }
+        let enc_init = take_field(msg3, &mut cursor)?;
+        if cursor != msg3.len() || enc_init.len() != ENC_INIT_LEN {
+            return Err(HandshakeError::Malformed);
+        }
+
+        let h_before_init = self.state.h;
+        let init_plain = self.state.decrypt_and_hash(&self.k3, enc_init)?;
+        if init_plain.len() != ED25519_PUB + ED25519_SIG + CONFIRM_LEN {
+            return Err(HandshakeError::Malformed);
+        }
+        let init_id = &init_plain[..ED25519_PUB];
+        let init_sig = &init_plain[ED25519_PUB..ED25519_PUB + ED25519_SIG];
+        let confirm: [u8; 32] = init_plain[ED25519_PUB + ED25519_SIG..]
+            .try_into()
+            .map_err(|_| HandshakeError::Malformed)?;
+
+        if !eq_ct(&confirm, &self.expected_confirm) {
+            return Err(HandshakeError::KeyConfirmationFailed);
+        }
+        if let Some(expected) = expected_initiator {
+            if init_id != expected.as_slice() {
+                return Err(HandshakeError::WrongPeer {
+                    expected: hex16(expected),
+                    got: hex16(init_id),
+                });
+            }
+        }
+        let init_vk = verifying_key(init_id)?;
+        verify_transcript(&init_vk, DOMAIN_INIT_SIG, &h_before_init, init_id, init_sig)?;
+
+        let peer: [u8; 32] = init_id.try_into().map_err(|_| HandshakeError::Malformed)?;
+        Ok(self.state.split(peer, Role::Responder))
     }
 }
 
@@ -406,18 +775,25 @@ enum Role {
     Responder,
 }
 
-/// An established channel: two directional keys and their frame counters.
-///
-/// Directions get separate keys so their nonce counters can never collide,
-/// which is the failure that turns AES-GCM from secure into catastrophic.
+/// An established channel: directional AES-256-GCM keys, exporter secret,
+/// handshake hash, frame counters, and forward-secret key ratcheting epochs.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Session {
     tx_key: [u8; 32],
     rx_key: [u8; 32],
+    exporter_secret: [u8; 32],
+    #[zeroize(skip)]
+    handshake_hash: [u8; 32],
     #[zeroize(skip)]
     tx_counter: u64,
     #[zeroize(skip)]
     rx_counter: u64,
+    #[zeroize(skip)]
+    tx_epoch: u64,
+    #[zeroize(skip)]
+    rx_epoch: u64,
+    #[zeroize(skip)]
+    rekey_interval: u64,
     #[zeroize(skip)]
     peer: [u8; 32],
 }
@@ -428,42 +804,22 @@ impl std::fmt::Debug for Session {
             .field("peer", &hex16(&self.peer))
             .field("sent", &self.tx_counter)
             .field("received", &self.rx_counter)
+            .field("tx_epoch", &self.tx_epoch)
+            .field("rx_epoch", &self.rx_epoch)
             .finish_non_exhaustive()
     }
 }
 
 impl Session {
-    fn derive(shared: &[u8; 32], msg1: &[u8], msg2: &[u8], peer: [u8; 32], role: Role) -> Self {
-        // Salting with the full transcript means any disagreement about what was
-        // exchanged produces different keys, and the connection simply fails to
-        // decrypt rather than proceeding on a mismatched view.
-        let mut transcript = Vec::with_capacity(msg1.len() + msg2.len());
-        transcript.extend_from_slice(msg1);
-        transcript.extend_from_slice(msg2);
-        let salt = transcript_hash(&transcript);
-
-        let hk = Hkdf::<Sha256>::new(Some(&salt), shared);
-        let mut i2r = [0u8; 32];
-        let mut r2i = [0u8; 32];
-        hk.expand(INFO_I2R, &mut i2r).expect("HKDF expand");
-        hk.expand(INFO_R2I, &mut r2i).expect("HKDF expand");
-
-        let (tx_key, rx_key) = match role {
-            Role::Initiator => (i2r, r2i),
-            Role::Responder => (r2i, i2r),
-        };
-        Self {
-            tx_key,
-            rx_key,
-            tx_counter: 0,
-            rx_counter: 0,
-            peer,
-        }
-    }
-
     /// The authenticated mesh identity of the far end.
     pub fn peer_identity(&self) -> &[u8; 32] {
         &self.peer
+    }
+
+    /// Final Noise transcript hash `h` covering the prologue and all three
+    /// handshake messages. Identical on both peers.
+    pub fn handshake_hash(&self) -> &[u8; 32] {
+        &self.handshake_hash
     }
 
     /// Frames sent and received so far.
@@ -471,20 +827,56 @@ impl Session {
         (self.tx_counter, self.rx_counter)
     }
 
-    /// Encrypt one frame.
-    ///
-    /// The frame counter is the nonce and is also authenticated as associated
-    /// data, so a frame cannot be reordered or replayed into a different
-    /// position in the stream without the tag failing.
-    ///
-    /// Fails with [`HandshakeError::CounterExhausted`] once the counter can no
-    /// longer advance; reusing a nonce under AES-GCM is catastrophic, so the
-    /// session must be re-established instead.
+    /// Current `(tx_epoch, rx_epoch)` key-ratchet generation numbers.
+    pub fn epochs(&self) -> (u64, u64) {
+        (self.tx_epoch, self.rx_epoch)
+    }
+
+    /// Override the automatic key-ratchet interval (must be >= 1; both peers
+    /// must agree if changed from [`DEFAULT_REKEY_INTERVAL`]).
+    pub fn set_rekey_interval(&mut self, interval: u64) {
+        self.rekey_interval = interval.max(1);
+    }
+
+    /// Explicitly advance the transmit key via one-way HKDF ratcheting, wiping
+    /// the previous key material immediately.
+    pub fn rekey_tx(&mut self) {
+        self.tx_epoch = self.tx_epoch.saturating_add(1);
+        ratchet_key(&mut self.tx_key, self.tx_epoch);
+    }
+
+    /// Explicitly advance the receive key via one-way HKDF ratcheting, wiping
+    /// the previous key material immediately.
+    pub fn rekey_rx(&mut self) {
+        self.rx_epoch = self.rx_epoch.saturating_add(1);
+        ratchet_key(&mut self.rx_key, self.rx_epoch);
+    }
+
+    /// Derive channel-bound keying material (up to 255 * 32 bytes) from the
+    /// session exporter secret, bound to `label`, `context`, and the full
+    /// handshake transcript.
+    pub fn export_keying_material(&self, label: &[u8], context: &[u8], out: &mut [u8]) {
+        let hk = Hkdf::<Sha256>::new(Some(&self.handshake_hash), &self.exporter_secret);
+        let mut info =
+            Vec::with_capacity(DOMAIN_EXPORT.len() + 4 + label.len() + 4 + context.len());
+        info.extend_from_slice(DOMAIN_EXPORT);
+        info.extend_from_slice(&(label.len() as u32).to_be_bytes());
+        info.extend_from_slice(label);
+        info.extend_from_slice(&(context.len() as u32).to_be_bytes());
+        info.extend_from_slice(context);
+        hk.expand(&info, out).expect("HKDF exporter length <= 8160");
+    }
+
+    /// Encrypt one frame. Automatically ratchets the transmit key every
+    /// `rekey_interval` frames for forward secrecy.
     pub fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, HandshakeError> {
         let counter = self.tx_counter;
         let next = counter
             .checked_add(1)
             .ok_or(HandshakeError::CounterExhausted)?;
+        if counter > 0 && counter.is_multiple_of(self.rekey_interval) {
+            self.rekey_tx();
+        }
         self.tx_counter = next;
 
         let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.tx_key));
@@ -505,25 +897,33 @@ impl Session {
         Ok(out)
     }
 
-    /// Decrypt one frame, enforcing that it is the next one expected.
+    /// Decrypt one frame, enforcing strict sequence ordering and synchronized
+    /// key ratcheting.
     pub fn open(&mut self, frame: &[u8]) -> Result<Vec<u8>, HandshakeError> {
-        if frame.len() < 8 + 16 {
+        if frame.len() < 8 + AEAD_TAG {
             return Err(HandshakeError::BadFrame);
         }
         let counter = u64::from_be_bytes(frame[..8].try_into().unwrap());
-        // Strict ordering. A stream cipher over a reliable transport has no
-        // reason to skip or repeat, so anything out of order is an attack or a
-        // bug — either way, not something to silently accept.
         if counter != self.rx_counter {
             return Err(HandshakeError::BadFrame);
         }
         let next = counter
             .checked_add(1)
             .ok_or(HandshakeError::CounterExhausted)?;
+        let should_rekey = counter > 0 && counter.is_multiple_of(self.rekey_interval);
 
-        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&self.rx_key));
+        let mut candidate_key = self.rx_key;
+        let candidate_epoch = if should_rekey {
+            let e = self.rx_epoch.saturating_add(1);
+            ratchet_key(&mut candidate_key, e);
+            e
+        } else {
+            self.rx_epoch
+        };
+
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&candidate_key));
         let nonce_bytes = Self::nonce(counter);
-        let plaintext = cipher
+        let decrypted = cipher
             .decrypt(
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
@@ -531,10 +931,17 @@ impl Session {
                     aad: &counter.to_be_bytes(),
                 },
             )
-            .map_err(|_| HandshakeError::BadFrame)?;
+            .map_err(|_| HandshakeError::BadFrame);
+        if decrypted.is_err() {
+            candidate_key.zeroize();
+            return Err(HandshakeError::BadFrame);
+        }
 
+        self.rx_key = candidate_key;
+        candidate_key.zeroize();
+        self.rx_epoch = candidate_epoch;
         self.rx_counter = next;
-        Ok(plaintext)
+        decrypted
     }
 
     fn nonce(counter: u64) -> [u8; 12] {
@@ -544,401 +951,267 @@ impl Session {
     }
 }
 
+fn ratchet_key(key: &mut [u8; 32], epoch: u64) {
+    let hk = Hkdf::<Sha256>::new(Some(DOMAIN_REKEY), key);
+    let mut next = [0u8; 32];
+    hk.expand(&epoch.to_be_bytes(), &mut next)
+        .expect("HKDF ratchet");
+    key.zeroize();
+    *key = next;
+    next.zeroize();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
 
     fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
     }
 
-    /// Run a full handshake, returning both sides.
-    fn establish() -> (Session, Session) {
+    fn establish_with_context(ctx: &[u8]) -> (Session, Session) {
         let alice = key(1);
         let bob = key(2);
-        let (initiator, hello) = Initiator::start(&alice);
-        let accepted = Responder::accept(&bob, &hello).unwrap();
-        let client = initiator
-            .finish(&accepted.reply, Some(&bob.verifying_key().to_bytes()))
+        let (initiator, msg1) = Initiator::start_with_context(&alice, ctx);
+        let rep = Responder::accept_with_context(&bob, &msg1, ctx).unwrap();
+        let fin = initiator
+            .respond(&rep.reply, Some(&bob.verifying_key().to_bytes()))
             .unwrap();
-        (client, accepted.session)
+        let server = rep.pending.finish(&fin.confirm, None).unwrap();
+        (fin.session, server)
+    }
+
+    fn establish() -> (Session, Session) {
+        establish_with_context(&[])
     }
 
     #[test]
-    fn both_sides_agree_on_peer_identity() {
-        let (client, server) = establish();
+    fn both_sides_agree_on_peer_identity_transcript_and_exporter() {
+        let (client, server) = establish_with_context(b"tls-exporter-binding-32-bytes!!!");
         assert_eq!(client.peer_identity(), &key(2).verifying_key().to_bytes());
         assert_eq!(server.peer_identity(), &key(1).verifying_key().to_bytes());
+        assert_eq!(client.handshake_hash(), server.handshake_hash());
+
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        client.export_keying_material(b"channel-binding", b"ctx", &mut a);
+        server.export_keying_material(b"channel-binding", b"ctx", &mut b);
+        assert_eq!(a, b);
+        assert_ne!(a, [0u8; 32]);
     }
 
     #[test]
-    fn a_message_survives_a_round_trip_in_both_directions() {
-        let (mut client, mut server) = establish();
+    fn identities_are_hidden_from_passive_wire_observers() {
+        let alice = key(1);
+        let bob = key(2);
+        let alice_pub = alice.verifying_key().to_bytes();
+        let bob_pub = bob.verifying_key().to_bytes();
 
-        let sealed = client.seal(b"resolve spine://did:...").unwrap();
-        assert_eq!(server.open(&sealed).unwrap(), b"resolve spine://did:...");
+        let (initiator, msg1) = Initiator::start(&alice);
+        let rep = Responder::accept(&bob, &msg1).unwrap();
+        let fin = initiator.respond(&rep.reply, Some(&bob_pub)).unwrap();
 
-        let sealed = server.seal(b"here is the record").unwrap();
-        assert_eq!(client.open(&sealed).unwrap(), b"here is the record");
+        for wire in [&msg1, &rep.reply, &fin.confirm] {
+            assert!(
+                !wire.windows(32).any(|w| w == alice_pub),
+                "initiator identity leaked in cleartext"
+            );
+            assert!(
+                !wire.windows(32).any(|w| w == bob_pub),
+                "responder identity leaked in cleartext"
+            );
+        }
     }
 
     #[test]
-    fn ciphertext_does_not_contain_the_plaintext() {
-        let (mut client, _server) = establish();
-        let secret = b"spine://cap:medical.diagnosis/";
-        let sealed = client.seal(secret).unwrap();
-        assert!(
-            !sealed.windows(secret.len()).any(|w| w == secret),
-            "the query an agent makes must not be readable on the wire"
+    fn mismatched_channel_binding_context_fails_handshake() {
+        let alice = key(1);
+        let bob = key(2);
+        let (initiator, msg1) = Initiator::start_with_context(&alice, b"channel-A");
+        let rep = Responder::accept_with_context(&bob, &msg1, b"channel-B").unwrap();
+        let err = initiator
+            .respond(&rep.reply, Some(&bob.verifying_key().to_bytes()))
+            .unwrap_err();
+        assert_eq!(err, HandshakeError::BadFrame);
+    }
+
+    #[test]
+    fn replayed_msg1_cannot_complete_without_initiator_ephemeral_keys() {
+        let alice = key(1);
+        let bob = key(2);
+        let (init1, msg1) = Initiator::start(&alice);
+        let rep1 = Responder::accept(&bob, &msg1).unwrap();
+        let fin1 = init1
+            .respond(&rep1.reply, Some(&bob.verifying_key().to_bytes()))
+            .unwrap();
+        assert!(rep1.pending.finish(&fin1.confirm, None).is_ok());
+
+        // An attacker replays msg1 to Bob, getting a fresh reply with fresh E_r/ct,
+        // and tries to finish with the captured msg3 from the first handshake.
+        let rep2 = Responder::accept(&bob, &msg1).unwrap();
+        assert_eq!(
+            rep2.pending.finish(&fin1.confirm, None).unwrap_err(),
+            HandshakeError::BadFrame
         );
     }
 
     #[test]
-    fn many_frames_stream_in_order() {
+    fn small_order_x25519_key_is_rejected() {
+        let alice = key(1);
+        let bob = key(2);
+        let (_init, mut msg1) = Initiator::start(&alice);
+        // Replace E_i field (immediately after protocol label field) with all-zero point.
+        let label_total = 2 + PROTOCOL_LABEL.len();
+        for b in &mut msg1[label_total + 2..label_total + 2 + X25519_LEN] {
+            *b = 0;
+        }
+        assert_eq!(
+            Responder::accept(&bob, &msg1).unwrap_err(),
+            HandshakeError::WeakKey
+        );
+    }
+
+    #[test]
+    fn wrong_peer_pin_is_refused() {
+        let alice = key(1);
+        let bob = key(2);
+        let carol = key(3);
+        let (init, msg1) = Initiator::start(&alice);
+        let rep = Responder::accept(&bob, &msg1).unwrap();
+        let err = init
+            .respond(&rep.reply, Some(&carol.verifying_key().to_bytes()))
+            .unwrap_err();
+        assert!(matches!(err, HandshakeError::WrongPeer { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn automatic_and_explicit_rekeying_preserve_sync_and_reject_old_frames() {
         let (mut client, mut server) = establish();
-        for i in 0..100u32 {
-            let msg = format!("frame {i}");
+        client.set_rekey_interval(3);
+        server.set_rekey_interval(3);
+
+        for i in 0..10u32 {
+            let msg = format!("frame-{i}");
             let sealed = client.seal(msg.as_bytes()).unwrap();
             assert_eq!(server.open(&sealed).unwrap(), msg.as_bytes());
         }
-        assert_eq!(client.counters().0, 100);
-        assert_eq!(server.counters().1, 100);
+        assert_eq!(client.epochs(), (3, 0));
+        assert_eq!(server.epochs(), (0, 3));
+
+        // Explicit synchronized rekey.
+        client.rekey_tx();
+        server.rekey_rx();
+        let sealed = client.seal(b"post-rekey").unwrap();
+        assert_eq!(server.open(&sealed).unwrap(), b"post-rekey");
     }
 
     #[test]
-    fn every_frame_uses_a_distinct_nonce() {
-        // Nonce reuse is the one failure that makes AES-GCM catastrophic.
-        let (mut client, _server) = establish();
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..1000 {
-            let sealed = client.seal(b"identical plaintext").unwrap();
-            assert!(seen.insert(sealed[..8].to_vec()), "nonce reused");
-        }
-    }
-
-    #[test]
-    fn identical_plaintexts_produce_different_ciphertexts() {
-        let (mut client, _server) = establish();
-        let a = client.seal(b"same").unwrap();
-        let b = client.seal(b"same").unwrap();
-        assert_ne!(
-            a[8..],
-            b[8..],
-            "a counter-based nonce must randomize output"
-        );
-    }
-
-    #[test]
-    fn a_tampered_frame_is_rejected() {
+    fn messages_survive_round_trip_and_tampering_or_replay_fails() {
         let (mut client, mut server) = establish();
-        let mut sealed = client.seal(b"authentic payload").unwrap();
-        let last = sealed.len() - 1;
-        sealed[last] ^= 0x01;
-        assert_eq!(server.open(&sealed), Err(HandshakeError::BadFrame));
+        let s1 = client.seal(b"hello").unwrap();
+        let s2 = client.seal(b"world").unwrap();
+
+        // Out of order refused.
+        assert_eq!(server.open(&s2).unwrap_err(), HandshakeError::BadFrame);
+        assert_eq!(server.open(&s1).unwrap(), b"hello");
+        // Replay refused.
+        assert_eq!(server.open(&s1).unwrap_err(), HandshakeError::BadFrame);
+        // Bit flip refused.
+        let mut flipped = s2.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        assert_eq!(server.open(&flipped).unwrap_err(), HandshakeError::BadFrame);
+        assert_eq!(server.open(&s2).unwrap(), b"world");
     }
 
-    #[test]
-    fn a_replayed_frame_is_rejected() {
-        let (mut client, mut server) = establish();
-        let sealed = client.seal(b"transfer once").unwrap();
-        assert!(server.open(&sealed).is_ok());
-        assert_eq!(
-            server.open(&sealed),
-            Err(HandshakeError::BadFrame),
-            "replaying a frame must not succeed a second time"
-        );
-    }
-
-    #[test]
-    fn frames_delivered_out_of_order_are_rejected() {
-        let (mut client, mut server) = establish();
-        let first = client.seal(b"one").unwrap();
-        let second = client.seal(b"two").unwrap();
-        assert_eq!(server.open(&second), Err(HandshakeError::BadFrame));
-        // The stream is still usable in the correct order.
-        assert!(server.open(&first).is_ok());
-        assert!(server.open(&second).is_ok());
-    }
-
-    #[test]
-    fn a_truncated_frame_is_rejected_rather_than_panicking() {
-        let (mut client, mut server) = establish();
-        let sealed = client.seal(b"payload").unwrap();
-        for cut in 0..sealed.len().min(24) {
-            assert!(server.open(&sealed[..cut]).is_err());
-        }
-    }
-
-    #[test]
-    fn the_two_directions_use_different_keys() {
-        let (mut client, mut server) = establish();
-        let from_client = client.seal(b"probe").unwrap();
-        // The client must not be able to open its own frame: if it could, both
-        // directions would share a key and their counters would collide.
-        assert!(client.open(&from_client).is_err());
-        assert!(server.open(&from_client).is_ok());
-    }
-
-    #[test]
-    fn a_dialer_refuses_a_peer_it_did_not_ask_for() {
-        let alice = key(1);
-        let impostor = key(9);
-        let (initiator, hello) = Initiator::start(&alice);
-        let accepted = Responder::accept(&impostor, &hello).unwrap();
-
-        // Alice wanted to reach Bob, not the impostor.
-        let err = initiator
-            .finish(&accepted.reply, Some(&key(2).verifying_key().to_bytes()))
-            .unwrap_err();
-        assert!(matches!(err, HandshakeError::WrongPeer { .. }));
-    }
-
-    #[test]
-    fn an_unpinned_dial_accepts_whoever_answers() {
-        // The bootstrap case: dialing an address whose identity is not yet known.
-        let (initiator, hello) = Initiator::start(&key(1));
-        let accepted = Responder::accept(&key(7), &hello).unwrap();
-        let session = initiator.finish(&accepted.reply, None).unwrap();
-        assert_eq!(session.peer_identity(), &key(7).verifying_key().to_bytes());
-    }
-
-    #[test]
-    fn a_forged_initiator_signature_is_rejected() {
-        let (_, mut hello) = Initiator::start(&key(1));
-        // Corrupt the trailing signature field.
-        let last = hello.len() - 1;
-        hello[last] ^= 0xFF;
-        assert_eq!(
-            Responder::accept(&key(2), &hello).unwrap_err(),
-            HandshakeError::BadSignature
-        );
-    }
-
-    #[test]
-    fn a_swapped_ephemeral_key_is_rejected() {
-        // A man in the middle substituting its own KEM key cannot re-sign it.
-        let (_, hello_a) = Initiator::start(&key(1));
-        let (_, hello_b) = Initiator::start(&key(3));
-
-        let mut cursor = 0;
-        let label = take_field(&hello_a, &mut cursor).unwrap().to_vec();
-        let _ek_a = take_field(&hello_a, &mut cursor).unwrap();
-        let id_a = take_field(&hello_a, &mut cursor).unwrap().to_vec();
-        let sig_a = take_field(&hello_a, &mut cursor).unwrap().to_vec();
-
-        let mut c2 = 0;
-        let _ = take_field(&hello_b, &mut c2).unwrap();
-        let ek_b = take_field(&hello_b, &mut c2).unwrap().to_vec();
-
-        let mut forged = Vec::new();
-        put_field(&mut forged, &label);
-        put_field(&mut forged, &ek_b); // someone else's ephemeral key
-        put_field(&mut forged, &id_a);
-        put_field(&mut forged, &sig_a);
-
-        assert_eq!(
-            Responder::accept(&key(2), &forged).unwrap_err(),
-            HandshakeError::BadSignature
-        );
-    }
-
-    #[test]
-    fn a_responder_reply_cannot_be_replayed_into_another_session() {
-        let bob = key(2);
-        // Session one.
-        let (_, hello1) = Initiator::start(&key(1));
-        let accepted1 = Responder::accept(&bob, &hello1).unwrap();
-
-        // Session two, fresh ephemeral key.
-        let (initiator2, _hello2) = Initiator::start(&key(1));
-
-        // Bob's recorded reply from session one must not satisfy session two.
-        let err = initiator2
-            .finish(&accepted1.reply, Some(&bob.verifying_key().to_bytes()))
-            .unwrap_err();
-        assert_eq!(err, HandshakeError::BadSignature);
-    }
-
-    #[test]
-    fn a_wrong_protocol_label_is_refused() {
-        let (initiator, _) = Initiator::start(&key(1));
-        let mut reply = Vec::new();
-        put_field(&mut reply, b"some-other-protocol");
-        put_field(&mut reply, &[0u8; CT_LEN]);
-        put_field(&mut reply, &[0u8; 32]);
-        put_field(&mut reply, &[0u8; 64]);
-        assert_eq!(
-            initiator.finish(&reply, None).unwrap_err(),
-            HandshakeError::WrongProtocol
-        );
-
-        let mut hello = Vec::new();
-        put_field(&mut hello, b"nope");
-        assert_eq!(
-            Responder::accept(&key(1), &hello).unwrap_err(),
-            HandshakeError::WrongProtocol
-        );
-    }
-
-    #[test]
-    fn malformed_handshakes_are_rejected_rather_than_panicking() {
-        // Truncations at every length.
-        let (_, hello) = Initiator::start(&key(1));
-        for cut in 0..hello.len().min(64) {
-            assert!(Responder::accept(&key(2), &hello[..cut]).is_err());
-        }
-        // Oversized input is refused before any parsing.
-        assert_eq!(
-            Responder::accept(&key(2), &vec![0u8; MAX_HANDSHAKE_BYTES + 1]).unwrap_err(),
-            HandshakeError::Malformed
-        );
-        // A field claiming more bytes than remain.
-        let mut lying = Vec::new();
-        put_field(&mut lying, PROTOCOL_LABEL);
-        lying.extend_from_slice(&u16::MAX.to_be_bytes());
-        lying.extend_from_slice(b"short");
-        assert_eq!(
-            Responder::accept(&key(2), &lying).unwrap_err(),
-            HandshakeError::Malformed
-        );
-    }
-
-    #[test]
-    fn wrong_sized_fields_are_rejected() {
-        let (initiator, _) = Initiator::start(&key(1));
-        let mut reply = Vec::new();
-        put_field(&mut reply, PROTOCOL_LABEL);
-        put_field(&mut reply, &[0u8; 16]); // not a valid ML-KEM ciphertext
-        put_field(&mut reply, &[0u8; 32]);
-        put_field(&mut reply, &[0u8; 64]);
-        assert_eq!(
-            initiator.finish(&reply, None).unwrap_err(),
-            HandshakeError::Malformed
-        );
-    }
-
-    #[test]
-    fn separate_connections_derive_independent_keys() {
-        // Forward secrecy rests on this: two sessions between the same pair of
-        // long-term identities must share no key material.
-        let (i1, hello1) = Initiator::start(&key(1));
-        let a1 = Responder::accept(&key(2), &hello1).unwrap();
-        let mut s1 = i1.finish(&a1.reply, None).unwrap();
-
-        let (i2, hello2) = Initiator::start(&key(1));
-        let a2 = Responder::accept(&key(2), &hello2).unwrap();
-        let mut s2 = i2.finish(&a2.reply, None).unwrap();
-
-        let mut server1 = a1.session;
-        let mut server2 = a2.session;
-
-        // Session one's traffic is unreadable to session two, and vice versa.
-        let from_one = s1.seal(b"session one traffic").unwrap();
-        assert!(
-            server2.open(&from_one).is_err(),
-            "one session's key must not open another's traffic"
-        );
-        let from_two = s2.seal(b"session two traffic").unwrap();
-        assert!(server1.open(&from_two).is_err());
-
-        // Each session still works on its own terms.
-        assert_eq!(server1.open(&from_one).unwrap(), b"session one traffic");
-        assert_eq!(server2.open(&from_two).unwrap(), b"session two traffic");
-    }
-
-    #[test]
-    fn an_empty_payload_round_trips() {
-        let (mut client, mut server) = establish();
-        let sealed = client.seal(b"").unwrap();
-        assert_eq!(server.open(&sealed).unwrap(), b"");
-    }
-
-    #[test]
-    fn an_exhausted_counter_is_an_error_not_a_panic() {
-        let (mut client, mut server) = establish();
-        client.tx_counter = u64::MAX;
-        assert_eq!(
-            client.seal(b"too late"),
-            Err(HandshakeError::CounterExhausted)
-        );
-        assert_eq!(client.counters().0, u64::MAX);
-
-        // A peer frame at the final counter value is refused, not wrapped.
-        let mut frame = vec![0u8; 8 + 16];
-        frame[..8].copy_from_slice(&u64::MAX.to_be_bytes());
-        server.rx_counter = u64::MAX;
-        assert_eq!(server.open(&frame), Err(HandshakeError::CounterExhausted));
-    }
-
-    #[test]
-    fn a_large_payload_round_trips() {
-        let (mut client, mut server) = establish();
-        let big = vec![0xAB; 1 << 20];
-        let sealed = client.seal(&big).unwrap();
-        assert_eq!(server.open(&sealed).unwrap(), big);
-    }
-
-    /// Every connection must draw a fresh ephemeral keypair from the OS.
-    ///
-    /// The defect this guards against: ephemeral keys were once generated from
-    /// `StdRng::seed_from_u64(seed)`, and the seed a listener passed was a
-    /// counter starting at zero. The Nth connection a node accepted after
-    /// start-up therefore always used the same keypair, so anyone who could
-    /// count connections could regenerate the decapsulation key and read the
-    /// session. Forward secrecy was nominal — the keypair was ephemeral in
-    /// lifetime but not in value.
-    ///
-    /// `separate_connections_derive_independent_keys` above did not catch it,
-    /// because it passed two different constants and so only ever proved that
-    /// different seeds give different keys.
-    #[test]
-    fn every_handshake_generates_a_fresh_ephemeral_key() {
-        let alice = key(1);
-        let (_, first) = Initiator::start(&alice);
-        let (_, second) = Initiator::start(&alice);
-        assert_ne!(
-            first, second,
-            "the same identity dialing twice must not reuse an ephemeral key"
-        );
-    }
-
-    /// The responder half of the same property: encapsulation randomness is
-    /// drawn per connection, so two answers to the same hello differ.
-    #[test]
-    fn a_responder_draws_fresh_randomness_for_every_connection() {
-        let (_, hello) = Initiator::start(&key(1));
-        let bob = key(2);
-        let first = Responder::accept(&bob, &hello).unwrap();
-        let second = Responder::accept(&bob, &hello).unwrap();
-        assert_ne!(
-            first.reply, second.reply,
-            "a counter-driven responder answers identically every time"
-        );
-    }
-
-    /// The seam that makes the construction testable must not be usable to hand
-    /// production a predictable generator: it is bounded on `CryptoRng`, so a
-    /// non-cryptographic RNG will not compile against it. This test exists to
-    /// document that the seam works at all, and with a seeded *crypto* RNG two
-    /// runs of the same seed agree — which is what a test vector needs and what
-    /// a live connection must never do.
-    #[test]
-    fn the_deterministic_seam_reproduces_a_handshake() {
-        use rand::SeedableRng;
-        let alice = key(1);
-        let (_, a) = Initiator::start_with_rng(&alice, &mut rand::rngs::StdRng::seed_from_u64(7));
-        let (_, b) = Initiator::start_with_rng(&alice, &mut rand::rngs::StdRng::seed_from_u64(7));
-        assert_eq!(a, b, "the seam is for reproducible vectors, and reproduces");
-    }
-
-    /// Resolves docs/spec/01-session.md Undetermined #3 (O8): `ml-kem`'s
-    /// `zeroize` feature must be active so ephemeral decapsulation keys wipe
-    /// `dk_pke` and `z` on drop.
     #[test]
     fn ml_kem_decapsulation_key_implements_zeroize_on_drop() {
         fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
         assert_zeroize_on_drop::<DecapsulationKey<MlKem768Params>>();
-        assert_zeroize_on_drop::<Initiator>();
-        assert_zeroize_on_drop::<Session>();
+    }
+
+    #[test]
+    fn deterministic_handshake_matches_pinned_vector() {
+        let alice = SigningKey::from_bytes(&[0x11; 32]);
+        let bob = SigningKey::from_bytes(&[0x22; 32]);
+        let mut init_rng = ChaCha20Rng::from_seed([0x33; 32]);
+        let mut resp_rng = ChaCha20Rng::from_seed([0x44; 32]);
+        let ctx = b"spine-session-vector-channel-v2";
+
+        let (init, msg1) = Initiator::start_with_rng_and_context(&alice, ctx, &mut init_rng);
+        let rep = Responder::accept_with_rng_and_context(&bob, &msg1, ctx, &mut resp_rng).unwrap();
+        let fin = init
+            .respond(&rep.reply, Some(&bob.verifying_key().to_bytes()))
+            .unwrap();
+        let mut server = rep
+            .pending
+            .finish(&fin.confirm, Some(&alice.verifying_key().to_bytes()))
+            .unwrap();
+        let mut client = fin.session;
+
+        let mut exporter = [0u8; 32];
+        client.export_keying_material(b"test-export", b"v2", &mut exporter);
+        let ct0 = client.seal(b"deterministic frame 0").unwrap();
+        assert_eq!(server.open(&ct0).unwrap(), b"deterministic frame 0");
+
+        // Verify stability across identical runs.
+        let mut init_rng2 = ChaCha20Rng::from_seed([0x33; 32]);
+        let mut resp_rng2 = ChaCha20Rng::from_seed([0x44; 32]);
+        let (init2, msg1_b) = Initiator::start_with_rng_and_context(&alice, ctx, &mut init_rng2);
+        let rep2 =
+            Responder::accept_with_rng_and_context(&bob, &msg1_b, ctx, &mut resp_rng2).unwrap();
+        let fin2 = init2
+            .respond(&rep2.reply, Some(&bob.verifying_key().to_bytes()))
+            .unwrap();
+        assert_eq!(msg1, msg1_b);
+        assert_eq!(rep.reply, rep2.reply);
+        assert_eq!(fin.confirm, fin2.confirm);
+        assert_eq!(client.handshake_hash(), fin2.session.handshake_hash());
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/spec/01-session.vectors.json");
+        let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
+        let computed = serde_json::json!({
+            "spec": "docs/spec/01-session.md",
+            "status": "provisional",
+            "protocol_label": "spine-mesh-noise-v2\\0",
+            "initiator_seed_hex": hex(&[0x11u8; 32]),
+            "responder_seed_hex": hex(&[0x22u8; 32]),
+            "initiator_rng_seed_hex": hex(&[0x33u8; 32]),
+            "responder_rng_seed_hex": hex(&[0x44u8; 32]),
+            "channel_context_utf8": "spine-session-vector-channel-v2",
+            "msg1_len": msg1.len(),
+            "msg2_len": rep.reply.len(),
+            "msg3_len": fin.confirm.len(),
+            "msg1_sha256": hex(&Sha256::digest(&msg1)),
+            "msg2_sha256": hex(&Sha256::digest(&rep.reply)),
+            "msg3_sha256": hex(&Sha256::digest(&fin.confirm)),
+            "handshake_hash_hex": hex(client.handshake_hash()),
+            "exporter_label_utf8": "test-export",
+            "exporter_context_utf8": "v2",
+            "exporter_hex": hex(&exporter),
+            "frame0_plaintext_utf8": "deterministic frame 0",
+            "frame0_ct_hex": hex(&ct0),
+        });
+        if std::env::var("SPINE_WRITE_SESSION_VECTOR").as_deref() == Ok("1") {
+            let mut text = serde_json::to_string_pretty(&computed).unwrap();
+            text.push('\n');
+            std::fs::write(&path, text.replace("\r\n", "\n")).unwrap();
+        }
+        assert!(
+            path.exists(),
+            "missing golden session vector at {}",
+            path.display()
+        );
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["protocol_label"], computed["protocol_label"]);
+        assert_eq!(v["handshake_hash_hex"], computed["handshake_hash_hex"]);
+        assert_eq!(v["exporter_hex"], computed["exporter_hex"]);
+        assert_eq!(v["frame0_ct_hex"], computed["frame0_ct_hex"]);
+        assert_eq!(v["msg1_sha256"], computed["msg1_sha256"]);
+        assert_eq!(v["msg2_sha256"], computed["msg2_sha256"]);
+        assert_eq!(v["msg3_sha256"], computed["msg3_sha256"]);
     }
 }

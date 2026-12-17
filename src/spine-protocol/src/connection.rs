@@ -431,6 +431,9 @@ struct Tracker {
     /// True until the first `REQUEST`, `STREAM_CANCEL`, `EXT` or `IDENTIFY`
     /// has been received (a server) or sent (a client).
     identify_open: bool,
+    /// Expected transport channel binding for `IDENTIFY` (e.g. a 32-byte RFC
+    /// 5705 TLS 1.3 exporter value on TLS/QUIC connections, empty on bare streams).
+    expected_channel: Vec<u8>,
     /// Per-connection decompressed byte rate limit (`docs/spec/00-wire.md` 16.14).
     decompress_budget: DecompressBudget,
 }
@@ -622,7 +625,8 @@ impl Tracker {
                 // connection anyway.
                 self.identify_open = false;
                 let identify = Identify::from_frame(frame).map_err(|close| close.message)?;
-                self.identity = Some(identify.verify(&self.transcript)?);
+                self.identity =
+                    Some(identify.verify_with_channel(&self.transcript, &self.expected_channel)?);
                 Ok(Verdict::Deliver)
             }
             (_, FrameType::Ext) => self.check_ext(&frame.body).map(|_| Verdict::Deliver),
@@ -830,6 +834,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 transcript,
                 identity: None,
                 identify_open: true,
+                expected_channel: Vec::new(),
                 decompress_budget: DecompressBudget::new(DEFAULT_DECOMPRESS_BYTES_PER_SEC),
             },
             next_id: 1,
@@ -1042,19 +1047,49 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         self.tracker.identity
     }
 
+    /// Configure the transport channel binding (at most 32 bytes, e.g. an RFC
+    /// 5705 TLS 1.3 exporter value) enforced on `IDENTIFY` verification (server)
+    /// and signed by [`Connection::identify`] (client).
+    pub fn set_channel_binding(&mut self, channel: Vec<u8>) -> Result<(), ConnectionError> {
+        if channel.len() > crate::identify::MAX_CHANNEL_LEN {
+            return Err(ConnectionError::Usage(format!(
+                "channel binding exceeds {} bytes",
+                crate::identify::MAX_CHANNEL_LEN
+            )));
+        }
+        self.tracker.expected_channel = channel;
+        Ok(())
+    }
+
+    /// Configured transport channel binding for `IDENTIFY` (empty on bare streams).
+    pub fn channel_binding(&self) -> &[u8] {
+        &self.tracker.expected_channel
+    }
+
     /// Client only: proves possession of `signing`'s key with an `IDENTIFY`
-    /// frame. Call it right after the handshake, before the first request,
-    /// stream cancel or extension frame, and at most once; otherwise it is
-    /// [`ConnectionError::Usage`] and nothing is sent. The server verifies the
-    /// proof before it processes any later frame and answers a failure with
-    /// `CLOSE(protocol_violation)`; there is no answer frame on success.
+    /// frame bound to this connection's configured channel binding (empty on
+    /// bare streams, RFC 5705 exporter on TLS/QUIC). Call it right after the
+    /// handshake, before the first request, stream cancel or extension frame,
+    /// and at most once; otherwise it is [`ConnectionError::Usage`] and nothing
+    /// is sent.
     pub async fn identify(&mut self, signing: &SigningKey) -> Result<(), ConnectionError> {
+        let channel = self.tracker.expected_channel.clone();
+        self.identify_with_channel(signing, &channel).await
+    }
+
+    /// Client only: send `IDENTIFY` explicitly bound to `channel`.
+    pub async fn identify_with_channel(
+        &mut self,
+        signing: &SigningKey,
+        channel: &[u8],
+    ) -> Result<(), ConnectionError> {
         if self.tracker.role != Role::Client {
             return Err(ConnectionError::Usage(
                 "only a client sends IDENTIFY".to_string(),
             ));
         }
-        let body = Identify::sign(signing, &self.tracker.transcript);
+        let body = Identify::sign_with_channel(signing, &self.tracker.transcript, channel)
+            .map_err(ConnectionError::Usage)?;
         self.send(body.to_frame()?).await?;
         self.tracker.identity = Some(body.key);
         Ok(())

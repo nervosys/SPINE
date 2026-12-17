@@ -1,11 +1,12 @@
 //! # SPINE Session
 //!
-//! The authenticated, forward-secret session handshake used by the SPINE mesh:
-//! a signed ephemeral ML-KEM-768 exchange with Ed25519 identities, deriving
-//! AES-256-GCM session keys. It depends on no other workspace crate.
+//! Authenticated, forward-secret hybrid session layer for SPINE:
+//! a 3-message Noise XX-style handshake combining ephemeral X25519 and
+//! ephemeral ML-KEM-768 (FIPS 203), mutual Ed25519 identity authentication
+//! with encrypted peer identities, optional channel-binding prologue (e.g.
+//! RFC 5705 TLS 1.3 exporter over QUIC), key confirmation, HKDF-SHA256
+//! exporter, and deterministic forward-secret key ratcheting with AES-256-GCM.
 //!
-//! This is custom cryptography that **has not had external cryptographic
-//! review**. See the [`handshake`] module documentation for the construction
-//! and its stated limits.
+//! Independent external cryptographic review is tracked in `HANDSHAKE-REVIEW.md`.
 
 pub mod handshake;

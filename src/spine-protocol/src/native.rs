@@ -178,6 +178,20 @@ pub async fn client_connect_with_identity<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    client_connect_with_identity_and_channel(stream, identity, &[]).await
+}
+
+/// Like [`client_connect_with_identity`], configuring the transport channel
+/// binding (e.g. a 32-byte RFC 5705 TLS 1.3 exporter value) on the connection
+/// so `IDENTIFY` binds the proof to the enclosing TLS or QUIC session.
+pub async fn client_connect_with_identity_and_channel<S>(
+    stream: S,
+    identity: Option<&SigningKey>,
+    channel_binding: &[u8],
+) -> anyhow::Result<Connection<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let mut conn =
         match Connection::client_handshake(stream, client_hello(), DEFAULT_HELLO_DEADLINE).await {
             Ok(conn) => conn,
@@ -195,6 +209,10 @@ where
             }
             Err(other) => return Err(anyhow::anyhow!("handshake failed: {other}")),
         };
+    if !channel_binding.is_empty() {
+        conn.set_channel_binding(channel_binding.to_vec())
+            .map_err(|e| anyhow::anyhow!("invalid channel binding: {e}"))?;
+    }
     if let Some(key) = identity {
         match tokio::time::timeout(WRITE_DEADLINE, conn.identify(key)).await {
             Ok(Ok(())) => {}

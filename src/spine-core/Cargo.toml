@@ -54,6 +54,7 @@ zeroize = { version = "1.8", features = ["derive"] }
 [dev-dependencies]
 tempfile = "3"
 spine-agent = { path = "../spine-agent", version = "2.0.2" }
+spine-session = { path = "../spine-session", version = "2.0.2" }
 
 [features]
 default = []

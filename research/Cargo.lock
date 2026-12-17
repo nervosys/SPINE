@@ -5753,6 +5753,7 @@ name = "spine-session"
 version = "2.0.2"
 dependencies = [
  "aes-gcm",
+ "curve25519-dalek",
  "ed25519-dalek",
  "hkdf",
  "ml-kem",

@@ -12,15 +12,11 @@
 //! A new domain string is added to [`domains`]; a test that fails here means
 //! the new string breaks a rule, not that the test is out of date.
 //!
-//! Exception, not tested for the rules above: the mesh session handshake in
-//! `spine-session` uses text labels (`spine-mesh-hs-v1`, `.../initiator`,
-//! `.../responder`, `spine-mesh-i2r`, `spine-mesh-r2i`) that end in no zero
-//! byte and one of which is a prefix of two others. They are protocol labels
-//! fed to a key derivation and a transcript hash, not prefixes of signed
-//! messages, and the handshake is outside stage 6 of the wire revision. They
-//! are listed here only so the test shows that none of them collides with a
-//! domain string below; `spine-session` is not a dependency of this crate, so
-//! the list is a copy.
+//! Historical collision guard: the retired v1 mesh session handshake
+//! (`spine-mesh-hs-v1` and its sub-labels, superseded by the NUL-terminated
+//! Noise XX hybrid v2 labels in [`domains`]) is retained in
+//! [`LEGACY_MESH_SESSION_V1_LABELS`] solely so no current domain string can
+//! ever share a prefix with a retired v1 wire label.
 
 /// Every domain string, with the name of the constant that holds it.
 fn domains() -> Vec<(&'static str, &'static [u8])> {
@@ -91,12 +87,27 @@ fn domains() -> Vec<(&'static str, &'static [u8])> {
         // spine-mesh
         ("AGENT_ID_DOMAIN", spine_mesh::AGENT_ID_DOMAIN),
         ("ENVELOPE_SIG_DOMAIN", spine_mesh::mesh::ENVELOPE_SIG_DOMAIN),
+        // spine-session (v2 Noise XX hybrid X25519 + ML-KEM-768)
+        ("PROTOCOL_LABEL", spine_session::handshake::PROTOCOL_LABEL),
+        ("DOMAIN_MIX_KEY", spine_session::handshake::DOMAIN_MIX_KEY),
+        ("DOMAIN_RESP_SIG", spine_session::handshake::DOMAIN_RESP_SIG),
+        ("DOMAIN_INIT_SIG", spine_session::handshake::DOMAIN_INIT_SIG),
+        ("DOMAIN_MSG3_KEY", spine_session::handshake::DOMAIN_MSG3_KEY),
+        ("DOMAIN_CONFIRM", spine_session::handshake::DOMAIN_CONFIRM),
+        ("DOMAIN_INFO_I2R", spine_session::handshake::DOMAIN_INFO_I2R),
+        ("DOMAIN_INFO_R2I", spine_session::handshake::DOMAIN_INFO_R2I),
+        (
+            "DOMAIN_INFO_EXPORTER",
+            spine_session::handshake::DOMAIN_INFO_EXPORTER,
+        ),
+        ("DOMAIN_REKEY", spine_session::handshake::DOMAIN_REKEY),
+        ("DOMAIN_EXPORT", spine_session::handshake::DOMAIN_EXPORT),
     ]
 }
 
-/// The mesh session handshake labels of `spine-session`, copied (see the
-/// module documentation).
-const MESH_SESSION_LABELS: [&[u8]; 5] = [
+/// Retired v1 mesh session handshake labels, retained to prevent prefix
+/// collisions with legacy traffic.
+const LEGACY_MESH_SESSION_V1_LABELS: [&[u8]; 5] = [
     b"spine-mesh-hs-v1",
     b"spine-mesh-hs-v1/initiator",
     b"spine-mesh-hs-v1/responder",
@@ -154,7 +165,7 @@ fn no_domain_collides_with_a_mesh_session_label() {
     for (name, domain) in domains() {
         // The text without the zero byte, the way a label would be compared.
         let text = &domain[..domain.len() - 1];
-        for label in MESH_SESSION_LABELS {
+        for label in LEGACY_MESH_SESSION_V1_LABELS {
             assert!(
                 !label.starts_with(text) && !text.starts_with(label),
                 "{name} and the label {:?} share a prefix",

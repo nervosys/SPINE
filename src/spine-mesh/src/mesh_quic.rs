@@ -84,18 +84,20 @@
 //!   `MAX_FRAME_BYTES` before reading it and allocates in proportion to the
 //!   bytes that arrive.
 //!
-//! ## Channel binding: not provided
+//! ## Channel binding
 //!
-//! The handshake is **not bound to the TLS channel**. `spine-session`'s
-//! handshake has no input for transcript or channel context (it is under
-//! external review and is not modified here), so nothing ties the key proven on
-//! the first stream to the TLS session carrying it. The consequence is bounded
-//! by the pinning above: an attacker able to terminate the TLS connection must
-//! hold a certificate the client trusts, and can then relay the handshake of a
-//! genuine peer, after which it can read and forward that peer's traffic as a
-//! man in the middle. The client's protection is trusting only the server
-//! certificates it was told to trust and pinning the expected mesh key. The
-//! gap closes when the handshake accepts a TLS exporter value as context.
+//! Every authenticated QUIC connection binds its `spine-session` Noise XX
+//! hybrid handshake (`spine-mesh-noise-v2`) to the enclosing TLS 1.3 session
+//! using a 32-byte RFC 5705 keying material exporter with label
+//! [`QUIC_CHANNEL_BINDING_LABEL`] (`"EXPORTER-spine-mesh-v2"`). A TLS-terminating
+//! relay with a different TLS session exports a different channel binding and
+//! cannot splice a genuine peer's handshake onto the client's connection.
+//!
+//! Because channel binding cryptographically ties the Noise XX Ed25519 peer
+//! identity to the QUIC TLS session, [`QuicNameTransport::connect_to_key`]
+//! also supports **connect-to-a-key** dialing directly to a peer's `did:`
+//! Ed25519 public key without needing an out-of-band CA or pre-shared server
+//! certificate.
 
 use dashmap::DashMap;
 use std::net::SocketAddr;
@@ -111,13 +113,28 @@ use spine_transport::websocket::QuicStream;
 
 use crate::mesh::MeshEnvelope;
 use crate::mesh_tcp::{
-    client_handshake, hex_prefix, pin_if_absent, server_handshake, ConnectionLimits, Inbound,
-    PinBook, ReplyPath, SocketTransport, INBOUND_QUEUE,
+    client_handshake_with_context, hex_prefix, pin_if_absent, server_handshake_with_context,
+    ConnectionLimits, Inbound, PinBook, ReplyPath, SocketTransport, INBOUND_QUEUE,
 };
 use crate::naming_mesh::{MeshNameResolver, NameMeshError, NameTransport};
 use crate::AgentId;
 
 use async_trait::async_trait;
+
+/// RFC 5705 TLS 1.3 exporter label binding the mesh Noise XX handshake to its
+/// enclosing QUIC TLS session (`docs/spec/01-session.md`).
+pub const QUIC_CHANNEL_BINDING_LABEL: &[u8] = b"EXPORTER-spine-mesh-v2";
+
+/// Export the 32-byte TLS 1.3 channel binding value for a QUIC connection.
+fn quic_channel_binding(connection: &Connection) -> Result<[u8; 32], NameMeshError> {
+    let mut out = [0u8; 32];
+    connection
+        .export_keying_material(&mut out, QUIC_CHANNEL_BINDING_LABEL, &[])
+        .map_err(|_| {
+            NameMeshError::Transport("failed to export QUIC TLS channel binding".into())
+        })?;
+    Ok(out)
+}
 
 /// How long to wait for a QUIC handshake before giving up on a peer.
 pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -273,6 +290,78 @@ impl QuicNameTransport {
             .map_err(|e| NameMeshError::Transport(format!("quic connect {addr}: {e}")))
     }
 
+    /// Dial a peer directly by its pinned Ed25519 public key (`did:`) over QUIC
+    /// without requiring a CA or pre-distributed TLS certificate.
+    ///
+    /// TLS 1.3 provides confidentiality and forward secrecy; peer identity is
+    /// authenticated immediately on stream 0 by the channel-bound Noise XX
+    /// hybrid handshake (`EXPORTER-spine-mesh-v2`) pinned to `expected_key`.
+    /// On success, the peer's address, identity, and pooled connection are
+    /// registered and its [`AgentId`] is returned. If the peer proves any other
+    /// key, the connection is closed and [`NameMeshError::PinMismatch`] is
+    /// returned.
+    pub async fn connect_to_key(
+        &self,
+        addr: SocketAddr,
+        expected_key: [u8; 32],
+    ) -> Result<AgentId, NameMeshError> {
+        let signing = self.signing.as_ref().ok_or_else(|| {
+            NameMeshError::Transport(
+                "connect_to_key requires an authenticated QUIC transport".into(),
+            )
+        })?;
+        let config = QuicEndpointBuilder::client_config_for_key_pinned()
+            .map_err(|e| NameMeshError::Transport(format!("quic key-pinned config: {e}")))?;
+        let connecting = self
+            .endpoint
+            .connect_with(config, addr, "spine.key")
+            .map_err(|e| NameMeshError::Transport(format!("quic connect {addr}: {e}")))?;
+        let connection = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
+            .await
+            .map_err(|_| NameMeshError::Transport(format!("quic handshake to {addr} timed out")))?
+            .map_err(|e| NameMeshError::Transport(format!("quic handshake {addr}: {e}")))?;
+
+        let channel_binding = quic_channel_binding(&connection)?;
+        let (send, recv) = connection
+            .open_bi()
+            .await
+            .map_err(|e| NameMeshError::Transport(format!("open control stream: {e}")))?;
+        let mut stream = QuicStream::new(send, recv);
+        let outcome = client_handshake_with_context(
+            &mut stream,
+            signing,
+            Some(&expected_key),
+            &channel_binding,
+        )
+        .await;
+        let session = match self.pins.observe(&format!("key-pinned {addr}"), outcome) {
+            Ok(session) => session,
+            Err(err) => {
+                connection.close(1u32.into(), b"pin mismatch");
+                return Err(err);
+            }
+        };
+        let proved = *session.peer_identity();
+        if proved != expected_key {
+            connection.close(1u32.into(), b"pin mismatch");
+            return Err(NameMeshError::PinMismatch {
+                expected: hex_prefix(&expected_key),
+                got: hex_prefix(&proved),
+            });
+        }
+        let agent = AgentId::from_public_key(&proved);
+        self.addresses.insert(agent, addr);
+        self.identities.insert(agent, proved);
+        self.connections.insert(
+            agent,
+            Pooled {
+                connection,
+                peer: Some(proved),
+            },
+        );
+        Ok(agent)
+    }
+
     /// Record where a peer can be reached.
     pub fn set_address(&self, agent: AgentId, addr: SocketAddr) {
         let previous = self.addresses.insert(agent, addr);
@@ -282,8 +371,12 @@ impl QuicNameTransport {
     }
 
     /// Record the mesh identity expected at a peer.
+    /// Evicts any pooled connection if the pinned identity changed (O14).
     pub fn set_identity(&self, agent: AgentId, identity: [u8; 32]) {
-        self.identities.insert(agent, identity);
+        let previous = self.identities.insert(agent, identity);
+        if previous != Some(identity) {
+            self.connections.remove(&agent);
+        }
     }
 
     pub fn known_addresses(&self) -> usize {
@@ -360,10 +453,17 @@ impl QuicNameTransport {
                 .await
                 .map_err(|e| NameMeshError::Transport(format!("open control stream: {e}")))?;
             let mut stream = QuicStream::new(send, recv);
+            let channel_binding = quic_channel_binding(&connection)?;
             let expected = required.or_else(|| self.identities.get(agent).map(|e| *e.value()));
             // The derived session keys are dropped: QUIC already encrypts, and
-            // this exchange exists only to prove who is on the far end.
-            let outcome = client_handshake(&mut stream, signing, expected.as_ref()).await;
+            // this channel-bound Noise XX exchange proves who is on the far end.
+            let outcome = client_handshake_with_context(
+                &mut stream,
+                signing,
+                expected.as_ref(),
+                &channel_binding,
+            )
+            .await;
             let session = self
                 .pins
                 .observe(&format!("{agent:?} at {addr}"), outcome)?;
@@ -477,11 +577,18 @@ impl QuicNameTransport {
                 .await
                 .map_err(|e| NameMeshError::Transport(format!("open control stream: {e}")))?;
             let mut stream = QuicStream::new(send, recv);
+            let channel_binding = quic_channel_binding(&connection)?;
             // A seed configured with a key, or one already met in this
             // process, must prove it; a first contact is accepted and its key
             // recorded (trust on first use, once).
             let expected = self.pins.expected(endpoint);
-            let outcome = client_handshake(&mut stream, signing, expected.as_ref()).await;
+            let outcome = client_handshake_with_context(
+                &mut stream,
+                signing,
+                expected.as_ref(),
+                &channel_binding,
+            )
+            .await;
             let session = self.pins.observe(endpoint, outcome)?;
             if expected.is_none() {
                 self.pins.record(endpoint, *session.peer_identity());
@@ -722,11 +829,12 @@ async fn serve_connection(
     let peer: Option<[u8; 32]> = if let Some(key) = &signing {
         // The control stream and the handshake on it share one deadline.
         let control = tokio::time::timeout(limits.handshake_timeout, async {
+            let channel_binding = quic_channel_binding(&connection)?;
             let (send, recv) = connection.accept_bi().await.map_err(|e| {
                 NameMeshError::Transport(format!("quic control stream never arrived: {e}"))
             })?;
             let mut stream = QuicStream::new(send, recv);
-            let session = server_handshake(&mut stream, key).await?;
+            let session = server_handshake_with_context(&mut stream, key, &channel_binding).await?;
             Ok::<_, NameMeshError>(*session.peer_identity())
         })
         .await;
@@ -1427,5 +1535,53 @@ mod tests {
             )
             .unwrap();
         assert!(bare.send(envelope).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn connect_to_a_key_over_quic_works_without_ca_and_rejects_wrong_key() {
+        let holder = spawn_quic(41, true).await;
+        let seeker = spawn_quic(42, true).await;
+        // Deliberately do NOT call `seeker.transport.trust_certificate(holder.certificate)`.
+        let holder_key = holder.signing.verifying_key().to_bytes();
+
+        // Wrong pinned key fails closed with PinMismatch without trusting any CA.
+        let wrong_key = SigningKey::from_bytes(&[0xEE; 32])
+            .verifying_key()
+            .to_bytes();
+        let err = seeker
+            .transport
+            .connect_to_key(holder.addr, wrong_key)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, NameMeshError::PinMismatch { .. }),
+            "expected PinMismatch, got: {err:?}"
+        );
+        assert_eq!(seeker.transport.pin_mismatches(), 1);
+
+        // Right pinned key succeeds without any CA cert, bound to TLS 1.3 exporter.
+        let agent = seeker
+            .transport
+            .connect_to_key(holder.addr, holder_key)
+            .await
+            .expect("key-pinned QUIC dial should succeed without CA");
+        assert_eq!(agent, *holder.mesh.agent_id());
+        seeker
+            .resolver
+            .register_peer(
+                &holder.mesh.public_identity(),
+                vec![holder.addr.to_string()],
+                NOW,
+            )
+            .await;
+
+        let rec = record(43, &["quic.keypinned"]);
+        holder.resolver.publish_local(rec.clone()).await.unwrap();
+        let resolved =
+            tokio::time::timeout(Duration::from_secs(10), seeker.resolver.resolve(&rec.name))
+                .await
+                .expect("resolve hung")
+                .unwrap();
+        assert_eq!(resolved, rec);
     }
 }

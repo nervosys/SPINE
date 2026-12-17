@@ -948,7 +948,7 @@ impl QuicEndpointBuilder {
 
     /// A client configuration that verifies the server's certificate chain and
     /// name against `roots`, exactly as the TLS client does (`RootCertStore` +
-    /// `with_root_certificates`). There is no way to switch verification off.
+    /// `with_root_certificates`).
     ///
     /// Useful with [`quinn::Endpoint::connect_with`] when the trusted set
     /// changes over the life of an endpoint.
@@ -959,6 +959,32 @@ impl QuicEndpointBuilder {
         let tls = quic_rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&quic_rustls::version::TLS13])?
             .with_root_certificates(roots)
+            .with_no_client_auth();
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
+        Ok(ClientConfig::new(Arc::new(crypto)))
+    }
+
+    /// A client configuration for **connect-to-a-key** QUIC sessions where
+    /// peer identity is NOT derived from a web PKI CA, and is instead
+    /// authenticated immediately over the connection via a channel-bound
+    /// `spine-session` Noise XX hybrid handshake (bound to this TLS 1.3
+    /// connection's RFC 5705 exporter secret).
+    ///
+    /// TLS 1.3 handshake signatures (`verify_tls13_signature`) are still
+    /// cryptographically verified against the presented certificate's public
+    /// key; only CA chain and hostname checks are bypassed because the
+    /// expected peer identity is a pinned Ed25519 key (`did:`), not a DNS name.
+    ///
+    /// Callers MUST complete a channel-bound key-pinned handshake before
+    /// sending any application payload over a connection opened with this
+    /// configuration.
+    pub fn client_config_for_key_pinned() -> anyhow::Result<ClientConfig> {
+        let provider = Arc::new(quic_rustls::crypto::ring::default_provider());
+        let verifier = Arc::new(KeyPinnedQuicVerifier::new(Arc::clone(&provider)));
+        let tls = quic_rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&quic_rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
         Ok(ClientConfig::new(Arc::new(crypto)))
@@ -1006,6 +1032,72 @@ impl QuicEndpointBuilder {
         let mut transport = QuicTransport::new(connection);
         transport.open_bi().await?;
         Ok(transport)
+    }
+}
+
+#[cfg(feature = "quic")]
+#[derive(Debug)]
+struct KeyPinnedQuicVerifier {
+    provider: Arc<quic_rustls::crypto::CryptoProvider>,
+}
+
+#[cfg(feature = "quic")]
+impl KeyPinnedQuicVerifier {
+    fn new(provider: Arc<quic_rustls::crypto::CryptoProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+#[cfg(feature = "quic")]
+impl quic_rustls::client::danger::ServerCertVerifier for KeyPinnedQuicVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<quic_rustls::client::danger::ServerCertVerified, quic_rustls::Error> {
+        if end_entity.as_ref().is_empty() {
+            return Err(quic_rustls::Error::InvalidCertificate(
+                quic_rustls::CertificateError::BadEncoding,
+            ));
+        }
+        Ok(quic_rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &quic_rustls::DigitallySignedStruct,
+    ) -> Result<quic_rustls::client::danger::HandshakeSignatureValid, quic_rustls::Error> {
+        quic_rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &quic_rustls::DigitallySignedStruct,
+    ) -> Result<quic_rustls::client::danger::HandshakeSignatureValid, quic_rustls::Error> {
+        quic_rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<quic_rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 

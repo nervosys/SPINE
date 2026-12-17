@@ -28,8 +28,12 @@ use crate::hello::{decode_body, Close};
 /// zero byte.
 pub const IDENTIFY_DOMAIN: &[u8] = b"spine-wire-identify-v1\x00";
 
-/// The longest `channel` the signed message can carry (a SHA-256 or similar
-/// value); today the only value a peer accepts is the empty one.
+/// RFC 5705 TLS 1.3 exporter label binding an `IDENTIFY` proof to the outer
+/// TLS or QUIC connection (`docs/spec/01-session.md`, `docs/spec/00-wire.md` 6.6).
+pub const WIRE_CHANNEL_BINDING_LABEL: &[u8] = b"EXPORTER-spine-wire-v1";
+
+/// The longest `channel` the signed message can carry (a 32-byte RFC 5705 TLS
+/// exporter value or SHA-256 hash).
 pub const MAX_CHANNEL_LEN: usize = 32;
 
 /// SHA-256 of `bytes`.
@@ -125,13 +129,32 @@ impl Identify {
     /// An `IDENTIFY` body signed by `signing` for the connection whose
     /// handshake is `transcript`, with an empty `channel`.
     pub fn sign(signing: &SigningKey, transcript: &Transcript) -> Identify {
+        Self::sign_with_channel(signing, transcript, &[])
+            .expect("empty channel is within MAX_CHANNEL_LEN")
+    }
+
+    /// An `IDENTIFY` body signed by `signing` bound to `transcript` and the
+    /// enclosing transport's channel-binding value `channel` (at most
+    /// [`MAX_CHANNEL_LEN`] bytes, e.g. a 32-byte RFC 5705 TLS 1.3 exporter
+    /// value for [`WIRE_CHANNEL_BINDING_LABEL`]).
+    pub fn sign_with_channel(
+        signing: &SigningKey,
+        transcript: &Transcript,
+        channel: &[u8],
+    ) -> Result<Identify, String> {
+        if channel.len() > MAX_CHANNEL_LEN {
+            return Err(format!(
+                "IDENTIFY channel length {} exceeds maximum {MAX_CHANNEL_LEN}",
+                channel.len()
+            ));
+        }
         let key = signing.verifying_key().to_bytes();
-        let message = signed_message(transcript, &[], &key);
-        Identify {
+        let message = signed_message(transcript, channel, &key);
+        Ok(Identify {
             key,
             sig: signing.sign(&message).to_bytes(),
-            channel: Vec::new(),
-        }
+            channel: channel.to_vec(),
+        })
     }
 
     /// Encodes this body as an `IDENTIFY` frame with request id 0.
@@ -150,16 +173,28 @@ impl Identify {
         decode_body(frame, FrameType::Identify)
     }
 
-    /// Checks the proof against the connection's handshake and returns the
-    /// key it proves. `Err` is the text of the `protocol_violation`.
-    ///
-    /// The `channel` must be empty; the key must be canonical and a valid
-    /// point ([`spine_name::pubkey::parse`]); and the
-    /// signature must verify under `VerifyingKey::verify_strict` (RFC 8032
-    /// with `S < L`, and a small-order key or `R` refused).
+    /// Checks the proof against the connection's handshake (expecting an empty
+    /// `channel`) and returns the key it proves.
     pub fn verify(&self, transcript: &Transcript) -> Result<[u8; 32], String> {
-        if !self.channel.is_empty() {
+        self.verify_with_channel(transcript, &[])
+    }
+
+    /// Checks the proof against `transcript` and `expected_channel` (e.g., an
+    /// RFC 5705 TLS 1.3 exporter value when running over TLS or QUIC, or `&[]`
+    /// on a bare stream) and returns the verified canonical Ed25519 key.
+    pub fn verify_with_channel(
+        &self,
+        transcript: &Transcript,
+        expected_channel: &[u8],
+    ) -> Result<[u8; 32], String> {
+        if self.channel.len() > MAX_CHANNEL_LEN {
+            return Err(format!("IDENTIFY channel exceeds {MAX_CHANNEL_LEN} bytes"));
+        }
+        if expected_channel.is_empty() && !self.channel.is_empty() {
             return Err("IDENTIFY channel must be empty".to_string());
+        }
+        if self.channel.as_slice() != expected_channel {
+            return Err("IDENTIFY channel binding mismatch".to_string());
         }
         let key = spine_name::pubkey::parse(&self.key)
             .map_err(|_| "IDENTIFY key is not a valid Ed25519 public key".to_string())?;
@@ -245,6 +280,24 @@ mod tests {
             Identify::sign(&signing(), &transcript()),
             Identify::sign(&signing(), &transcript())
         );
+    }
+
+    #[test]
+    fn channel_bound_identify_verifies_exact_binding_and_rejects_mismatch() {
+        let cb = [0xABu8; 32];
+        let id = Identify::sign_with_channel(&signing(), &transcript(), &cb).unwrap();
+        assert_eq!(
+            id.verify_with_channel(&transcript(), &cb),
+            Ok(signing().verifying_key().to_bytes())
+        );
+        // Mismatched channel (relay) is rejected.
+        assert!(id
+            .verify_with_channel(&transcript(), &[0xCDu8; 32])
+            .is_err());
+        // Empty expectation rejects non-empty channel.
+        assert!(id.verify(&transcript()).is_err());
+        // Oversized channel is rejected at sign time.
+        assert!(Identify::sign_with_channel(&signing(), &transcript(), &[0u8; 33]).is_err());
     }
 
     #[test]

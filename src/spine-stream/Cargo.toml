@@ -34,6 +34,7 @@ thiserror = "2.0"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # Internal dependencies
+spine-protocol = { path = "../spine-protocol", version = "2.0.2", default-features = false }
 spine-transport = { path = "../spine-transport", version = "2.0.2" }
 
 [dev-dependencies]

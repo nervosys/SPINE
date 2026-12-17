@@ -112,8 +112,14 @@ impl WsNameTransport {
     }
 
     /// Record the mesh identity expected at a peer, so the handshake can pin it.
+    /// Evicts any pooled connection if the pinned identity changed (O14).
     pub fn set_identity(&self, agent: AgentId, identity: [u8; 32]) {
-        self.identities.insert(agent, identity);
+        let previous = self.identities.insert(agent, identity);
+        if previous != Some(identity) {
+            if let Some((_, old)) = self.pool.remove(&agent) {
+                old.close();
+            }
+        }
     }
 
     /// Pairs refused because the agent id is not derived from the key.
@@ -142,9 +148,20 @@ impl WsNameTransport {
         matches!(self.security, Security::Encrypted(_))
     }
 
-    async fn connection(&self, agent: &AgentId) -> Result<ReplyPath, NameMeshError> {
+    async fn connection(
+        &self,
+        agent: &AgentId,
+        required: Option<[u8; 32]>,
+    ) -> Result<ReplyPath, NameMeshError> {
         if let Some(existing) = self.pool.get(agent) {
-            return Ok(existing.value().clone());
+            if !existing.value().is_closed()
+                && required.is_none_or(|key| existing.value().authenticated_peer() == Some(key))
+            {
+                return Ok(existing.value().clone());
+            }
+        }
+        if let Some((_, old)) = self.pool.remove(agent) {
+            old.close();
         }
         let url = self
             .urls
@@ -160,7 +177,7 @@ impl WsNameTransport {
         let transport = match &self.security {
             Security::Plaintext => ReplyPath::Plain(attach(stream, self.inbound.clone())),
             Security::Encrypted(cfg) => {
-                let expected = self.identities.get(agent).map(|e| *e.value());
+                let expected = required.or_else(|| self.identities.get(agent).map(|e| *e.value()));
                 let outcome = client_handshake(&mut stream, &cfg.signing, expected.as_ref()).await;
                 let session = self.pins.observe(&url, outcome)?;
                 if expected.is_none() {
@@ -174,15 +191,24 @@ impl WsNameTransport {
         Ok(transport)
     }
 
-    async fn deliver(&self, target: AgentId, envelope: &MeshEnvelope) -> Result<(), NameMeshError> {
-        let conn = self.connection(&target).await?;
-        if conn.send(envelope.clone()).await.is_ok() {
+    async fn deliver(
+        &self,
+        target: AgentId,
+        envelope: &MeshEnvelope,
+        required: Option<[u8; 32]>,
+    ) -> Result<(), NameMeshError> {
+        let conn = self.connection(&target, required).await?;
+        let result = conn.send(envelope.clone()).await;
+        if result.is_ok() {
             return Ok(());
         }
-        // Stale pooled socket — most often a peer that restarted. One retry on a
-        // fresh connection, then report honestly.
+        // Stale pooled socket — most often a peer that restarted. Do not
+        // blindly retry Application RPCs (which may already have run).
         self.pool.remove(&target);
-        let conn = self.connection(&target).await?;
+        if matches!(envelope.payload, crate::mesh::MeshPayload::Application(_)) {
+            return result;
+        }
+        let conn = self.connection(&target, required).await?;
         conn.send(envelope.clone()).await
     }
 
@@ -226,19 +252,31 @@ impl WsNameTransport {
 #[async_trait]
 impl NameTransport for WsNameTransport {
     async fn send(&self, envelope: MeshEnvelope) -> Result<(), NameMeshError> {
-        if matches!(envelope.payload, crate::mesh::MeshPayload::Application(_)) {
-            return Err(NameMeshError::Transport(
-                "application RPC is supported only over key-pinned encrypted TCP".into(),
-            ));
-        }
+        let required = match &envelope.payload {
+            crate::mesh::MeshPayload::Application(message) => {
+                if !self.is_encrypted() {
+                    return Err(NameMeshError::Transport(
+                        "application RPC requires key-pinned encrypted WebSocket".into(),
+                    ));
+                }
+                if !matches!(envelope.to, crate::mesh::MeshTarget::Agent(id) if id == message.recipient)
+                {
+                    return Err(NameMeshError::Transport(
+                        "application RPC must target its signed recipient".into(),
+                    ));
+                }
+                Some(message.recipient_key)
+            }
+            _ => None,
+        };
         match envelope.to {
-            crate::mesh::MeshTarget::Agent(id) => self.deliver(id, &envelope).await,
+            crate::mesh::MeshTarget::Agent(id) => self.deliver(id, &envelope, required).await,
             _ => {
                 let peers: Vec<AgentId> = self.urls.iter().map(|e| *e.key()).collect();
                 for peer in peers {
                     let mut addressed = envelope.clone();
                     addressed.to = crate::mesh::MeshTarget::Agent(peer);
-                    let _ = self.deliver(peer, &addressed).await;
+                    let _ = self.deliver(peer, &addressed, None).await;
                 }
                 Ok(())
             }
@@ -772,5 +810,95 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(receiver.resolver.record_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn encrypted_websocket_carries_key_pinned_application_rpc_and_plaintext_refuses_it() {
+        struct EchoHandler;
+        #[async_trait]
+        impl crate::naming_mesh::MeshApplication for EchoHandler {
+            async fn handle(
+                &self,
+                _caller: [u8; 32],
+                payload: serde_json::Value,
+            ) -> serde_json::Value {
+                serde_json::json!({ "echo": payload })
+            }
+        }
+
+        let caller = spawn_ws(22, true).await;
+        let worker_seed = 23u8;
+        let worker_signing = SigningKey::from_bytes(&[worker_seed; 32]);
+        let worker_mesh = Arc::new(MeshNode::new(
+            SigningIdentity::from_seed(&format!("ws-worker-{worker_seed}"), [worker_seed; 32]),
+            MeshConfig::default(),
+        ));
+        let (worker_transport, worker_inbound) = WsNameTransport::encrypted(worker_signing.clone());
+        let worker_resolver = Arc::new(
+            MeshNameResolver::new(worker_mesh.clone(), worker_transport.clone())
+                .with_application(Arc::new(EchoHandler)),
+        );
+        let worker_addr = serve_ws_node(
+            "127.0.0.1:0".parse().unwrap(),
+            worker_resolver,
+            worker_transport,
+            worker_inbound,
+            Some(worker_signing.clone()),
+        )
+        .await
+        .unwrap();
+        let worker_id = *worker_mesh.agent_id();
+        let worker_key = worker_signing.verifying_key().to_bytes();
+        let worker_url = format!("ws://{worker_addr}/");
+
+        caller.transport.set_url(worker_id, worker_url.clone());
+        caller.transport.set_identity(worker_id, worker_key);
+        caller
+            .resolver
+            .register_peer(&worker_mesh.public_identity(), vec![worker_url], NOW)
+            .await;
+
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            caller.resolver.application_call(
+                worker_id,
+                worker_key,
+                serde_json::json!({ "msg": "over-ws" }),
+            ),
+        )
+        .await
+        .expect("ws application call hung")
+        .unwrap();
+        assert_eq!(reply, serde_json::json!({ "echo": { "msg": "over-ws" } }));
+
+        // Wrong pinned key is rejected.
+        let wrong = caller
+            .resolver
+            .application_call(worker_id, [0x99; 32], serde_json::json!({}))
+            .await;
+        assert!(wrong.is_err());
+
+        // Plaintext WebSocket still refuses Application RPC.
+        let plain = spawn_ws(24, false).await;
+        plain
+            .transport
+            .set_url(worker_id, format!("ws://{worker_addr}/"));
+        plain
+            .resolver
+            .register_peer(
+                &worker_mesh.public_identity(),
+                vec![format!("ws://{worker_addr}/")],
+                NOW,
+            )
+            .await;
+        let err = plain
+            .resolver
+            .application_call(worker_id, worker_key, serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("encrypted WebSocket"),
+            "unexpected plaintext error: {err}"
+        );
     }
 }

@@ -163,7 +163,7 @@ impl ConnectionState {
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
         self.shutdown.notify_one();
     }
@@ -369,13 +369,13 @@ impl ReplyPath {
             Self::Secure(path) => Some(path.peer_identity),
         }
     }
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         match self {
             Self::Plain(path) => path.closed.close(),
             Self::Secure(path) => path.closed.close(),
         }
     }
-    fn is_closed(&self) -> bool {
+    pub(crate) fn is_closed(&self) -> bool {
         match self {
             Self::Plain(path) => path.closed.is_closed(),
             Self::Secure(path) => path.closed.is_closed(),
@@ -491,9 +491,21 @@ pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     signing: &SigningKey,
     expected_peer: Option<&[u8; 32]>,
 ) -> Result<Session, NameMeshError> {
+    client_handshake_with_context(stream, signing, expected_peer, &[]).await
+}
+
+/// Like [`client_handshake`], binding the Noise XX hybrid transcript to an
+/// outer transport `channel_context` (for example an RFC 5705 TLS 1.3 exporter
+/// value from QUIC or TLS).
+pub async fn client_handshake_with_context<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    signing: &SigningKey,
+    expected_peer: Option<&[u8; 32]>,
+    channel_context: &[u8],
+) -> Result<Session, NameMeshError> {
     tokio::time::timeout(
         ConnectionLimits::default().handshake_timeout,
-        client_handshake_inner(stream, signing, expected_peer),
+        client_handshake_inner(stream, signing, expected_peer, channel_context),
     )
     .await
     .map_err(|_| NameMeshError::Transport("mesh handshake deadline exceeded".into()))?
@@ -503,14 +515,15 @@ async fn client_handshake_inner<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     signing: &SigningKey,
     expected_peer: Option<&[u8; 32]>,
+    channel_context: &[u8],
 ) -> Result<Session, NameMeshError> {
-    let (initiator, hello) = Initiator::start(signing);
-    write_frame(stream, &hello).await?;
-    let reply = read_frame(stream, MAX_HANDSHAKE_BYTES)
+    let (initiator, msg1) = Initiator::start_with_context(signing, channel_context);
+    write_frame(stream, &msg1).await?;
+    let msg2 = read_frame(stream, MAX_HANDSHAKE_BYTES)
         .await?
         .ok_or_else(|| NameMeshError::Transport("peer closed during handshake".into()))?;
-    initiator
-        .finish(&reply, expected_peer)
+    let finished = initiator
+        .respond(&msg2, expected_peer)
         .map_err(|e| match e {
             // Distinct from every other handshake failure: the peer proved a
             // valid key, just not the one this dial was pinned to.
@@ -518,7 +531,9 @@ async fn client_handshake_inner<S: AsyncRead + AsyncWrite + Unpin>(
                 NameMeshError::PinMismatch { expected, got }
             }
             other => NameMeshError::Transport(format!("handshake: {other}")),
-        })
+        })?;
+    write_frame(stream, &finished.confirm).await?;
+    Ok(finished.session)
 }
 
 /// A short, log-safe rendering of a mesh key.
@@ -643,9 +658,19 @@ pub async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     signing: &SigningKey,
 ) -> Result<Session, NameMeshError> {
+    server_handshake_with_context(stream, signing, &[]).await
+}
+
+/// Like [`server_handshake`], binding the Noise XX hybrid transcript to an
+/// outer transport `channel_context`.
+pub async fn server_handshake_with_context<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    signing: &SigningKey,
+    channel_context: &[u8],
+) -> Result<Session, NameMeshError> {
     tokio::time::timeout(
         ConnectionLimits::default().handshake_timeout,
-        server_handshake_inner(stream, signing),
+        server_handshake_inner(stream, signing, channel_context),
     )
     .await
     .map_err(|_| NameMeshError::Transport("mesh handshake deadline exceeded".into()))?
@@ -654,14 +679,23 @@ pub async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
 async fn server_handshake_inner<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     signing: &SigningKey,
+    channel_context: &[u8],
 ) -> Result<Session, NameMeshError> {
-    let hello = read_frame(stream, MAX_HANDSHAKE_BYTES)
+    let msg1 = read_frame(stream, MAX_HANDSHAKE_BYTES)
         .await?
         .ok_or_else(|| NameMeshError::Transport("peer closed during handshake".into()))?;
-    let accepted = Responder::accept(signing, &hello)
+    let accepted = Responder::accept_with_context(signing, &msg1, channel_context)
         .map_err(|e| NameMeshError::Transport(format!("handshake: {e}")))?;
     write_frame(stream, &accepted.reply).await?;
-    Ok(accepted.session)
+    let msg3 = read_frame(stream, MAX_HANDSHAKE_BYTES)
+        .await?
+        .ok_or_else(|| {
+            NameMeshError::Transport("peer closed before handshake confirmation".into())
+        })?;
+    accepted
+        .pending
+        .finish(&msg3, None)
+        .map_err(|e| NameMeshError::Transport(format!("handshake: {e}")))
 }
 
 /// Write raw length-prefixed bytes — used for handshake messages, which are not
@@ -1104,7 +1138,7 @@ impl TcpNameTransport {
                 let expected = required.or_else(|| self.expected_identity(agent));
                 let outcome = tokio::time::timeout(
                     self.limits.handshake_timeout,
-                    client_handshake_inner(&mut stream, signing, expected.as_ref()),
+                    client_handshake_inner(&mut stream, signing, expected.as_ref(), &[]),
                 )
                 .await
                 .map_err(|_| NameMeshError::Transport("mesh handshake deadline exceeded".into()))?;
@@ -1224,7 +1258,7 @@ impl TcpNameTransport {
                 let expected = self.pins.expected(endpoint);
                 let outcome = tokio::time::timeout(
                     self.limits.handshake_timeout,
-                    client_handshake_inner(&mut stream, &cfg.signing, expected.as_ref()),
+                    client_handshake_inner(&mut stream, &cfg.signing, expected.as_ref(), &[]),
                 )
                 .await
                 .map_err(|_| NameMeshError::Transport("mesh handshake deadline exceeded".into()))?;
@@ -1406,7 +1440,7 @@ impl MeshListener {
                             tokio::spawn(async move {
                                 match tokio::time::timeout(
                                     limits.handshake_timeout,
-                                    server_handshake_inner(&mut stream, &key),
+                                    server_handshake_inner(&mut stream, &key, &[]),
                                 )
                                 .await
                                 {
