@@ -336,6 +336,8 @@ pub struct ResourceUsage {
     pub limit_bytes: u64,
     /// Distinct publishers holding at least one blob.
     pub publishers: usize,
+    /// Accounted bytes held by the single largest publisher (`0` when empty).
+    pub top_publisher_bytes: u64,
 }
 
 pub struct ResourceStore {
@@ -669,12 +671,17 @@ impl ResourceStore {
     pub fn usage(&self) -> Result<ResourceUsage> {
         let limit_bytes = self.total_limit;
         self.with_index(|index| {
-            let publishers: HashSet<&[u8; 32]> = index.metas.values().map(|m| &m.owner).collect();
+            let mut per_publisher: HashMap<[u8; 32], u64> = HashMap::new();
+            for meta in index.metas.values() {
+                *per_publisher.entry(meta.owner).or_default() += meta.size;
+            }
+            let top_publisher_bytes = per_publisher.values().copied().max().unwrap_or(0);
             Ok(ResourceUsage {
                 bytes: index.total,
                 blobs: index.metas.len(),
                 limit_bytes,
-                publishers: publishers.len(),
+                publishers: per_publisher.len(),
+                top_publisher_bytes,
             })
         })
     }

@@ -4231,6 +4231,7 @@ dependencies = [
 name = "spine-core"
 version = "2.0.2"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "async-trait",
  "axum 0.7.9",

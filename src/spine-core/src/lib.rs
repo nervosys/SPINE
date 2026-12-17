@@ -16,6 +16,7 @@ pub mod authority;
 pub mod authority_audit;
 pub mod authority_files;
 pub mod authority_ledger;
+pub mod backup;
 pub mod config;
 pub mod connections;
 pub mod knowledge;

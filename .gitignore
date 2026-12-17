@@ -61,6 +61,7 @@ id_ecdsa
 *.bak
 *.dump
 backup.*
+!src/**/backup.rs
 dump.*
 
 # Cargo + Rust transient state

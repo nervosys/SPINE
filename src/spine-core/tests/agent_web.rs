@@ -969,7 +969,7 @@ async fn discover_fetch_restart_and_renew_over_independent_nodes() {
             &[format!("127.0.0.1:{first_mesh}")],
         );
         let mut agent = connect(&mut second, second_dir.path(), second_port).await;
-        assert_eq!(agent.capabilities().await.unwrap().capabilities.len(), 2);
+        assert_eq!(agent.capabilities().await.unwrap().capabilities.len(), 3);
         eprintln!("resource acceptance: native operations connected");
         let parsed = agent
             .call_tool(
@@ -1186,7 +1186,7 @@ async fn native_idle_connections_release_global_admission() {
         std::fs::write(dir.path().join("spine.toml"), config).unwrap();
         let mut node = launch(dir.path());
         let mut first = connect(&mut node, dir.path(), origin).await;
-        assert_eq!(first.capabilities().await.unwrap().capabilities.len(), 2);
+        assert_eq!(first.capabilities().await.unwrap().capabilities.len(), 3);
         let response = http.get(format!("http://127.0.0.1:{metrics_port}/ready")).send().await.unwrap();
         assert_eq!(response.status().as_u16(), 503);
         let readiness: serde_json::Value = response.json().await.unwrap();
@@ -1223,7 +1223,7 @@ async fn native_idle_connections_release_global_admission() {
         assert_eq!(readiness["active_connections"], 0);
         assert_eq!(readiness["reasons"], serde_json::json!([]));
         let mut next = AgentClient::<TcpStream>::connect(&format!("127.0.0.1:{origin}")).await.unwrap();
-        assert_eq!(next.capabilities().await.unwrap().capabilities.len(), 2);
+        assert_eq!(next.capabilities().await.unwrap().capabilities.len(), 3);
     }).await.expect("native admission acceptance deadline exceeded");
 }
 
@@ -1270,7 +1270,7 @@ async fn configured_mutual_tls_protects_tcp_and_websocket_origins() {
             Some((&certs.join("client-cert.pem"), &certs.join("client-key.pem"))),
         ).await.unwrap_or_else(|error| panic!("TLS origin failed: {error}; {}",
             std::fs::read_to_string(dir.path().join("server.log")).unwrap()));
-        assert_eq!(agent.capabilities().await.unwrap().capabilities.len(), 2);
+        assert_eq!(agent.capabilities().await.unwrap().capabilities.len(), 3);
         agent.ping().await.unwrap();
         drop(agent);
         // A TLS 1.3 connector may finish its local handshake before the server
@@ -4234,7 +4234,7 @@ async fn malformed_input_and_a_silent_peer_end_their_connection_and_the_daemon_s
 
         // The daemon still serves, and every refused connection was released.
         let mut client = connect(&mut node, dir.path(), origin).await;
-        assert_eq!(client.capabilities().await.unwrap().capabilities.len(), 2);
+        assert_eq!(client.capabilities().await.unwrap().capabilities.len(), 3);
         client.ping().await.unwrap();
         wait_for_active_connections(metrics_port, 1).await;
     })

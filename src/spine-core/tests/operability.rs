@@ -1,0 +1,494 @@
+//! Stage 11 operability & observability acceptance tests:
+//! - SQLite durability across close/reopen covering names, succession logs,
+//!   resources, authority usage ledger + receipts, and tasks.
+//! - Storage schema migration (legacy v0 -> v2, idempotency, downgrade refusal).
+//! - Authenticated encrypted backup/restore across all node namespaces + tamper
+//!   and wrong-key rejection.
+//! - Sustained multi-client load, `/ready` + `/metrics` verification (including
+//!   publisher resource gauges and zero key-label leakage), W3C `traceparent`
+//!   propagation, and crash/restart recovery over a real `spine-core` process.
+
+use ed25519_dalek::SigningKey;
+use spine_agent::AgentClient;
+use spine_authority::{Decision, Effect, LedgerConfig, Limits, UsageLedger};
+use spine_core::authority_ledger::{DurableLedger, ReceiptStore};
+use spine_core::backup::{
+    export_encrypted_backup, restore_encrypted_backup, verify_encrypted_backup, ALL_NODE_NAMESPACES,
+};
+use spine_core::resources::{publisher_of, ResourceStore};
+use spine_name::{
+    resource_id, verify_resource, Endpoint, LocalResolver, NameRecord, Resolver, SpineUri,
+    SuccessionLog,
+};
+use spine_protocol::{ToolOutcome, TraceContext};
+use spine_storage::{
+    migrate_storage, schema_version, sqlite::SqliteBackend, StorageBackend, CURRENT_SCHEMA_VERSION,
+};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Reserve a base port where `port`, `port+1` (WS), and `port+2` (QUIC) are free.
+fn free_origin_port() -> u16 {
+    for _ in 0..256 {
+        let p = free_port();
+        if p > u16::MAX - 1004 {
+            continue;
+        }
+        if std::net::TcpListener::bind(("127.0.0.1", p + 1)).is_ok()
+            && std::net::TcpListener::bind(("127.0.0.1", p + 2)).is_ok()
+        {
+            return p;
+        }
+    }
+    panic!("could not reserve a contiguous origin port triple");
+}
+
+struct NodeGuard {
+    child: Child,
+    log_path: std::path::PathBuf,
+}
+
+impl NodeGuard {
+    fn launch(dir: &Path) -> Self {
+        let log_path = dir.join("server.log");
+        let log = std::fs::File::create(&log_path).expect("create server.log");
+        let bin = env!("CARGO_BIN_EXE_spine-core");
+        let mut command = Command::new(bin);
+        command
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .env("SPINE_MANAGED_CHILD", "1")
+            .stdout(log.try_clone().expect("clone server.log"))
+            .stderr(log);
+        for key in [
+            "PORT",
+            "SPINE_PORT",
+            "SPINE_HOST",
+            "SPINE_METRICS_PORT",
+            "SPINE_SEEDS",
+            "SPINE_TLS",
+            "SPINE_CONFIG_PATH",
+        ] {
+            command.env_remove(key);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let child = command.spawn().expect("spawn spine-core");
+        Self { child, log_path }
+    }
+
+    fn crash(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for NodeGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn connect_node(node: &mut NodeGuard, port: u16) -> AgentClient<tokio::net::TcpStream> {
+    let addr = format!("127.0.0.1:{port}");
+    for _ in 0..300 {
+        if let Some(status) = node.child.try_wait().unwrap() {
+            panic!(
+                "spine-core exited prematurely ({status}): {}",
+                std::fs::read_to_string(&node.log_path).unwrap_or_default()
+            );
+        }
+        if let Ok(client) = AgentClient::connect(&addr).await {
+            return client;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "spine-core on {addr} did not accept connections: {}",
+        std::fs::read_to_string(&node.log_path).unwrap_or_default()
+    );
+}
+
+async fn connect_retry(port: u16) -> AgentClient<tokio::net::TcpStream> {
+    let addr = format!("127.0.0.1:{port}");
+    for _ in 0..100 {
+        if let Ok(client) = AgentClient::connect(&addr).await {
+            return client;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("spine-core on {addr} did not accept connections within 10s");
+}
+
+#[tokio::test]
+async fn sqlite_durability_migration_and_encrypted_backup_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("node-src.db");
+    let dst_path = dir.path().join("node-dst.db");
+    let now = 1_750_000_000u64;
+
+    // 1. Populate a legacy v0 SQLite database (no schema_version row yet) across
+    // names, succession logs, resources, authority ledger + receipts, and tasks.
+    let k1 = SigningKey::from_bytes(&[11; 32]);
+    let k2 = SigningKey::from_bytes(&[12; 32]);
+    let k3 = SigningKey::from_bytes(&[13; 32]);
+    let k1_pub = k1.verifying_key().to_bytes();
+    let k2_pub = k2.verifying_key().to_bytes();
+    let k3_pub = k3.verifying_key().to_bytes();
+    let name = SpineUri::did(k1_pub).with_path("/durable");
+    let body = b"durable sqlite state payload".to_vec();
+    let res_id = resource_id("text/plain", &body).unwrap();
+
+    let invoker = [0x22u8; 32];
+    let nonce = [0x33u8; 16];
+    let grant_id = [0x44u8; 32];
+    let inv_id = [0x55u8; 32];
+    let receipt_bytes = b"cbor-receipt-sample-v1".to_vec();
+
+    {
+        let backend: Arc<dyn StorageBackend> =
+            Arc::new(SqliteBackend::open(src_path.to_str().unwrap()).unwrap());
+        assert_eq!(schema_version(backend.as_ref()).unwrap(), 0);
+
+        // Names + succession log.
+        let resolver = LocalResolver::persistent(move || now, backend.clone()).unwrap();
+        let log = SuccessionLog::default()
+            .rotated(&k1_pub, &k1, &k2_pub, &k3_pub, now)
+            .unwrap();
+        let state = log.verify(&k1_pub).unwrap();
+        resolver.offer_log(log).unwrap();
+
+        let mut rec = NameRecord::new(name.clone(), 1, now)
+            .unwrap()
+            .with_content_hash(res_id)
+            .with_endpoint(Endpoint::new("tcp", "127.0.0.1:9000"));
+        rec.sign_current(&k2, &state).unwrap();
+        resolver.publish(rec.clone()).unwrap();
+
+        // Resource store (judged by the rotated name's succession log).
+        let resources = ResourceStore::new(backend.clone()).with_record_authority({
+            let resolver_ref =
+                Arc::new(LocalResolver::persistent(move || now, backend.clone()).unwrap());
+            move |r| resolver_ref.authorise(r).map_err(anyhow::Error::from)
+        });
+        let stored_hash = resources
+            .put_as(publisher_of(&rec), &rec, "text/plain", &body)
+            .unwrap()
+            .0;
+        assert_eq!(stored_hash, res_id);
+
+        // Authority durable ledger + receipt store.
+        let mut ledger =
+            DurableLedger::open(backend.clone(), LedgerConfig::default(), now).unwrap();
+        let decision = Decision {
+            chain_ids: vec![grant_id],
+            chain_limits: vec![Limits {
+                calls: Some(100),
+                cost: Some(10_000),
+                bytes: Some(1_000_000),
+                rate: Some(60),
+            }],
+            chain_expiries: vec![now + 3600],
+            invocation_time: now,
+            floor: now.saturating_sub(60),
+            invoker,
+            nonce,
+            now,
+            effect: Effect::Reversible,
+            cost: 10,
+            bytes: 128,
+        };
+        ledger.charge(&decision).unwrap();
+
+        let mut receipts = ReceiptStore::open(backend.clone()).unwrap();
+        receipts.record(inv_id, &receipt_bytes).unwrap();
+
+        // Task namespace row.
+        backend
+            .put(
+                "spine-tasks-v1",
+                b"task-owner-1",
+                b"{\"state\":\"completed\"}",
+            )
+            .unwrap();
+    }
+
+    // 2. Reopen SQLite from disk, migrate v0 -> v2, verify idempotency & export backup.
+    let key = [0xABu8; 32];
+    let backup_blob = {
+        let backend: Arc<dyn StorageBackend> =
+            Arc::new(SqliteBackend::open(src_path.to_str().unwrap()).unwrap());
+        let first = migrate_storage(backend.as_ref()).unwrap();
+        assert!(first.migrated);
+        assert_eq!(first.from_version, 0);
+        assert_eq!(first.to_version, CURRENT_SCHEMA_VERSION);
+
+        let second = migrate_storage(backend.as_ref()).unwrap();
+        assert!(!second.migrated);
+        assert_eq!(second.to_version, CURRENT_SCHEMA_VERSION);
+
+        let (blob, summary) =
+            export_encrypted_backup(backend.as_ref(), ALL_NODE_NAMESPACES, &key).unwrap();
+        assert_eq!(summary.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(
+            summary.entries >= 6,
+            "expected >= 6 rows, got {}",
+            summary.entries
+        );
+        blob
+    };
+
+    // 3. Wrong key and tampered ciphertext must fail closed before writing.
+    assert!(verify_encrypted_backup(&backup_blob, &[0xCDu8; 32]).is_err());
+    let mut tampered = backup_blob.clone();
+    tampered[20] ^= 0x80;
+    assert!(verify_encrypted_backup(&tampered, &key).is_err());
+
+    // 4. Restore into a fresh SQLite DB and verify EVERY subsystem reloads cleanly.
+    {
+        let dst: Arc<dyn StorageBackend> =
+            Arc::new(SqliteBackend::open(dst_path.to_str().unwrap()).unwrap());
+        let restored = restore_encrypted_backup(dst.as_ref(), &backup_blob, &key).unwrap();
+        assert_eq!(restored.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(restored.entries >= 6);
+
+        // Names + succession log survive restore.
+        let resolver = LocalResolver::persistent(move || now, dst.clone()).unwrap();
+        let resolved = resolver.resolve(&name).await.unwrap();
+        assert_eq!(resolved.record.content_hash, Some(res_id));
+        assert!(resolver.succession_log(&k1_pub).is_some());
+
+        // Resource bytes + accounting survive restore.
+        let resources = ResourceStore::new(dst.clone());
+        let chunk = resources.read(res_id, 0, 1024).unwrap();
+        assert_eq!(chunk.data, body);
+        let usage = resources.usage().unwrap();
+        assert_eq!(usage.blobs, 1);
+        assert_eq!(usage.publishers, 1);
+        assert!(usage.top_publisher_bytes > 0);
+
+        // Authority ledger replay nonce + spent counters survive restore.
+        let ledger = DurableLedger::open(dst.clone(), LedgerConfig::default(), now).unwrap();
+        let report = ledger.open_report();
+        assert_eq!(report.nonces_restored, 1);
+        assert_eq!(report.usage_restored, 1);
+        assert!(ledger.nonce_seen(&invoker, &nonce));
+        let spent = ledger.spent(&grant_id, now).unwrap();
+        assert_eq!(spent.calls, 1);
+        assert_eq!(spent.cost, 10);
+        assert_eq!(spent.bytes, 128);
+
+        // Receipts & task rows survive restore.
+        let receipts = ReceiptStore::open(dst.clone()).unwrap();
+        assert_eq!(
+            receipts.get_by_invocation(&inv_id).unwrap(),
+            Some(receipt_bytes)
+        );
+        assert_eq!(
+            dst.get("spine-tasks-v1", b"task-owner-1").unwrap(),
+            Some(b"{\"state\":\"completed\"}".to_vec())
+        );
+    }
+}
+
+#[tokio::test]
+async fn sustained_load_metrics_and_crash_recovery_over_real_process() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let dir = tempfile::tempdir().unwrap();
+        let origin_port = free_origin_port();
+        let mut metrics_port = free_port();
+        while (origin_port..=origin_port + 2).contains(&metrics_port) {
+            metrics_port = free_port();
+        }
+        let db_path = dir.path().join("spine-state.db");
+
+        let mut config = spine_core::SpineConfig::default();
+        config.server.host = "127.0.0.1".into();
+        config.server.port = origin_port;
+        config.server.metrics_port = metrics_port;
+        config.namespace.enabled = false;
+        config.namespace.records_path = db_path.to_string_lossy().into_owned();
+        std::fs::write(
+            dir.path().join("spine.toml"),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+
+        let mut node = NodeGuard::launch(dir.path());
+        let _warmup = connect_node(&mut node, origin_port).await;
+        drop(_warmup);
+
+        // Drive 4 concurrent clients x 30 operations = 120 real native operations
+        // across 4 distinct publishers, including W3C traceparent propagation.
+        let mut handles = Vec::new();
+        let now = unix_now();
+        for worker in 0..4u8 {
+            handles.push(tokio::spawn(async move {
+                let mut client = connect_retry(origin_port).await;
+                let key = SigningKey::from_bytes(&[200 + worker; 32]);
+                let pubkey = key.verifying_key().to_bytes();
+                let mut published = Vec::new();
+
+                for idx in 0..10u64 {
+                    let payload = format!(
+                        "worker-{worker}-resource-{idx}-{}",
+                        "x".repeat(worker as usize * 32 + 16)
+                    )
+                    .into_bytes();
+                    let hash = resource_id("text/plain", &payload).unwrap();
+                    let name = SpineUri::did(pubkey).with_path(&format!("/item/{idx}"));
+                    let mut record = NameRecord::new(name.clone(), 1, now)
+                        .unwrap()
+                        .with_content_hash(hash)
+                        .with_endpoint(Endpoint::new("tcp", format!("127.0.0.1:{origin_port}")));
+                    record.sign(&key).unwrap();
+                    client
+                        .publish_resource(&record, "text/plain", payload.clone())
+                        .await
+                        .unwrap();
+
+                    // Resolve back and invoke a tool with W3C TraceContext.
+                    let res = client.resolve_name(&name.to_string(), None).await.unwrap();
+                    assert!(matches!(
+                        res,
+                        spine_protocol::NameResolution::Resolved { .. }
+                    ));
+
+                    let trace = TraceContext::from_traceparent(
+                        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                    )
+                    .unwrap();
+                    let outcome = client
+                        .call_tool_with_trace(
+                            "spine.html/parse",
+                            serde_json::json!({"text": "<title>Load</title><p>ok</p>"}),
+                            None,
+                            false,
+                            Some(trace),
+                        )
+                        .await
+                        .unwrap();
+                    assert!(
+                        matches!(outcome, ToolOutcome::Ok { .. }),
+                        "unexpected tool outcome: {outcome:?}"
+                    );
+                    published.push((name.to_string(), hash, payload));
+                }
+                published
+            }));
+        }
+
+        let mut all_published = Vec::new();
+        for h in handles {
+            all_published.extend(h.await.unwrap());
+        }
+        assert_eq!(all_published.len(), 40);
+
+        // Verify /ready and /metrics reflect all 4 publishers and 40 blobs with
+        // zero publisher-key label leakage.
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let ready: serde_json::Value = http
+            .get(format!("http://127.0.0.1:{metrics_port}/ready"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ready["ready"], true);
+        assert_eq!(ready["warnings"], serde_json::json!([]));
+
+        let metrics_text = http
+            .get(format!("http://127.0.0.1:{metrics_port}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            metrics_text.contains("spine_resource_store_blobs 40\n"),
+            "expected 40 blobs in metrics:\n{metrics_text}"
+        );
+        assert!(
+            metrics_text.contains("spine_resource_store_publishers 4\n"),
+            "expected 4 publishers in metrics:\n{metrics_text}"
+        );
+        assert!(
+            metrics_text.contains("spine_resource_store_top_publisher_bytes "),
+            "missing top_publisher_bytes metric"
+        );
+        assert!(
+            metrics_text.contains("spine_namespace_records_held 40\n"),
+            "expected 40 held name records in metrics"
+        );
+        // Ensure no publisher hex key leaked into Prometheus label lines.
+        let sample_pub_hex: String = SigningKey::from_bytes(&[200; 32])
+            .verifying_key()
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(!metrics_text.contains(&sample_pub_hex));
+
+        // Simulate abrupt crash (SIGKILL / TerminateProcess) with no graceful drain.
+        node.crash();
+
+        // Restart a fresh process on the exact same state directory and SQLite DB.
+        let mut restarted = NodeGuard::launch(dir.path());
+        let mut verify_client = connect_node(&mut restarted, origin_port).await;
+
+        let ready_after: serde_json::Value = http
+            .get(format!("http://127.0.0.1:{metrics_port}/ready"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ready_after["ready"], true);
+
+        // Verify all 40 published names and their content-addressed blobs survived crash/restart.
+        for (name, hash, expected_bytes) in &all_published {
+            let res = verify_client.resolve_name(name, None).await.unwrap();
+            let parsed: NameRecord = match res {
+                spine_protocol::NameResolution::Resolved { record, .. } => {
+                    let parsed: NameRecord = serde_json::from_value(record).unwrap();
+                    assert_eq!(parsed.content_hash, Some(*hash));
+                    parsed
+                }
+                other => panic!("name {name} did not survive crash/restart: {other:?}"),
+            };
+            let retrieved = verify_client.read_resource(parsed).await.unwrap();
+            assert_eq!(&retrieved.data, expected_bytes);
+            assert!(verify_resource(hash, &retrieved.content_type, &retrieved.data).is_ok());
+        }
+    })
+    .await
+    .expect("sustained load & crash recovery test timed out");
+}

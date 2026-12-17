@@ -610,10 +610,24 @@ where
         idempotency_key: Option<String>,
         dry_run: bool,
     ) -> anyhow::Result<spine_protocol::ToolOutcome> {
+        self.call_tool_with_trace(name, args, idempotency_key, dry_run, None)
+            .await
+    }
+
+    /// Invoke a tool with an optional idempotency key, dry-run preview mode,
+    /// and W3C [`spine_protocol::TraceContext`].
+    pub async fn call_tool_with_trace(
+        &mut self,
+        name: &str,
+        args: serde_json::Value,
+        idempotency_key: Option<String>,
+        dry_run: bool,
+        trace: Option<spine_protocol::TraceContext>,
+    ) -> anyhow::Result<spine_protocol::ToolOutcome> {
         let call = BrowserCommand::ToolCall(spine_protocol::ToolCall {
             name: name.into(),
             args,
-            trace: None,
+            trace,
             idempotency_key,
             dry_run: dry_run.then_some(true),
         });

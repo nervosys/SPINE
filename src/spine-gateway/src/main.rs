@@ -1095,12 +1095,35 @@ async fn list_origin_capabilities(
     Ok(Json(ad))
 }
 
+/// Parse an optional W3C `traceparent` HTTP header. Absent returns `Ok(None)`;
+/// a present malformed header returns `400 Bad Request` without echoing untrusted bytes.
+fn parse_traceparent_header(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<spine_protocol::TraceContext>, ApiError> {
+    let Some(raw) = headers.get("traceparent") else {
+        return Ok(None);
+    };
+    let text = raw
+        .to_str()
+        .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid traceparent header"))?;
+    spine_protocol::TraceContext::from_traceparent(text.trim())
+        .map(Some)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "invalid traceparent header"))
+}
+
 /// Invoke a tool on the live `spine-core` origin (`POST /v1/tools`), honouring
-/// idempotency keys, dry-run previews, and model-issued tool-call effect gating.
+/// idempotency keys, dry-run previews, W3C `traceparent` propagation, and
+/// model-issued tool-call effect gating.
 async fn invoke_origin_tool(
     State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
     crate::bounded_json::BoundedJson(req): crate::bounded_json::BoundedJson<ToolInvokeReq>,
-) -> Result<Json<spine_protocol::ToolOutcome>, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<
+    (axum::http::HeaderMap, Json<spine_protocol::ToolOutcome>),
+    (StatusCode, Json<ErrorResponse>),
+> {
+    let trace = parse_traceparent_header(&headers)?;
+    let traceparent = trace.as_ref().map(|t| t.to_traceparent());
     if req.caller.as_deref() == Some("model") {
         let ad = names::with_origin(&state, |client| {
             Box::pin(async move {
@@ -1115,7 +1138,7 @@ async fn invoke_origin_tool(
         let probe = spine_protocol::ToolCall {
             name: req.name.clone(),
             args: req.args.clone(),
-            trace: None,
+            trace: trace.clone(),
             idempotency_key: req.idempotency_key.clone(),
             dry_run: req.dry_run.then_some(true),
         };
@@ -1133,15 +1156,25 @@ async fn invoke_origin_tool(
         let name = name.clone();
         let args = args.clone();
         let idempotency_key = idempotency_key.clone();
+        let trace = trace.clone();
         Box::pin(async move {
             client
-                .call_tool_with_options(&name, args, idempotency_key, dry_run)
+                .call_tool_with_trace(&name, args, idempotency_key, dry_run, trace)
                 .await
         })
     })
     .await
     .map_err(|e| names::upstream(&state, e))?;
-    Ok(Json(outcome))
+    let mut resp_headers = axum::http::HeaderMap::new();
+    if let Some(tp) = traceparent {
+        if let Ok(val) = axum::http::HeaderValue::from_str(&tp) {
+            resp_headers.insert(
+                axum::http::header::HeaderName::from_static("traceparent"),
+                val,
+            );
+        }
+    }
+    Ok((resp_headers, Json(outcome)))
 }
 
 /// Prometheus-compatible metrics endpoint
@@ -1597,6 +1630,31 @@ mod tests {
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"instruction_count\":10"));
         assert!(json.contains("\"render\""));
+    }
+
+    #[test]
+    fn traceparent_header_parses_valid_and_rejects_malformed() {
+        let empty = axum::http::HeaderMap::new();
+        assert!(parse_traceparent_header(&empty).unwrap().is_none());
+
+        let mut valid = axum::http::HeaderMap::new();
+        valid.insert(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+                .parse()
+                .unwrap(),
+        );
+        let parsed = parse_traceparent_header(&valid).unwrap().unwrap();
+        assert_eq!(
+            parsed.to_traceparent(),
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        );
+        assert!(parsed.is_sampled());
+
+        let mut bad = axum::http::HeaderMap::new();
+        bad.insert("traceparent", "not-a-traceparent".parse().unwrap());
+        let (status, _) = parse_traceparent_header(&bad).unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[test]

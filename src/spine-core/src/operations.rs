@@ -41,6 +41,14 @@ pub struct Dependencies {
     pub seeds_reached: u64,
     /// Seeds that did not answer the bootstrap at join.
     pub seeds_failed: u64,
+    /// An optional external model backend readiness probe is configured.
+    pub model_backend_configured: bool,
+    /// Result of the optional model backend probe when configured.
+    pub model_backend_healthy: bool,
+    /// An optional external bridge (MCP/gRPC/gateway) readiness probe is configured.
+    pub bridge_configured: bool,
+    /// Result of the optional bridge probe when configured.
+    pub bridge_healthy: bool,
 }
 
 /// Capacity-only readiness: no dependency is considered.
@@ -108,6 +116,12 @@ pub fn readiness_with(
                 "namespace_no_peers"
             });
         }
+    }
+    if deps.model_backend_configured && !deps.model_backend_healthy {
+        warnings.push("model_backend_degraded");
+    }
+    if deps.bridge_configured && !deps.bridge_healthy {
+        warnings.push("bridge_degraded");
     }
     Readiness {
         ready: reasons.is_empty(),
@@ -216,6 +230,10 @@ pub struct MetricsSnapshot {
     pub resource_limit_bytes: u64,
     /// Blobs in the resource store; 0 while its accounting is unreadable.
     pub resource_blobs: u64,
+    /// Distinct publishers holding at least one blob; 0 while unreadable.
+    pub resource_publishers: u64,
+    /// Accounted bytes held by the single largest publisher; 0 while unreadable.
+    pub resource_top_publisher_bytes: u64,
     pub records_held: usize,
     pub cache: CacheCounts,
     pub activity: NamespaceCounts,
@@ -539,6 +557,18 @@ pub fn render_metrics(m: &MetricsSnapshot) -> String {
     );
     gauge(
         out,
+        "resource_store_publishers",
+        "Distinct publishers holding at least one blob in the resource store.",
+        m.resource_publishers,
+    );
+    gauge(
+        out,
+        "resource_store_top_publisher_bytes",
+        "Accounted bytes held by the single largest publisher in the resource store.",
+        m.resource_top_publisher_bytes,
+    );
+    gauge(
+        out,
         "resource_store_limit_bytes",
         "Total byte limit of the resource store.",
         m.resource_limit_bytes,
@@ -850,6 +880,8 @@ mod tests {
             resource_bytes: Some(1024),
             resource_limit_bytes: 4096,
             resource_blobs: 3,
+            resource_publishers: 2,
+            resource_top_publisher_bytes: 768,
             records_held: 7,
             cache: CacheCounts {
                 hits: 5,
@@ -971,6 +1003,8 @@ mod tests {
             "spine_resource_store_available 1\n",
             "spine_resource_store_bytes 1024\n",
             "# TYPE spine_resource_store_blobs gauge\nspine_resource_store_blobs 3\n",
+            "# TYPE spine_resource_store_publishers gauge\nspine_resource_store_publishers 2\n",
+            "# TYPE spine_resource_store_top_publisher_bytes gauge\nspine_resource_store_top_publisher_bytes 768\n",
             "spine_resource_store_limit_bytes 4096\n",
             "spine_namespace_records_held 7\n",
             "spine_namespace_cache_lookups_total{result=\"negative_hit\"} 2\n",
@@ -1215,5 +1249,42 @@ spine_authority_floor_ahead_seconds 16
         assert!(!r.ready);
         assert_eq!(r.reasons, ["persistence_failing", "storage_unavailable"]);
         assert!(r.accepting_sessions && r.accepting_connections);
+    }
+
+    #[test]
+    fn optional_model_and_bridge_probes_warn_only_when_configured_and_unhealthy() {
+        let degraded = readiness_with(
+            false,
+            0,
+            8,
+            conns(0, 4),
+            Dependencies {
+                model_backend_configured: true,
+                model_backend_healthy: false,
+                bridge_configured: true,
+                bridge_healthy: false,
+                ..Default::default()
+            },
+        );
+        assert!(degraded.ready);
+        assert_eq!(
+            degraded.warnings,
+            ["model_backend_degraded", "bridge_degraded"]
+        );
+
+        let healthy = readiness_with(
+            false,
+            0,
+            8,
+            conns(0, 4),
+            Dependencies {
+                model_backend_configured: true,
+                model_backend_healthy: true,
+                bridge_configured: true,
+                bridge_healthy: true,
+                ..Default::default()
+            },
+        );
+        assert!(healthy.ready && healthy.warnings.is_empty());
     }
 }

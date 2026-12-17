@@ -1852,12 +1852,41 @@ async fn resource_usage(state: &Arc<BrowserState>) -> Option<spine_core::resourc
         .flatten()
 }
 
+/// Optional short-timeout HTTP readiness probe for an external dependency
+/// configured by environment variable (e.g. `SPINE_MODEL_PROBE_URL` or
+/// `SPINE_BRIDGE_PROBE_URL`). Returns `(configured, healthy)`.
+async fn probe_optional_http_dependency(env_var: &str) -> (bool, bool) {
+    let url = match std::env::var(env_var) {
+        Ok(val) if !val.trim().is_empty() => val.trim().to_string(),
+        _ => return (false, false),
+    };
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(1))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return (true, false),
+    };
+    let healthy = client
+        .get(&url)
+        .send()
+        .await
+        .map(|resp| resp.status().is_success())
+        .unwrap_or(false);
+    (true, healthy)
+}
+
 /// Dependency state for `/ready`.
 async fn dependencies(state: &Arc<BrowserState>) -> spine_core::operations::Dependencies {
     let mut namespace_peers = 0;
     if let Some(mesh) = &state.mesh_names {
         namespace_peers = mesh.peer_count().await;
     }
+    let (model_backend_configured, model_backend_healthy) =
+        probe_optional_http_dependency("SPINE_MODEL_PROBE_URL").await;
+    let (bridge_configured, bridge_healthy) =
+        probe_optional_http_dependency("SPINE_BRIDGE_PROBE_URL").await;
     spine_core::operations::Dependencies {
         persistence_failing: state
             .persistence_failing
@@ -1869,6 +1898,10 @@ async fn dependencies(state: &Arc<BrowserState>) -> spine_core::operations::Depe
             || !state.config.namespace.dns_seeds.is_empty(),
         seeds_reached: state.namespace_counters.snapshot().seeds_reached,
         seeds_failed: state.namespace_counters.snapshot().seeds_failed,
+        model_backend_configured,
+        model_backend_healthy,
+        bridge_configured,
+        bridge_healthy,
     }
 }
 
@@ -1902,6 +1935,8 @@ async fn metrics_snapshot(state: &Arc<BrowserState>) -> spine_core::operations::
         resource_bytes: usage.map(|u| u.bytes),
         resource_limit_bytes: state.resources.limit_bytes(),
         resource_blobs: usage.map_or(0, |u| u.blobs as u64),
+        resource_publishers: usage.map_or(0, |u| u.publishers as u64),
+        resource_top_publisher_bytes: usage.map_or(0, |u| u.top_publisher_bytes),
         records_held: state.names.local_len(),
         cache: CacheCounts {
             hits: cache.hits,
@@ -2220,6 +2255,15 @@ async fn main() -> Result<()> {
                 &config.namespace.records_path,
             )?)
         };
+    let migration = spine_storage::migrate_storage(name_backend.as_ref())
+        .context("migrating node storage schema")?;
+    if migration.migrated {
+        info!(
+            from = migration.from_version,
+            to = migration.to_version,
+            "Migrated persistent node storage schema"
+        );
+    }
     let authority = Arc::new(build_authority(&config, &name_backend)?);
     info!("{}", authority.startup_summary());
     // Mesh task RPCs now carry signed Layer 3 authority chains in `audit` and
@@ -3721,6 +3765,16 @@ async fn answer_job(
             Ok(Output::Capabilities(advertisement))
         }
         BrowserCommand::ToolCall(call) => {
+            // Propagate only the sanitized W3C traceparent header (`00-<hex>-<hex>-<hex>`)
+            // and tool name into tracing spans; never record tool args or return payloads.
+            let traceparent = call.trace.as_ref().map(|t| t.to_traceparent());
+            let _tool_span = tracing::info_span!(
+                "tool_call",
+                request_id = request_id,
+                tool = %call.name,
+                traceparent = traceparent.as_deref().unwrap_or("")
+            )
+            .entered();
             let outcome = if state.check_rate_limit(&tool_rate.id) {
                 let wasm = Arc::clone(&state.wasm_runtime);
                 state

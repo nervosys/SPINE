@@ -44,6 +44,7 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 rcgen = "0.13"
 sha2 = "0.10"
+aes-gcm = "0.10"
 base64 = "0.22"
 futures = "0.3"
 async-trait = "0.1"

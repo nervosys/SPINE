@@ -21,6 +21,8 @@
 /// Every domain string, with the name of the constant that holds it.
 fn domains() -> Vec<(&'static str, &'static [u8])> {
     vec![
+        // spine-core
+        ("BACKUP_AAD_DOMAIN", spine_core::backup::BACKUP_AAD_DOMAIN),
         // spine-authority
         ("GRANT_DOMAIN", spine_authority::GRANT_DOMAIN),
         ("GRANT_ID_DOMAIN", spine_authority::GRANT_ID_DOMAIN),
