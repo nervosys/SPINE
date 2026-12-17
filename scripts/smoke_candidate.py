@@ -42,6 +42,9 @@ def main():
         cli = root / "bin" / ("spine" + extension)
         core = root / "bin" / ("spine-core" + extension)
         gateway = root / "bin" / ("spine-gateway" + extension)
+        if os.name != "nt":
+            for binary in (cli, core, gateway):
+                os.chmod(binary, 0o755)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("SPINE_", "IRONGATE_")) and k != "PORT"}
         env["SPINE_MANAGED_CHILD"] = "1"
         used = set()
@@ -120,7 +123,7 @@ def main():
             config.write(f'tasks_enabled=true\ntask_peers={json.dumps([coordinator["public_key"]])}\n')
         second = spawn(core, b, env)
         wait_http(f"http://127.0.0.1:{metrics[1]}/ready", second)
-        denied = subprocess.run([str(cli), "query", "navigate", "http://127.0.0.1:1/", "--addr", f"127.0.0.1:{origins[0]}"],
+        denied = subprocess.run([str(cli), "query", "navigate", "http://127.0.0.1/", "--addr", f"127.0.0.1:{origins[0]}"],
                                 cwd=root, env=env, capture_output=True, text=True, timeout=45)
         assert denied.returncode and "outbound_address_denied" in denied.stderr, "native outbound policy not enforced"
         with urllib.request.urlopen(f"http://127.0.0.1:{metrics[0]}/health", timeout=2) as reply:
@@ -129,7 +132,7 @@ def main():
         with urllib.request.urlopen(f"http://127.0.0.1:{metrics[0]}/metrics", timeout=2) as reply:
             outcome_metrics = reply.read().decode()
         assert "spine_outbound_calls_denied_total 1\n" in outcome_metrics
-        assert "http://127.0.0.1:1" not in outcome_metrics
+        assert "http://127.0.0.1/" not in outcome_metrics
         mcp_requests = [
             {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"candidate-smoke","version":"1"}}},
             {"jsonrpc":"2.0","method":"notifications/initialized"},
@@ -200,7 +203,7 @@ def main():
             time.sleep(0.1)
         first_hash = hashlib.sha256(b"candidate task").hexdigest()
         expected_hash = hashlib.sha256(first_hash.encode()).hexdigest()
-        assert completed["result"]["outcome"]["Ok"]["content"]["sha256"] == expected_hash
+        assert completed["result"]["ok"]["content"]["sha256"] == expected_hash
         (root / "artifact.json").write_text(json.dumps({"resource":name,"task":second_id}))
         command(*task_args, "knowledge-put", "candidate-v1", root / "artifact.json")
         stop(second, True)

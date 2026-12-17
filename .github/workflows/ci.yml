@@ -373,6 +373,15 @@ jobs:
         shell: pwsh
         run: python scripts/package_candidate.py --no-build --target ${{ matrix.target }} --output-dir dist --name ${{ matrix.artifact }}
 
+      - name: Smoke-test release artifact (Unix)
+        if: runner.os != 'Windows'
+        run: python3 scripts/smoke_candidate.py dist/${{ matrix.artifact }}.zip
+
+      - name: Smoke-test release artifact (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/smoke_candidate.py dist/${{ matrix.artifact }}.zip
+
       - name: Upload artifact
         uses: actions/upload-artifact@v6
         with:
