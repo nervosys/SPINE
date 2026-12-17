@@ -612,6 +612,39 @@ async fn resolve_one(
     };
 
     match state.names.resolve(&uri).await {
+        Ok(resolution) if resolution.provenance == spine_name::Provenance::StaleCache => {
+            // A stale cache entry is a fallback, not an authoritative hit: try
+            // refreshing from the mesh first so rotations, renewals, revocations
+            // and equivocations take effect once the TTL lapses, and fall back
+            // to the stale copy only if the mesh cannot answer.
+            match resolve_over_mesh(state, &uri).await {
+                Ok(Some(record)) => {
+                    let cached = state.names.cache_record(record.clone());
+                    name_outcome::from_mesh(&state.names, raw, &uri, &record, cached.as_ref().err())
+                }
+                Err(_) => {
+                    // If the walk taught us the name is retired or compromised,
+                    // answer with that evidence rather than serving a stale copy.
+                    if let Err(e) = state.names.resolve(&uri).await {
+                        if let Some(evidence) = name_outcome::refusal(&state.names, raw, &uri, &e) {
+                            return evidence;
+                        }
+                    }
+                    name_outcome::resolved(
+                        &state.names,
+                        raw,
+                        &resolution.record,
+                        resolution.provenance,
+                    )
+                }
+                Ok(None) => name_outcome::resolved(
+                    &state.names,
+                    raw,
+                    &resolution.record,
+                    resolution.provenance,
+                ),
+            }
+        }
         Ok(resolution) => {
             // The validator exchange: if the caller already holds this exact
             // representation, say so and send no body. The hash is the content's
@@ -719,17 +752,20 @@ async fn resolve_over_mesh(
         }
         Err(spine_mesh::naming_mesh::NameMeshError::NotFound(_)) => Ok(None),
         Err(e) => {
-            // A lookup that taught the mesh service the name is retired: keep
-            // the log that retires it where `resolve_one` can answer with it.
-            // (A name the mesh service knows to be compromised has no accessor
-            // for its proof: that case stays `unavailable`.)
-            if let spine_mesh::naming_mesh::NameMeshError::Name(spine_name::NameError::Retired(_)) =
-                &e
-            {
+            // A lookup that taught the mesh service the name is retired or
+            // compromised: adopt every log (or conflicting log pair for an
+            // equivocation proof) into the local resolver so `resolve_one`
+            // answers `Retired` or `Compromised` with its full evidence.
+            if matches!(
+                &e,
+                spine_mesh::naming_mesh::NameMeshError::Name(
+                    spine_name::NameError::Retired(_) | spine_name::NameError::Equivocated(_)
+                )
+            ) {
                 if let Some(key) = uri.public_key() {
-                    if let Some(log) = mesh.succession_log(key).await {
+                    for log in mesh.logs_to_send(key).await {
                         if let Err(error) = state.names.offer_log(log) {
-                            debug!(%error, "retirement log from the mesh was not kept");
+                            debug!(%error, "succession or equivocation log from the mesh was not kept");
                         }
                     }
                 }
@@ -862,7 +898,15 @@ fn delete_resource(
                 .into(),
         ));
     }
-    match state.resources.delete(owner, hash) {
+    match state.resources.delete_authorized(hash, |recorded_owner| {
+        if state.names.equivocation(recorded_owner).is_some() {
+            return false;
+        }
+        match state.names.succession_state(recorded_owner) {
+            Some(state) => matches!(state.current(), spine_name::Current::Key(k) if k == owner),
+            None => *recorded_owner == owner,
+        }
+    }) {
         Ok(()) => Ok(Output::Json(serde_json::json!({ "deleted": true }))),
         Err(DeleteError::NotFound | DeleteError::NotOwner) => {
             Ok(Output::Json(serde_json::json!({ "deleted": false })))
@@ -1142,7 +1186,21 @@ async fn handle_command(
                             let publication = publication_report(state, record, log).await;
                             Ok(Output::Json(publication))
                         }
-                        Err(e) => Err(fail(ERR_RECORD_REJECTED, format!("record rejected: {e}"))),
+                        Err(e) => {
+                            // If offering `log` caused the local resolver to learn a
+                            // retirement or equivocation proof, propagate that log into
+                            // the mesh book as well so peers querying this node learn it.
+                            if matches!(
+                                e,
+                                spine_name::NameError::Equivocated(_)
+                                    | spine_name::NameError::Retired(_)
+                            ) {
+                                if let (Some(mesh), Some(log)) = (&state.mesh_names, log) {
+                                    let _ = mesh.offer_log(log).await;
+                                }
+                            }
+                            Err(fail(ERR_RECORD_REJECTED, format!("record rejected: {e}")))
+                        }
                     }
                 }
                 Err(e) => Err(fail(ERR_MALFORMED_RECORD, format!("malformed record: {e}"))),

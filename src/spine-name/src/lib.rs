@@ -66,6 +66,7 @@
 //! [`Authority`]: crate::uri::Authority
 
 pub mod admission;
+pub mod attestation;
 pub mod base32;
 pub mod cache;
 pub mod frontier;
@@ -83,6 +84,10 @@ pub mod uri;
 pub use admission::{
     check_admission, ensure_stamp, AdmissionCounts, AdmissionError, AdmissionPolicy,
     AdmissionStamp, ADMISSION_META_KEY, MAX_DIFFICULTY_BITS,
+};
+pub use attestation::{
+    AttestationError, LabelAttestation, LABEL_ATTESTATION_DOMAIN, LABEL_ATTESTATION_VERSION,
+    MAX_ATTESTATION_TTL_SECS, MAX_LABEL_BYTES, MAX_NOTE_BYTES,
 };
 pub use cache::{CacheLookup, CacheStats, ResolverCache};
 pub use frontier::{CrawlBudget, CrawlFrontier, Skipped, Visit};

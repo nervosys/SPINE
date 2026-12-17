@@ -81,6 +81,10 @@ pub struct ResourceUpload {
     pub record: serde_json::Value,
     pub content_type: String,
     pub data: Vec<u8>,
+    /// Optional JSON-encoded `spine_name::SuccessionLog` for publishing a
+    /// resource under a rotated `did:` name.
+    #[serde(default)]
+    pub succession_log: Option<serde_json::Value>,
 }
 
 /// Upload verified content to the configured origin. The route body limit is
@@ -93,16 +97,26 @@ pub async fn upload_resource(
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorResponse>)> {
     let record: spine_name::NameRecord = serde_json::from_value(req.record)
         .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid signed resource record"))?;
+    let log: Option<spine_name::SuccessionLog> = match req.succession_log {
+        Some(raw) => Some(
+            serde_json::from_value(raw)
+                .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid succession log"))?,
+        ),
+        None => None,
+    };
     // Size, lifetime and the bound on `published_at` against this gateway's
-    // clock, then the signature (which also enforces the lifetime bound).
+    // clock, then the signature (against the succession log when supplied).
     record
         .validate(unix_now())
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    // An upload carries no succession log (the download side gets it from the
-    // node's resolve answer, which an upload has no use for), so a record that
-    // claims a rotation is refused with the need-log error; any other record is
-    // checked as always.
-    spine_agent::resources::authorise_without_log(&record).map_err(upload_refusal)?;
+    match &log {
+        Some(log) => {
+            spine_agent::resources::authorise_with_log(&record, log).map_err(upload_refusal)?;
+        }
+        None => {
+            spine_agent::resources::authorise_without_log(&record).map_err(upload_refusal)?;
+        }
+    }
     if req.data.len() > spine_protocol::resource::MAX_RESOURCE_BYTES {
         return Err(err(StatusCode::BAD_REQUEST, "resource is too large"));
     }
@@ -116,9 +130,22 @@ pub async fn upload_resource(
     spine_name::verify_resource(&id, &req.content_type, &req.data)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let value = with_origin(&state, move |client| {
-        let (record, content_type, data) =
-            (record.clone(), req.content_type.clone(), req.data.clone());
-        Box::pin(async move { client.publish_resource(&record, &content_type, data).await })
+        let (record, log, content_type, data) = (
+            record.clone(),
+            log.clone(),
+            req.content_type.clone(),
+            req.data.clone(),
+        );
+        Box::pin(async move {
+            match log {
+                Some(log) => {
+                    client
+                        .publish_resource_with_log(&record, &log, &content_type, data)
+                        .await
+                }
+                None => client.publish_resource(&record, &content_type, data).await,
+            }
+        })
     })
     .await
     .map_err(|e| upstream(&state, e))?;

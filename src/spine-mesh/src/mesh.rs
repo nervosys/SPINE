@@ -770,7 +770,19 @@ impl MeshNode {
         record: spine_name::NameRecord,
         log: Option<spine_name::SuccessionLog>,
     ) -> Result<MeshEnvelope, spine_name::NameError> {
-        check_announcement(&record, log.as_ref())?;
+        let now = Utc::now().timestamp().max(0) as u64;
+        self.announce_name_with_log_at(record, log, now)
+    }
+
+    /// [`MeshNode::announce_name_with_log`] checked against an explicit clock
+    /// `now` (Unix seconds) for `validate_not_postdated`.
+    pub fn announce_name_with_log_at(
+        &self,
+        record: spine_name::NameRecord,
+        log: Option<spine_name::SuccessionLog>,
+        now: u64,
+    ) -> Result<MeshEnvelope, spine_name::NameError> {
+        check_announcement(&record, log.as_ref(), now)?;
         self.create_envelope(
             MeshTarget::Broadcast,
             MeshPayload::NameAnnounce(Box::new(crate::naming::AnnouncedRecord::with_log(
@@ -802,7 +814,20 @@ impl MeshNode {
         record: spine_name::NameRecord,
         log: Option<spine_name::SuccessionLog>,
     ) -> Result<MeshEnvelope, spine_name::NameError> {
-        check_announcement(&record, log.as_ref())?;
+        let now = Utc::now().timestamp().max(0) as u64;
+        self.announce_name_to_with_log_at(peer, record, log, now)
+    }
+
+    /// [`MeshNode::announce_name_to_with_log`] checked against an explicit
+    /// clock `now` (Unix seconds) for `validate_not_postdated`.
+    pub fn announce_name_to_with_log_at(
+        &self,
+        peer: AgentId,
+        record: spine_name::NameRecord,
+        log: Option<spine_name::SuccessionLog>,
+        now: u64,
+    ) -> Result<MeshEnvelope, spine_name::NameError> {
+        check_announcement(&record, log.as_ref(), now)?;
         self.create_envelope(
             MeshTarget::Agent(peer),
             MeshPayload::NameAnnounce(Box::new(crate::naming::AnnouncedRecord::with_log(
@@ -1103,13 +1128,16 @@ impl MeshNode {
     }
 }
 
-/// The sender-side check of an announcement: with no log the record must verify
+/// The sender-side check of an announcement: the record must not be post-dated
+/// beyond `MAX_CLOCK_SKEW_SECS` relative to `now`, and with no log must verify
 /// against its name's key; with a non-empty log, the log must verify from that
 /// key and authorise the record.
 fn check_announcement(
     record: &spine_name::NameRecord,
     log: Option<&spine_name::SuccessionLog>,
+    now: u64,
 ) -> Result<(), spine_name::NameError> {
+    record.validate_not_postdated(now)?;
     let Some(log) = log.filter(|l| !l.entries.is_empty()) else {
         return record.verify();
     };
@@ -2109,5 +2137,25 @@ mod tests {
             &direct,
             &sig
         ));
+    }
+
+    #[test]
+    fn outbound_announcement_rejects_postdated_record() {
+        let identity = SigningIdentity::from_seed("clock-check", [77u8; 32]);
+        let node = MeshNode::new(identity, MeshConfig::default());
+        let key = ed25519_dalek::SigningKey::from_bytes(&[88u8; 32]);
+        let uri = spine_name::SpineUri::did(key.verifying_key().to_bytes()).with_path("/future");
+        let now = 1_700_000_000u64;
+        let mut future =
+            spine_name::NameRecord::new(uri, 1, now + spine_name::MAX_CLOCK_SKEW_SECS + 60)
+                .unwrap();
+        future.sign(&key).unwrap();
+        let err = node
+            .announce_name_with_log_at(future, None, now)
+            .unwrap_err();
+        assert!(
+            matches!(err, spine_name::NameError::PostDated { .. }),
+            "{err:?}"
+        );
     }
 }

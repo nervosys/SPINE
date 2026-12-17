@@ -618,13 +618,26 @@ impl ResourceStore {
     /// when it was stored (exactly that key: for a rotated name it is the
     /// inception key, `publisher_of`). Allowed even while a name still refers
     /// to it: that name then stops serving bytes, which is the owner's call.
-    /// The wire's `delete_resource` calls this after checking the owner's
-    /// proof (`docs/spec/00-wire.md` 12.2).
+    /// The wire's `delete_resource` calls [`Self::delete_authorized`] after
+    /// checking the caller's proof (`docs/spec/00-wire.md` 12.2).
     pub fn delete(&self, owner: [u8; 32], hash: [u8; 32]) -> Result<(), DeleteError> {
+        self.delete_authorized(hash, |recorded| *recorded == owner)
+    }
+
+    /// Delete a blob if `is_authorized(&recorded_owner)` returns `true`.
+    ///
+    /// Used by the daemon so a rotated name's current key (resolved through
+    /// the local succession log) may delete blobs recorded under the name's
+    /// inception key while refusing superseded, retired, and compromised keys.
+    pub fn delete_authorized(
+        &self,
+        hash: [u8; 32],
+        is_authorized: impl FnOnce(&[u8; 32]) -> bool,
+    ) -> Result<(), DeleteError> {
         self.with_index(|index| {
             match index.metas.get(&hash) {
                 None => return Ok(Err(DeleteError::NotFound)),
-                Some(meta) if meta.owner != owner => return Ok(Err(DeleteError::NotOwner)),
+                Some(meta) if !is_authorized(&meta.owner) => return Ok(Err(DeleteError::NotOwner)),
                 Some(_) => {}
             }
             self.evict_locked(index, &hash)?;
@@ -1458,5 +1471,34 @@ mod tests {
             .unwrap();
         assert_eq!(again, hash);
         assert!(!created);
+    }
+
+    #[test]
+    fn delete_authorized_allows_rotated_current_key_and_refuses_superseded_key() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(spine_storage::InMemoryBackend::new());
+        let names = Arc::new(spine_name::LocalResolver::at_time(100));
+        let store = judged_by(backend, &names);
+        let old = by_inception_key(&key(20), b"owned bytes", 1);
+        let (hash, created) = store
+            .put_as(publisher_of(&old), &old, "text/plain", b"owned bytes")
+            .unwrap();
+        assert!(created);
+
+        names.offer_log(rotation()).unwrap();
+        let inception = public(&key(20));
+        let current = public(&key(21));
+        let check = |signer: [u8; 32]| {
+            let names = names.clone();
+            move |recorded: &[u8; 32]| match names.succession_state(recorded) {
+                Some(s) => matches!(s.current(), spine_name::Current::Key(k) if k == signer),
+                None => *recorded == signer,
+            }
+        };
+        assert!(matches!(
+            store.delete_authorized(hash, check(inception)),
+            Err(DeleteError::NotOwner)
+        ));
+        assert!(store.delete_authorized(hash, check(current)).is_ok());
+        assert!(matches!(store.read(hash, 0, 64), Err(ReadError::NotFound)));
     }
 }

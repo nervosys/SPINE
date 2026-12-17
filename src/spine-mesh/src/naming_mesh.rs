@@ -989,6 +989,25 @@ impl MeshNameResolver {
         self.service.lock().await.logs().log(inception_key).cloned()
     }
 
+    /// The equivocation proof this node holds for the name whose inception key
+    /// is `inception_key`, if any.
+    pub async fn equivocation(&self, inception_key: &[u8; 32]) -> Option<spine_name::Equivocation> {
+        self.service
+            .lock()
+            .await
+            .logs()
+            .proof(inception_key)
+            .cloned()
+    }
+
+    /// The logs that convey this node's full succession state for
+    /// `inception_key`: either the best verified log held, or the two
+    /// conflicting logs of an equivocation proof so another resolver can
+    /// derive the same proof and fail closed.
+    pub async fn logs_to_send(&self, inception_key: &[u8; 32]) -> Vec<SuccessionLog> {
+        self.service.lock().await.logs().logs_to_send(inception_key)
+    }
+
     /// Publish locally without announcing — for names that should be resolvable
     /// but not advertised. A record this node's own store refuses for want of
     /// room is the same capacity error as [`MeshNameResolver::publish`]. A

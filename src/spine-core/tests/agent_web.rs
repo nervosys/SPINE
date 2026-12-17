@@ -4458,3 +4458,255 @@ async fn a_node_that_asks_for_a_capability_admission_stamp_refuses_a_record_with
     .await
     .expect("capability admission acceptance deadline exceeded");
 }
+
+/// Stage 7 multi-node lifecycle acceptance test:
+/// 3 independent real daemons (publisher + 2 replicas):
+/// publish name & resource -> resolve from replica with no local copy ->
+/// restart publisher -> rotate key & publish renewed record with succession log ->
+/// kill one replica -> verify remaining replica serves rotated name & resource,
+/// refuses superseded key, allows rotated current key to delete the resource
+/// stored under its inception key, and propagates equivocation as `Compromised`.
+#[tokio::test]
+async fn three_node_lifecycle_rotation_renewal_replica_loss_and_compromise_propagation() {
+    let _isolated = PROCESS_TEST.lock().await;
+    tokio::time::timeout(std::time::Duration::from_secs(300), async {
+        let pub_dir = tempfile::tempdir().unwrap();
+        let rep1_dir = tempfile::tempdir().unwrap();
+        let rep2_dir = tempfile::tempdir().unwrap();
+
+        let (pub_port, pub_mesh) = (origin_port(), port());
+        let (rep1_port, rep1_mesh) = (origin_port(), port());
+        let (rep2_port, rep2_mesh) = (origin_port(), port());
+
+        let pub_seed = format!("127.0.0.1:{pub_mesh}");
+        let rep1_seed = format!("127.0.0.1:{rep1_mesh}");
+
+        let mut publisher = start(pub_dir.path(), pub_port, pub_mesh, &[]);
+        let mut pub_client = connect(&mut publisher, pub_dir.path(), pub_port).await;
+
+        let mut replica1 = start(
+            rep1_dir.path(),
+            rep1_port,
+            rep1_mesh,
+            std::slice::from_ref(&pub_seed),
+        );
+        let rep1_client = connect(&mut replica1, rep1_dir.path(), rep1_port).await;
+
+        let mut replica2 = start(
+            rep2_dir.path(),
+            rep2_port,
+            rep2_mesh,
+            &[pub_seed.clone(), rep1_seed.clone()],
+        );
+        let mut rep2_client = connect(&mut replica2, rep2_dir.path(), rep2_port).await;
+
+        // 1. Publish a name + resource on publisher (inception key K1, pre-committing K2).
+        let k1 = SigningKey::from_bytes(&[171; 32]);
+        let k2 = SigningKey::from_bytes(&[172; 32]);
+        let k3 = SigningKey::from_bytes(&[173; 32]);
+        let inception_pub = k1.verifying_key().to_bytes();
+        let k2_pub = k2.verifying_key().to_bytes();
+        let k3_pub = k3.verifying_key().to_bytes();
+        let name = SpineUri::did(inception_pub).with_path("/lifecycle");
+        let now = unix_now();
+
+        let payload_v1 = b"version-one-resource-bytes".to_vec();
+        let res_id_v1 = resource_id("text/plain", &payload_v1).unwrap();
+        let mut rec_v1 = NameRecord::new(name.clone(), 1, now)
+            .unwrap()
+            .with_ttl(3)
+            .with_endpoint(Endpoint::new("tcp", format!("127.0.0.1:{pub_port}")))
+            .with_content_hash(res_id_v1);
+        rec_v1.sign(&k1).unwrap();
+        pub_client
+            .publish_resource(&rec_v1, "text/plain", payload_v1.clone())
+            .await
+            .unwrap();
+
+        // 2. Resolve from replica2 (no local copy) over the mesh.
+        let mut answer = rep2_client
+            .resolve_name(&name.to_string(), None)
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if matches!(answer, spine_protocol::NameResolution::Resolved { .. }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            answer = rep2_client
+                .resolve_name(&name.to_string(), None)
+                .await
+                .unwrap();
+        }
+        assert!(
+            matches!(answer, spine_protocol::NameResolution::Resolved { .. }),
+            "replica2 should resolve v1 over mesh: {answer:?}"
+        );
+
+        // 3. Restart the publisher daemon and verify persisted state survives.
+        drop(pub_client);
+        drop(publisher);
+        let mut publisher = start(
+            pub_dir.path(),
+            pub_port,
+            pub_mesh,
+            std::slice::from_ref(&rep1_seed),
+        );
+        let mut pub_client = connect(&mut publisher, pub_dir.path(), pub_port).await;
+        // Wait briefly for mesh bootstrap after restart so seq 2 replicates cleanly.
+        for _ in 0..50 {
+            let st = pub_client.namespace_status().await.unwrap();
+            if st["peers"].as_array().is_some_and(|p| !p.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        // 4. Rotate K1 -> K2 and publish a renewed record (seq 2) signed by K2 with the log.
+        let log_rot = SuccessionLog::default()
+            .rotated(&inception_pub, &k1, &k2_pub, &k3_pub, now)
+            .unwrap();
+        let state_rot = log_rot.verify(&inception_pub).unwrap();
+        let payload_v2 = b"version-two-rotated-bytes".to_vec();
+        let res_id_v2 = resource_id("text/plain", &payload_v2).unwrap();
+        let mut rec_v2 = NameRecord::new(name.clone(), 2, now + 1)
+            .unwrap()
+            .with_endpoint(Endpoint::new("tcp", format!("127.0.0.1:{pub_port}")))
+            .with_content_hash(res_id_v2);
+        rec_v2.sign_current(&k2, &state_rot).unwrap();
+        pub_client
+            .publish_resource_with_log(&rec_v2, &log_rot, "text/plain", payload_v2.clone())
+            .await
+            .unwrap();
+
+        // Wait for v1's 3s cache TTL on replica2 to expire and seq 2 to be served.
+        for _ in 0..100 {
+            if let Ok(spine_protocol::NameResolution::Resolved { record, .. }) =
+                rep2_client.resolve_name(&name.to_string(), None).await
+            {
+                if let Ok(r) = serde_json::from_value::<NameRecord>(record) {
+                    if r.seq == 2 {
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+
+        // 5. Kill replica1; verify remaining replica2 still serves rotated record seq 2.
+        drop(rep1_client);
+        drop(replica1);
+        let rep2_answer = rep2_client
+            .resolve_name(&name.to_string(), None)
+            .await
+            .unwrap();
+        match rep2_answer {
+            spine_protocol::NameResolution::Resolved { record, log, .. } => {
+                let rec: NameRecord = serde_json::from_value(record).unwrap();
+                assert_eq!(rec.seq, 2);
+                assert_eq!(log.len(), 1);
+            }
+            other => panic!("expected Resolved seq 2 from replica2, got {other:?}"),
+        }
+
+        // Superseded inception key K1 is now refused for publishing on publisher.
+        let mut superseded = NameRecord::new(name.clone(), 3, now + 2)
+            .unwrap()
+            .with_endpoint(Endpoint::new("tcp", format!("127.0.0.1:{pub_port}")));
+        superseded.sign(&k1).unwrap();
+        assert!(pub_client
+            .publish_name(serde_json::to_value(&superseded).unwrap())
+            .await
+            .is_err());
+
+        // Rotated current key K2 can delete the original resource stored under K1,
+        // while superseded K1 cannot delete it.
+        assert!(!pub_client.delete_resource(res_id_v1, &k1).await.unwrap());
+        assert!(pub_client.delete_resource(res_id_v1, &k2).await.unwrap());
+
+        // 6. Equivocation on a fresh name propagates over the mesh as `Compromised`
+        // (not `Unavailable`).
+        let eq_now = unix_now();
+        let eq_k1 = SigningKey::from_bytes(&[174; 32]);
+        let eq_k2a = SigningKey::from_bytes(&[175; 32]);
+        let eq_k2b = SigningKey::from_bytes(&[176; 32]);
+        let eq_next_a = SigningKey::from_bytes(&[177; 32])
+            .verifying_key()
+            .to_bytes();
+        let eq_next_b = SigningKey::from_bytes(&[178; 32])
+            .verifying_key()
+            .to_bytes();
+        let eq_pub = eq_k1.verifying_key().to_bytes();
+        let eq_name = SpineUri::did(eq_pub).with_path("/equivocated");
+        let log_a = SuccessionLog::default()
+            .rotated(
+                &eq_pub,
+                &eq_k1,
+                &eq_k2a.verifying_key().to_bytes(),
+                &eq_next_a,
+                eq_now,
+            )
+            .unwrap();
+        let state_a = log_a.verify(&eq_pub).unwrap();
+        let log_b = SuccessionLog::default()
+            .rotated(
+                &eq_pub,
+                &eq_k1,
+                &eq_k2b.verifying_key().to_bytes(),
+                &eq_next_b,
+                eq_now + 1,
+            )
+            .unwrap();
+        let state_b = log_b.verify(&eq_pub).unwrap();
+        let mut eq_rec_a = NameRecord::new(eq_name.clone(), 1, eq_now)
+            .unwrap()
+            .with_ttl(2)
+            .with_endpoint(Endpoint::new("tcp", format!("127.0.0.1:{pub_port}")));
+        eq_rec_a.sign_current(&eq_k2a, &state_a).unwrap();
+        pub_client
+            .publish_name(publication_value(&eq_rec_a, &log_a).unwrap())
+            .await
+            .unwrap();
+
+        let mut eq_rec_b = NameRecord::new(eq_name.clone(), 2, eq_now + 1)
+            .unwrap()
+            .with_endpoint(Endpoint::new("tcp", format!("127.0.0.1:{pub_port}")));
+        eq_rec_b.sign_current(&eq_k2b, &state_b).unwrap();
+        // Publishing conflicting log compromises the name on publisher.
+        let _ = pub_client
+            .publish_name(publication_value(&eq_rec_b, &log_b).unwrap())
+            .await;
+
+        let pub_eq = pub_client
+            .resolve_name(&eq_name.to_string(), None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(pub_eq, spine_protocol::NameResolution::Compromised { .. }),
+            "publisher should report Compromised: {pub_eq:?}"
+        );
+
+        // Replica2 resolves the compromised name over the mesh and receives `Compromised`
+        // (no longer `Unavailable`).
+        let mut rep2_eq = rep2_client
+            .resolve_name(&eq_name.to_string(), None)
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if matches!(rep2_eq, spine_protocol::NameResolution::Compromised { .. }) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            rep2_eq = rep2_client
+                .resolve_name(&eq_name.to_string(), None)
+                .await
+                .unwrap();
+        }
+        assert!(
+            matches!(rep2_eq, spine_protocol::NameResolution::Compromised { .. }),
+            "replica2 should learn equivocation proof over mesh and return Compromised: {rep2_eq:?}"
+        );
+    })
+    .await
+    .expect("Stage 7 multi-node lifecycle acceptance deadline exceeded");
+}
