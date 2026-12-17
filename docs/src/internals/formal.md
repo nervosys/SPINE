@@ -14,15 +14,11 @@ SPINE keeps several formal models and audit documents under `formal/`. Most of t
 
 The model-checking configuration is `ChameleonProtocol_MC.tla`. `HANDOFF.md` records that the models under `formal/` are written and that no execution record exists for them as proofs.
 
-## Tamarin Prover — Key Exchange (research design)
+## Tamarin Prover — Mesh Key Exchange (`spine-mesh-noise-v2\0`)
 
-**File**: `formal/tamarin/SpineKeyExchange.spthy`
+**File**: `formal/tamarin/SpineKeyExchange.spthy` (see `formal/tamarin/README.md`)
 
-Models an X3DH + RLWE hybrid key exchange, which is not the deployed mesh handshake (that is ML-KEM-768 with Ed25519 in `spine-session`). The model has 10 lemmas:
-- Session key secrecy
-- Perfect forward secrecy (PFS)
-- Key compromise impersonation (KCI) resistance
-- Three security levels: Standard, Hardened, PostQuantum
+Updated in Stage 8 (`theory SpineNoiseXXHybridV2`) to model the deployed 3-message Noise XX-style hybrid X25519 + ML-KEM-768 + Ed25519 handshake (`spine-mesh-noise-v2\0`) in `src/spine-session/src/handshake.rs`, including identity hiding, Msg 3 key confirmation, and session key secrecy/forward secrecy lemmas. Note: `tamarin-prover` has not been executed locally against this updated model; machine-checked proof verification remains part of external cryptographic review (`docs/CRYPTO_REVIEW_PACKET.md`).
 
 ## Kani — Bounded Model Checking
 
