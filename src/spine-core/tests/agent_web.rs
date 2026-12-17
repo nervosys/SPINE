@@ -4097,13 +4097,9 @@ mod required_mode {
                     "node key",
                 ),
                 (
-                    "mesh tasks",
-                    |_, c| {
-                        c.namespace.enabled = true;
-                        c.namespace.tasks_enabled = true;
-                        c.namespace.task_peers = vec!["ab".repeat(32)];
-                    },
-                    "tasks_enabled",
+                    "no durable records path",
+                    |_, c| c.namespace.records_path = String::new(),
+                    "records_path",
                 ),
             ];
             for (what, apply, needle) in cases {

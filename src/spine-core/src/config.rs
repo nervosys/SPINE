@@ -297,13 +297,16 @@ impl AuthorityConfig {
     ///
     /// * a `research` build: its cluster listener takes session data,
     ///   knowledge and proposals from peers with no gate in front of them;
-    /// * `namespace.tasks_enabled`: a peer on `task_peers` runs tools through
-    ///   the mesh with no grant (the mesh envelope carries none);
     /// * no `namespace.key_path`: the node key is the recipient of every
     ///   invocation and the root of every chain;
     /// * no `namespace.records_path`: the usage ledger would be in memory, and
     ///   a restart would forget every spent nonce and every charge;
-    /// * no `authority.revocations_path`: a grant could never be revoked.
+    /// * neither `authority.revocations_path` nor `authority.revocations_feed_name`:
+    ///   a grant could never be revoked.
+    ///
+    /// Mesh tasks (`namespace.tasks_enabled`) are permitted in `required` mode
+    /// because every inbound task request is mediated through `TaskAuth` and
+    /// the same `AuthorityGate` (Stage 6).
     ///
     /// Orthogonal to all of this: `server.allow_unauthenticated_remote` and
     /// the TLS settings say who may reach the listener; they neither replace
