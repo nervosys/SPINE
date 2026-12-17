@@ -1,6 +1,6 @@
 # Layer 5: Interaction (tools, signed RPC, tasks)
 
-Status: description of the code as built on branch `completion/agent-web`. It is not a design. Where the code does not determine a behaviour the text says "Undetermined" and names the file inspected. Every behavioural statement carries a `path:line` reference relative to the repository root. The target direction is in `docs/FIRST_PRINCIPLES.md` (layer 5, line 43); the gaps against it are in section 6.
+Status: **normative for Stage 9 additions (section 9, provisional)**; sections 1–8 retain the descriptive baseline as historical context. Every behavioural statement carries a `path:line` reference relative to the repository root. The target direction is in `docs/FIRST_PRINCIPLES.md` (layer 5, line 43); the gaps against it are in section 6.
 
 ## 1. Scope
 
@@ -342,3 +342,11 @@ Further defects and unsafe properties found while reading (not in the requested 
 > 5. Resolved: the authenticated peer key is the Ed25519 identity carried in the handshake itself. Each side sends one message of four fields (protocol label, an ML-KEM-768 encapsulation key or ciphertext, its 32-byte Ed25519 identity, a 64-byte signature) and the receiver verifies the signature under the identity it carries: the initiator signs `LABEL_INITIATOR` with the encapsulation key and its identity, the responder signs `LABEL_RESPONDER` with the hash of the initiator's message, the ciphertext and its identity. `Initiator::finish` additionally requires the responder identity to equal the expected pin when one is given. The verified identity becomes `Session::peer_identity`, which the mesh surfaces as `ReplyPath::authenticated_peer`; on QUIC the key comes from a first-stream handshake instead (`SocketTransport::from_authenticated_writer`). The full flow is in `01-session.md` section 2.5. (`src/spine-session/src/handshake.rs` `Responder::accept_with_rng`, `Initiator::finish`, `Session::peer_identity`; `src/spine-mesh/src/mesh_tcp.rs` `ReplyPath::authenticated_peer`.)
 
 Status 2026-12-08: 5 entries; 5 resolved, 0 are decisions, 0 still undetermined.
+
+## 9. Stage 9 normative update (Effect classes, idempotency, dry-run, SSE `tool_calls`, live gateway routes; provisional)
+
+Provisional: every addition in this section is the owner's to overturn.
+
+- **P80 — Optional `EffectClass`, `idempotent`, `estimated_cost`, `idempotency_key`, and `dry_run` wire metadata.** `spine-protocol` adds `EffectClass { Read, Reversible, Irreversible }` and optional omitted-when-absent fields (`effect`, `idempotent`, `estimated_cost` on `Capability`; `idempotency_key`, `dry_run` on `ToolCall` and `TaskSpec`), preserving bit-for-bit wire compatibility with existing `00-wire.vectors.json` encodings.
+- **P81 — Bounded idempotency cache, dry-run preview mode, and model tool-call authority gating.** `spine-core` (`src/spine-core/src/tools.rs`, `main.rs`) adds `ToolIdempotencyCache` (1,024-entry bounded FIFO cache bound to canonical argument digests, replaying cached `ToolOutcome` for identical retries and refusing argument conflicts with `invalid_args`), deterministic `dry_run` previews without side effects, and `gate_model_tool_call` (blocking `Reversible`, `Irreversible`, or undeclared capabilities from model output unless explicit mutating authority or `dry_run` is supplied).
+- **P82 — OpenAI SSE `tool_calls` preservation and live gateway `/v1/capabilities` + `/v1/tools`.** `spine-grpc` (`src/spine-grpc/src/model.rs`) decodes OpenAI `delta.tool_calls` into `ChatDelta::tool_calls` (`ToolCallDelta`) instead of dropping them. `spine-gateway` (`src/spine-gateway/src/main.rs`) exposes `GET /v1/capabilities` and `POST /v1/tools` wired to the live `spine-core` origin through `OriginPool`, enforcing `gate_model_tool_call` when `caller == "model"`.
