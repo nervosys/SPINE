@@ -12,7 +12,7 @@ import unittest
 
 
 class VerifyScriptTests(unittest.TestCase):
-    def run_verify(self, stage="", suites=100, ignored=3):
+    def run_verify(self, stage="", suites=100, ignored=0):
         repo = Path(__file__).resolve().parent.parent
         bash = shutil.which("bash")
         git_bash = Path("C:/Program Files/Git/bin/bash.exe")
@@ -64,8 +64,8 @@ exit 0
         code, output = self.run_verify(suites=1)
         self.assertEqual(code, 1, output)
 
-    def test_missing_ignored_tests_is_rejected(self):
-        code, output = self.run_verify(ignored=0)
+    def test_unexpected_ignored_tests_is_rejected(self):
+        code, output = self.run_verify(ignored=1)
         self.assertEqual(code, 1, output)
 
 

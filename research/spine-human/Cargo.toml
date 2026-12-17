@@ -7,7 +7,7 @@ version.workspace = true
 readme = "README.md"
 edition.workspace = true
 authors.workspace = true
-description.workspace = true
+description = "Experimental HTML-to-HLS transpiler for human web compatibility"
 license.workspace = true
 
 [dependencies]

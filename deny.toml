@@ -2,6 +2,10 @@
 # https://embarkstudios.github.io/cargo-deny/
 
 [advisories]
+# Check direct workspace dependencies for unmaintained advisories; transitive
+# third-party unmaintained crates (e.g. fxhash via wasmtime/scraper) are tracked
+# in docs/DEPENDENCY_EXCEPTIONS.md and cannot be replaced without upstream updates.
+unmaintained = "workspace"
 # Ignore specific advisories by RUSTSEC ID.
 #
 # Every entry here is `informational = "unmaintained"`. Dependency paths,
