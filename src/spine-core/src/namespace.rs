@@ -401,6 +401,7 @@ pub async fn join_with_application(
 pub fn task_application(
     cfg: &NamespaceConfig,
     backend: Arc<dyn spine_storage::StorageBackend>,
+    authority: Option<Arc<spine_core::authority_audit::AuthorityNode>>,
 ) -> Result<Option<Arc<dyn spine_mesh::naming_mesh::MeshApplication>>> {
     if !cfg.tasks_enabled {
         return Ok(None);
@@ -411,7 +412,12 @@ pub fn task_application(
         .iter()
         .map(|key| decode_hex(key).context("task_peers entries must be 64 hex characters"))
         .collect::<Result<Vec<_>>>()?;
-    let service = Arc::new(spine_core::tasks::TaskService::new(backend, allowed)?);
+    let service = match authority {
+        Some(node) => Arc::new(spine_core::tasks::TaskService::with_authority(
+            backend, allowed, node,
+        )?),
+        None => Arc::new(spine_core::tasks::TaskService::new(backend, allowed)?),
+    };
     service.start();
     Ok(Some(service))
 }

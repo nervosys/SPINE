@@ -108,6 +108,72 @@ pub enum AuthorityAction {
         #[arg(long)]
         yes_the_node_is_stopped: bool,
     },
+    /// Issue a single-user self-root grant chain covering all node areas and
+    /// actions (defaults audience to the node's own public key).
+    IssueSelfRoot {
+        /// The node's key file (`[namespace] key_path`)
+        #[arg(long)]
+        node_key_file: String,
+        /// Optional audience public key (defaults to the node's own public key)
+        #[arg(long)]
+        to: Option<String>,
+        /// How long the grant is valid, in seconds (default 24 hours; at most a year)
+        #[arg(long, default_value_t = files::DEFAULT_TTL_SECS)]
+        ttl_secs: u64,
+        /// The chain file to create (0600 on Unix)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Build and sign a Layer 2 revocation feed bundle (`FeedHead` + revocations)
+    /// as canonical CBOR suitable for publishing via `spine resource publish`.
+    PublishFeed {
+        /// The feed publisher's signing key file (or 64 hex characters)
+        #[arg(long)]
+        publisher_key: String,
+        /// File or directory of `.rev` files to bundle
+        #[arg(long)]
+        revocations_path: PathBuf,
+        /// Strictly increasing feed sequence number
+        #[arg(long)]
+        sequence: u64,
+        /// Output CBOR bundle file path
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Verify a canonical CBOR revocation feed bundle against a publisher key.
+    VerifyFeed {
+        /// Path to the CBOR revocation feed bundle file
+        bundle_file: PathBuf,
+        /// Expected publisher public key (64 hex chars or public key file)
+        #[arg(long)]
+        publisher_key: String,
+        /// Optional previously accepted sequence number to guard against rollback
+        #[arg(long)]
+        last_seen_sequence: Option<u64>,
+    },
+    /// Verify a signed authority receipt (hex text or raw CBOR bytes).
+    VerifyReceipt {
+        /// Path to the receipt file (raw CBOR or hex text)
+        receipt_file: PathBuf,
+        /// Expected recipient node public key (64 hex chars or public key file)
+        #[arg(long)]
+        node_key: String,
+        /// Optional invocation file (raw CBOR or hex text) to verify binding
+        #[arg(long)]
+        invocation_file: Option<PathBuf>,
+        /// Optional expected 32-byte result hash in hex (64 hex characters)
+        #[arg(long)]
+        result_hex: Option<String>,
+    },
+    /// List recent persisted signed receipts from the node's SQLite store.
+    ListReceipts {
+        /// The node's configuration file (`spine.toml`)
+        #[arg(long)]
+        config: PathBuf,
+        /// Maximum number of recent receipts to print
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 /// What a grant allows. Every grant has an expiry: there is no option for none.
@@ -228,6 +294,35 @@ pub fn run(action: AuthorityAction) -> Result<()> {
             config,
             yes_the_node_is_stopped,
         } => reset_floor(&config, yes_the_node_is_stopped),
+        AuthorityAction::IssueSelfRoot {
+            node_key_file,
+            to,
+            ttl_secs,
+            out,
+        } => issue_self_root(&node_key_file, to.as_deref(), ttl_secs, &out),
+        AuthorityAction::PublishFeed {
+            publisher_key,
+            revocations_path,
+            sequence,
+            out,
+        } => publish_feed(&publisher_key, &revocations_path, sequence, &out),
+        AuthorityAction::VerifyFeed {
+            bundle_file,
+            publisher_key,
+            last_seen_sequence,
+        } => verify_feed(&bundle_file, &publisher_key, last_seen_sequence),
+        AuthorityAction::VerifyReceipt {
+            receipt_file,
+            node_key,
+            invocation_file,
+            result_hex,
+        } => verify_receipt(
+            &receipt_file,
+            &node_key,
+            invocation_file.as_deref(),
+            result_hex.as_deref(),
+        ),
+        AuthorityAction::ListReceipts { config, limit } => list_receipts(&config, limit),
     }
 }
 
@@ -309,5 +404,125 @@ fn revoke(signing_key: &str, chain_file: &Path, index: Option<usize>, out: &Path
         out.display(),
         position + 1
     );
+    Ok(())
+}
+
+fn issue_self_root(node_key_file: &str, to: Option<&str>, ttl_secs: u64, out: &Path) -> Result<()> {
+    let node = files::read_key_argument(node_key_file)?;
+    let audience = match to {
+        Some(target) => files::read_public_key_argument(target)?,
+        None => node.verifying_key().to_bytes(),
+    };
+    let bytes =
+        files::issue_self_root_bytes(&node, audience, files::unix_now(), ttl_secs, rand::random())?;
+    files::create_file(out, &files::chain_text(std::slice::from_ref(&bytes)), true)?;
+    println!("{}", files::describe_chain(&[bytes], files::unix_now())?);
+    println!("wrote single-user self-root grant to {}", out.display());
+    Ok(())
+}
+
+fn publish_feed(
+    publisher_key: &str,
+    revocations_path: &Path,
+    sequence: u64,
+    out: &Path,
+) -> Result<()> {
+    let signer = files::read_key_argument(publisher_key)?;
+    let revocations = files::load_revocations(revocations_path)?;
+    let now = files::unix_now();
+    let (head, bundle_bytes) =
+        files::issue_revocation_feed_bundle(&signer, sequence, now, &revocations)?;
+    std::fs::write(out, &bundle_bytes)?;
+    println!(
+        "wrote revocation feed bundle {} (seq={}, count={}, as_of={}, {} bytes, content_type={})",
+        out.display(),
+        head.body.sequence,
+        head.body.count,
+        head.body.as_of,
+        bundle_bytes.len(),
+        files::REVOCATION_FEED_CONTENT_TYPE,
+    );
+    Ok(())
+}
+
+fn verify_feed(
+    bundle_file: &Path,
+    publisher_key: &str,
+    last_seen_sequence: Option<u64>,
+) -> Result<()> {
+    let publisher = files::read_public_key_argument(publisher_key)?;
+    let bytes = std::fs::read(bundle_file)?;
+    let summary = files::verify_revocation_feed_summary(
+        &bytes,
+        publisher,
+        last_seen_sequence,
+        files::unix_now(),
+    )?;
+    print!("{summary}");
+    Ok(())
+}
+
+fn read_cbor_or_hex_file(path: &Path) -> Result<Vec<u8>> {
+    let raw = std::fs::read(path)?;
+    if let Ok(text) = std::str::from_utf8(&raw) {
+        let trimmed: String = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        if !trimmed.is_empty() {
+            if let Some(decoded) = files::from_hex(&trimmed) {
+                return Ok(decoded);
+            }
+        }
+    }
+    Ok(raw)
+}
+
+fn verify_receipt(
+    receipt_file: &Path,
+    node_key: &str,
+    invocation_file: Option<&Path>,
+    result_hex: Option<&str>,
+) -> Result<()> {
+    let recipient = files::read_public_key_argument(node_key)?;
+    let receipt_bytes = read_cbor_or_hex_file(receipt_file)?;
+    let inv_bytes = match invocation_file {
+        Some(path) => Some(read_cbor_or_hex_file(path)?),
+        None => None,
+    };
+    let expected_result = match result_hex {
+        Some(hex) => Some(
+            files::key_from_hex(hex.trim())
+                .ok_or_else(|| anyhow!("--result-hex must be 64 hexadecimal characters"))?,
+        ),
+        None => None,
+    };
+    let receipt = files::verify_receipt_bytes(
+        &receipt_bytes,
+        &recipient,
+        inv_bytes.as_deref(),
+        expected_result,
+    )?;
+    print!("{}", files::describe_receipt(&receipt));
+    Ok(())
+}
+
+fn list_receipts(config: &Path, limit: usize) -> Result<()> {
+    let config = spine_core::SpineConfig::from_file(config)?;
+    let rows =
+        spine_core::authority_ledger::list_receipts_at_path(&config.namespace.records_path, limit)?;
+    if rows.is_empty() {
+        println!("no persisted receipts found");
+        return Ok(());
+    }
+    for (inv_id, bytes) in rows {
+        println!(
+            "invocation={} receipt_bytes={} hex={}",
+            files::to_hex(&inv_id),
+            bytes.len(),
+            files::to_hex(&bytes)
+        );
+    }
     Ok(())
 }

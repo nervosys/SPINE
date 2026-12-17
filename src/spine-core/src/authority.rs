@@ -50,10 +50,10 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use ed25519_dalek::SigningKey;
 use spine_authority::{
     recheck_ledger, verify_encoded_with_invocation, Action, Chain, ChargeError, Decision, Denial,
-    Effect, FeedError, Grant, GrantId, GrantSpec, Invocation, IssueError, LedgerConfig, Limits,
-    MemoryLedger, PublicKey, Receipt, ReceiptError, ResourceName, ResourcePattern, Revocation,
-    RevocationBounds, RevocationSet, RevocationView, Spent, UsageLedger, VerifyContext,
-    MAX_CHAIN_DEPTH, MAX_CLOCK_SKEW_SECS,
+    Effect, FeedCheck, FeedError, FeedHead, Grant, GrantId, GrantSpec, Invocation, IssueError,
+    LedgerConfig, Limits, MemoryLedger, PublicKey, Receipt, ReceiptError, ResourceName,
+    ResourcePattern, Revocation, RevocationBounds, RevocationFeed, RevocationSet, RevocationView,
+    Spent, UsageLedger, VerifyContext, MAX_CHAIN_DEPTH, MAX_CLOCK_SKEW_SECS,
 };
 use spine_protocol::BrowserCommand;
 use spine_storage::StorageBackend;
@@ -136,7 +136,8 @@ pub struct Requirement {
 }
 
 impl Requirement {
-    fn of(action: Action, effect: Effect, area: NodeArea) -> Requirement {
+    /// Builds a requirement for `action`, `effect`, and `area`.
+    pub fn of(action: Action, effect: Effect, area: NodeArea) -> Requirement {
         Requirement {
             action,
             effect,
@@ -151,6 +152,40 @@ impl Requirement {
             path: self.node_path.clone(),
         }
     }
+}
+
+/// Server-measured `(cost, bytes)` for a command.
+///
+/// The gate charges `max(declared, measured)` against grant `cost` and `bytes`
+/// limits and records the effective amounts in signed receipts so a caller
+/// declaring `cost = 0, bytes = 0` cannot bypass grant budgets.
+/// Provisional: the owner's to overturn.
+pub fn measured_command_cost(command: &BrowserCommand, command_bytes: usize) -> (u64, u64) {
+    let cost = match command {
+        BrowserCommand::ExecuteBinary(bin) => {
+            5u64.saturating_add((bin.instructions.len() as u64) / 64)
+        }
+        BrowserCommand::Navigate { .. } | BrowserCommand::ToolCall(_) => 5,
+        BrowserCommand::StoreKnowledge { .. }
+        | BrowserCommand::DeleteKnowledge { .. }
+        | BrowserCommand::PublishName { .. }
+        | BrowserCommand::PublishResource { .. }
+        | BrowserCommand::DeleteResource { .. }
+        | BrowserCommand::MeshCall { .. } => 2,
+        BrowserCommand::GetUR
+        | BrowserCommand::GetRawHTML
+        | BrowserCommand::QueryKnowledge { .. }
+        | BrowserCommand::GetBinaryCapabilities
+        | BrowserCommand::ResolveName { .. }
+        | BrowserCommand::ResolveNames { .. }
+        | BrowserCommand::FindProviders { .. }
+        | BrowserCommand::FetchName { .. }
+        | BrowserCommand::CrawlNames { .. }
+        | BrowserCommand::ReadResource { .. }
+        | BrowserCommand::NamespaceStatus
+        | BrowserCommand::CapabilityQuery(_) => 1,
+    };
+    (cost, command_bytes as u64)
 }
 
 /// The effect class of `store_knowledge`. A default build keeps the entry in
@@ -658,6 +693,8 @@ struct GateRevocations {
     /// Verified records by the grant they name.
     records: BTreeMap<GrantId, Vec<Revocation>>,
     count: usize,
+    /// Last accepted signed feed head per publisher: `(sequence, digest, as_of)`.
+    feed_heads: BTreeMap<PublicKey, (u64, [u8; 32], u64)>,
 }
 
 impl RevocationView for GateRevocations {
@@ -926,6 +963,114 @@ impl AuthorityGate {
         Ok(state.count)
     }
 
+    /// Verifies and loads a signed revocation feed (`FeedHead` + revocations)
+    /// from `publisher` using [`RevocationFeed::load`], enforcing strict
+    /// monotonic sequence numbers per publisher and advancing the gate's
+    /// completeness time to `head.body.as_of` (never `now`).
+    ///
+    /// Re-loading the exact same `(sequence, digest, as_of)` head is an
+    /// idempotent no-op (leaving `as_of` unchanged so staleness still ages);
+    /// a lower sequence or a conflicting head at the same sequence is refused
+    /// with [`FeedError::SequenceRollback`].
+    ///
+    /// Returns `(total_revocation_records_held, head_as_of)`.
+    pub fn load_revocation_feed(
+        &self,
+        head: &FeedHead,
+        revocations: Vec<Revocation>,
+        publisher: PublicKey,
+        now: u64,
+    ) -> Result<(usize, u64), FeedError> {
+        let last_seen = {
+            let state = self
+                .revocations
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.feed_heads.get(&publisher).copied()
+        };
+        if let Some((last_seq, last_digest, last_as_of)) = last_seen {
+            if head.body.sequence == last_seq {
+                head.verify(&publisher)?;
+                if head.body.as_of > now {
+                    return Err(FeedError::FutureHead);
+                }
+                if head.body.digest != last_digest || head.body.as_of != last_as_of {
+                    return Err(FeedError::SequenceRollback);
+                }
+                let state = self
+                    .revocations
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                return Ok((state.count, last_as_of));
+            }
+        }
+        let check = FeedCheck {
+            publisher,
+            last_seen_sequence: last_seen.map(|(seq, _, _)| seq),
+            now,
+        };
+        let _verified = RevocationFeed::load(revocations.clone(), head, &check)?;
+        let mut state = self
+            .revocations
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((current_seq, current_digest, current_as_of)) =
+            state.feed_heads.get(&publisher).copied()
+        {
+            if head.body.sequence < current_seq {
+                return Err(FeedError::SequenceRollback);
+            }
+            if head.body.sequence == current_seq {
+                if head.body.digest != current_digest || head.body.as_of != current_as_of {
+                    return Err(FeedError::SequenceRollback);
+                }
+                return Ok((state.count, current_as_of));
+            }
+        }
+        let mut fresh: Vec<Revocation> = Vec::new();
+        for record in revocations {
+            let known = state
+                .records
+                .get(&record.body.grant)
+                .is_some_and(|held| held.contains(&record));
+            if !known && !fresh.contains(&record) {
+                fresh.push(record);
+            }
+        }
+        if state.count.saturating_add(fresh.len()) > MAX_GATE_REVOCATIONS {
+            return Err(FeedError::TooMany);
+        }
+        for record in fresh {
+            state.count += 1;
+            state
+                .records
+                .entry(record.body.grant)
+                .or_default()
+                .push(record);
+        }
+        let head_as_of = head.body.as_of;
+        state.feed_heads.insert(
+            publisher,
+            (head.body.sequence, head.body.digest, head_as_of),
+        );
+        let newest = state
+            .set
+            .as_of
+            .map_or(head_as_of, |current| current.max(head_as_of));
+        state.set.as_of = Some(newest);
+        Ok((state.count, head_as_of))
+    }
+
+    /// Last verified feed sequence seen from `publisher`, if any.
+    pub fn last_feed_sequence(&self, publisher: &PublicKey) -> Option<u64> {
+        self.revocations
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .feed_heads
+            .get(publisher)
+            .map(|(seq, _, _)| *seq)
+    }
+
     /// Whether step 8 would find a grant of `chain` revoked, as of the data
     /// held now. `ids` are the ids of `chain.grants`, in order. Read-only.
     pub fn is_chain_revoked(&self, chain: &Chain, ids: &[GrantId]) -> bool {
@@ -1005,8 +1150,61 @@ impl AuthorityGate {
         session: [u8; 32],
         now: u64,
     ) -> Result<Authorized, Refusal> {
-        let requirement = classify(command);
+        let command_bytes_len = spine_protocol::cbor::to_vec(command).map_or(0, |b| b.len());
+        self.authorize_measured(
+            chain_bytes,
+            invocation_bytes,
+            command,
+            op_hash,
+            command_bytes_len,
+            session,
+            now,
+        )
+    }
 
+    /// Like [`AuthorityGate::authorize`], using the caller-provided wire
+    /// `command_bytes_len` for server-measured `cost` and `bytes` accounting
+    /// (avoiding re-encoding the command).
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_measured(
+        &self,
+        chain_bytes: &[Vec<u8>],
+        invocation_bytes: &[u8],
+        command: &BrowserCommand,
+        op_hash: [u8; 32],
+        command_bytes_len: usize,
+        session: [u8; 32],
+        now: u64,
+    ) -> Result<Authorized, Refusal> {
+        let requirement = classify(command);
+        let (measured_cost, measured_bytes) = measured_command_cost(command, command_bytes_len);
+        self.authorize_custom(
+            chain_bytes,
+            invocation_bytes,
+            requirement,
+            op_hash,
+            measured_cost,
+            measured_bytes,
+            session,
+            now,
+        )
+    }
+
+    /// Core 3-phase gate check for an explicit [`Requirement`] and
+    /// server-measured `(measured_cost, measured_bytes)`. Used by both native
+    /// `BrowserCommand` requests and authority-governed mesh task RPCs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_custom(
+        &self,
+        chain_bytes: &[Vec<u8>],
+        invocation_bytes: &[u8],
+        requirement: Requirement,
+        op_hash: [u8; 32],
+        measured_cost: u64,
+        measured_bytes: u64,
+        session: [u8; 32],
+        now: u64,
+    ) -> Result<Authorized, Refusal> {
         // Lock order: revocations, then ledger. `revoke` and
         // `refresh_revocations` take only the first.
         let revocations = self
@@ -1030,7 +1228,7 @@ impl AuthorityGate {
         ctx.max_invocation_age_secs = self.settings.max_invocation_age_secs;
         ctx.revocation_bounds = self.settings.revocation_bounds;
 
-        let (decision, invocation) = verify_encoded_with_invocation(
+        let (mut decision, invocation) = verify_encoded_with_invocation(
             chain_bytes,
             invocation_bytes,
             &ctx,
@@ -1052,6 +1250,12 @@ impl AuthorityGate {
         if invocation.body.op != op_hash {
             return Err(RefusalCause::OperationMismatch.into());
         }
+
+        // Enforce server-measured cost and bytes floors so a caller declaring
+        // 0 cannot bypass grant cost or byte budgets; receipts record the
+        // effective charged amounts.
+        decision.cost = decision.cost.max(measured_cost);
+        decision.bytes = decision.bytes.max(measured_bytes);
 
         // Phase 3: the ledger is authoritative. Check again what depends on
         // it, so a refusal keeps its step and denial, then charge; the charge
@@ -2438,5 +2642,121 @@ mod tests {
             NOW,
         );
         assert!(opened.is_err());
+    }
+
+    #[test]
+    fn server_measured_cost_and_bytes_enforce_limits_and_appear_in_receipts() {
+        let command = navigate();
+        let (measured_cost, measured_bytes) = measured_command_cost(
+            &command,
+            spine_protocol::cbor::to_vec(&command).unwrap().len(),
+        );
+        assert_eq!(measured_cost, 5);
+        assert!(measured_bytes > 0);
+
+        // Grant allows exactly one Navigate's measured cost, even if caller declares cost=0.
+        let world = World::with_leaf_limits(Limits {
+            cost: Some(measured_cost),
+            bytes: Some(measured_bytes * 2),
+            ..Limits::default()
+        });
+        let body1 = world.body(&command, 1);
+        assert_eq!(body1.cost, 0);
+        assert_eq!(body1.bytes, 0);
+        let auth = world.attempt(&command, body1).unwrap();
+        assert_eq!(auth.decision.cost, measured_cost);
+        assert_eq!(auth.decision.bytes, measured_bytes);
+
+        let receipt = world
+            .gate
+            .receipt(&world.node, &auth, [0xaa; 32], [0xbb; 32], NOW)
+            .unwrap();
+        assert_eq!(receipt.body.cost, measured_cost);
+        assert_eq!(receipt.body.bytes, measured_bytes);
+
+        // Second call with declared cost=0 exceeds measured cost ceiling -> step 11.
+        let err = world
+            .attempt(&command, world.body(&command, 2))
+            .unwrap_err();
+        assert_eq!(err.step(), 11);
+        assert_eq!(
+            err.cause(),
+            RefusalCause::Verification(Denial::LimitExhausted)
+        );
+    }
+
+    #[test]
+    fn signed_revocation_feed_enforces_monotonic_sequence_and_effect_class_staleness() {
+        let publisher = key(42);
+        let pub_key = public(&publisher);
+        let world = World::new();
+        let mut gate = AuthorityGate::single_user(
+            public(&world.node),
+            GateSettings {
+                revocation_bounds: RevocationBounds {
+                    read: 300,
+                    reversible: 60,
+                    irreversible: 10,
+                },
+                ..GateSettings::default()
+            },
+        );
+        gate.set_revocation_bounds(RevocationBounds {
+            read: 300,
+            reversible: 60,
+            irreversible: 10,
+        });
+
+        let head1 = FeedHead::issue(&publisher, 1, NOW - 20, &[]).unwrap();
+        let (count, as_of) = gate
+            .load_revocation_feed(&head1, Vec::new(), pub_key, NOW)
+            .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(as_of, NOW - 20);
+        assert_eq!(gate.last_feed_sequence(&pub_key), Some(1));
+
+        // Feed is 20s old: Read (<=300s) and Reversible (<=60s) pass, Irreversible (<=10s) fails step 8.
+        let read_cmd = BrowserCommand::GetUR;
+        assert!(world
+            .attempt_on(&gate, &read_cmd, world.body(&read_cmd, 1))
+            .is_ok());
+        let nav_cmd = navigate();
+        let err = world
+            .attempt_on(&gate, &nav_cmd, world.body(&nav_cmd, 2))
+            .unwrap_err();
+        assert_eq!(err.step(), 8);
+        assert_eq!(
+            err.cause(),
+            RefusalCause::Verification(Denial::RevocationDataStale)
+        );
+
+        // Re-loading identical head1 is idempotent (does not error or freshen as_of).
+        assert_eq!(
+            gate.load_revocation_feed(&head1, Vec::new(), pub_key, NOW)
+                .unwrap(),
+            (0, NOW - 20)
+        );
+
+        // Sequence 2 revokes leaf grant and freshens as_of to NOW.
+        let rev = Revocation::issue(&world.node, world.leaf.id().unwrap(), NOW, [9u8; 16]).unwrap();
+        let head2 = FeedHead::issue(&publisher, 2, NOW, std::slice::from_ref(&rev)).unwrap();
+        let (count, as_of) = gate
+            .load_revocation_feed(&head2, vec![rev], pub_key, NOW)
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(as_of, NOW);
+
+        // Rollback to head1 is refused.
+        assert_eq!(
+            gate.load_revocation_feed(&head1, Vec::new(), pub_key, NOW),
+            Err(FeedError::SequenceRollback)
+        );
+
+        // Now even Read command fails step 8 as Revoked.
+        let err = world
+            .attempt_on(&gate, &read_cmd, world.body(&read_cmd, 3))
+            .unwrap_err();
+        assert_eq!(err.step(), 8);
+        assert_eq!(err.cause(), RefusalCause::Verification(Denial::Revoked));
     }
 }

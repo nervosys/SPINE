@@ -31,8 +31,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, ensure, Context, Result};
 use ed25519_dalek::SigningKey;
 use spine_authority::{
-    body_is_attenuation_of, Action, Effect, Grant, GrantId, GrantSpec, Limits, PublicKey,
-    ResourcePattern, Revocation, MAX_CHAIN_DEPTH, MAX_FEED_REVOCATIONS,
+    body_is_attenuation_of, Action, Effect, FeedCheck, FeedHead, Grant, GrantId, GrantSpec,
+    Invocation, Limits, PublicKey, Receipt, ResourcePattern, Revocation, RevocationFeed,
+    MAX_CHAIN_DEPTH, MAX_FEED_REVOCATIONS,
 };
 
 use crate::authority::{command_requirements, node_tree, NodeArea};
@@ -50,6 +51,256 @@ pub const MAX_REVOCATION_FILE_BYTES: usize = 8192;
 
 /// Most `.rev` files the daemon reads from a revocation directory.
 pub const MAX_REVOCATION_FILES: usize = MAX_FEED_REVOCATIONS;
+
+/// Longest CBOR revocation feed bundle accepted over Layer 2 (8 MiB, matching
+/// the Layer 4 resource bound).
+pub const MAX_FEED_BUNDLE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Content-Type for a Layer 2 revocation feed resource.
+pub const REVOCATION_FEED_CONTENT_TYPE: &str = "application/cbor";
+
+/// Serde helper for CBOR byte strings (`Vec<u8>`) without extra crate dependencies.
+mod cbor_bytes {
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(bytes)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesVisitor;
+        impl<'de> serde::de::Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a CBOR byte string")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+        }
+        deserializer.deserialize_byte_buf(BytesVisitor)
+    }
+}
+
+/// Serde wrapper for a CBOR byte string element inside a `Vec`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct CborBytes(#[serde(with = "cbor_bytes")] pub Vec<u8>);
+
+/// Canonical CBOR bundle published as a Layer 2 resource carrying a signed
+/// [`FeedHead`] and its exact set of signed [`Revocation`] records.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevocationFeedBundle {
+    /// Format version (`1`).
+    pub v: u64,
+    /// Canonical CBOR bytes of [`FeedHead`].
+    #[serde(with = "cbor_bytes")]
+    pub head: Vec<u8>,
+    /// Canonical CBOR bytes of each [`Revocation`] in the feed.
+    pub revocations: Vec<CborBytes>,
+}
+
+/// Encodes `head` and `revocations` into a canonical CBOR [`RevocationFeedBundle`].
+pub fn encode_revocation_feed_bundle(
+    head: &FeedHead,
+    revocations: &[Revocation],
+) -> Result<Vec<u8>> {
+    ensure!(
+        revocations.len() <= MAX_FEED_REVOCATIONS,
+        "a revocation feed holds at most {MAX_FEED_REVOCATIONS} records"
+    );
+    let head_bytes = head
+        .encode()
+        .map_err(|e| anyhow!("encoding feed head: {e}"))?;
+    let mut encoded_revs = Vec::with_capacity(revocations.len());
+    for rev in revocations {
+        let bytes = rev
+            .encode()
+            .map_err(|e| anyhow!("encoding revocation: {e}"))?;
+        encoded_revs.push(CborBytes(bytes));
+    }
+    let bundle = RevocationFeedBundle {
+        v: 1,
+        head: head_bytes,
+        revocations: encoded_revs,
+    };
+    let out =
+        spine_protocol::cbor::to_vec(&bundle).map_err(|e| anyhow!("encoding feed bundle: {e}"))?;
+    ensure!(
+        out.len() <= MAX_FEED_BUNDLE_BYTES,
+        "revocation feed bundle exceeds {MAX_FEED_BUNDLE_BYTES} bytes"
+    );
+    Ok(out)
+}
+
+/// Decodes a canonical CBOR [`RevocationFeedBundle`] into its [`FeedHead`] and
+/// [`Revocation`] list. Signatures and feed digest are verified separately by
+/// [`verify_revocation_feed_bundle`] or [`crate::authority::AuthorityGate::load_revocation_feed`].
+pub fn decode_revocation_feed_bundle(bytes: &[u8]) -> Result<(FeedHead, Vec<Revocation>)> {
+    ensure!(
+        bytes.len() <= MAX_FEED_BUNDLE_BYTES,
+        "revocation feed bundle exceeds {MAX_FEED_BUNDLE_BYTES} bytes"
+    );
+    let bundle: RevocationFeedBundle = spine_protocol::cbor::from_slice(bytes)
+        .map_err(|e| anyhow!("decoding feed bundle: {e}"))?;
+    ensure!(
+        bundle.v == 1,
+        "unknown revocation feed bundle version {}",
+        bundle.v
+    );
+    ensure!(
+        bundle.revocations.len() <= MAX_FEED_REVOCATIONS,
+        "revocation feed bundle holds more than {MAX_FEED_REVOCATIONS} records"
+    );
+    let canonical =
+        spine_protocol::cbor::to_vec(&bundle).map_err(|e| anyhow!("canonicalising bundle: {e}"))?;
+    ensure!(
+        canonical.as_slice() == bytes,
+        "revocation feed bundle is not canonical CBOR"
+    );
+    let head = FeedHead::decode(&bundle.head).map_err(|e| anyhow!("feed head: {e}"))?;
+    let mut revocations = Vec::with_capacity(bundle.revocations.len());
+    for item in &bundle.revocations {
+        let rev = Revocation::decode(&item.0).map_err(|e| anyhow!("revocation: {e}"))?;
+        revocations.push(rev);
+    }
+    Ok((head, revocations))
+}
+
+/// Decodes and fully verifies a [`RevocationFeedBundle`] against `check`.
+pub fn verify_revocation_feed_bundle(
+    bytes: &[u8],
+    check: &FeedCheck,
+) -> Result<(FeedHead, Vec<Revocation>, RevocationFeed)> {
+    let (head, revocations) = decode_revocation_feed_bundle(bytes)?;
+    let feed = RevocationFeed::load(revocations.clone(), &head, check)
+        .map_err(|e| anyhow!("verifying revocation feed: {e}"))?;
+    Ok((head, revocations, feed))
+}
+
+/// Issues a signed [`FeedHead`] over `revocations` and encodes both into a
+/// canonical CBOR [`RevocationFeedBundle`] suitable for Layer 2 publication.
+pub fn issue_revocation_feed_bundle(
+    publisher: &SigningKey,
+    sequence: u64,
+    as_of: u64,
+    revocations: &[Revocation],
+) -> Result<(FeedHead, Vec<u8>)> {
+    let head = FeedHead::issue(publisher, sequence, as_of, revocations)
+        .map_err(|e| anyhow!("signing feed head: {e}"))?;
+    let bytes = encode_revocation_feed_bundle(&head, revocations)?;
+    Ok((head, bytes))
+}
+
+/// Verifies a [`RevocationFeedBundle`] against `expected_publisher`, optional
+/// `last_seen_sequence`, and `now`, returning a human-readable summary.
+pub fn verify_revocation_feed_summary(
+    bytes: &[u8],
+    expected_publisher: PublicKey,
+    last_seen_sequence: Option<u64>,
+    now: u64,
+) -> Result<String> {
+    let check = FeedCheck {
+        publisher: expected_publisher,
+        last_seen_sequence,
+        now,
+    };
+    let (head, revocations, _feed) = verify_revocation_feed_bundle(bytes, &check)?;
+    Ok(format!(
+        "publisher: {}\nsequence: {}\nas_of: {}\nrevocations: {}\ndigest: {}\n",
+        to_hex(&head.body.publisher),
+        head.body.sequence,
+        head.body.as_of,
+        revocations.len(),
+        to_hex(&head.body.digest),
+    ))
+}
+
+/// Issues a single-user self-root grant (all node areas, all actions,
+/// `irreversible` ceiling, delegable to full depth) and returns its canonical
+/// CBOR encoding.
+pub fn issue_self_root_bytes(
+    node_key: &SigningKey,
+    audience: PublicKey,
+    now: u64,
+    ttl_secs: u64,
+    nonce: [u8; 16],
+) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=MAX_TTL_SECS).contains(&ttl_secs),
+        "the lifetime must be 1 to {MAX_TTL_SECS} seconds; there is no grant without an expiry"
+    );
+    let grant =
+        crate::authority::AuthorityGate::issue_self_root(node_key, audience, now, ttl_secs, nonce)
+            .map_err(|e| anyhow!("issuing single-user self-root grant: {e}"))?;
+    grant
+        .encode()
+        .map_err(|e| anyhow!("encoding self-root grant: {e}"))
+}
+
+/// Formats a verified [`Receipt`] for CLI inspection (`spine authority verify-receipt`).
+pub fn describe_receipt(receipt: &Receipt) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "version: {}", receipt.body.version);
+    let _ = writeln!(out, "recipient: {}", to_hex(&receipt.body.recipient));
+    let _ = writeln!(out, "invocation: {}", to_hex(&receipt.body.invocation));
+    let _ = writeln!(out, "leaf: {}", to_hex(&receipt.body.leaf));
+    let _ = writeln!(out, "allowed: {}", receipt.body.allowed);
+    if let Some(effect) = receipt.body.effect {
+        let _ = writeln!(out, "effect: {effect:?}");
+    }
+    if let Some(step) = receipt.body.step {
+        let _ = writeln!(out, "step: {step}");
+    }
+    let _ = writeln!(
+        out,
+        "charged: calls={}, cost={}, bytes={}",
+        receipt.body.calls, receipt.body.cost, receipt.body.bytes
+    );
+    let _ = writeln!(out, "result: {}", to_hex(&receipt.body.result));
+    let _ = writeln!(out, "transcript: {}", to_hex(&receipt.body.transcript));
+    let _ = writeln!(out, "time: {}", receipt.body.time);
+    out
+}
+
+/// Decodes and cryptographically verifies a canonical CBOR [`Receipt`] against
+/// `expected_recipient` and optional invocation/result bindings.
+pub fn verify_receipt_bytes(
+    bytes: &[u8],
+    expected_recipient: &PublicKey,
+    invocation_bytes: Option<&[u8]>,
+    expected_result_hash: Option<[u8; 32]>,
+) -> Result<Receipt> {
+    let receipt = Receipt::decode(bytes).map_err(|e| anyhow!("decoding receipt: {e}"))?;
+    receipt
+        .verify(expected_recipient)
+        .map_err(|e| anyhow!("verifying receipt: {e}"))?;
+    if let Some(inv_bytes) = invocation_bytes {
+        let inv = Invocation::decode(inv_bytes).map_err(|e| anyhow!("decoding invocation: {e}"))?;
+        let inv_id = inv
+            .id()
+            .map_err(|e| anyhow!("computing invocation id: {e}"))?;
+        ensure!(
+            receipt.body.invocation == inv_id,
+            "receipt invocation id does not match the provided invocation"
+        );
+        ensure!(
+            receipt.body.leaf == inv.body.leaf,
+            "receipt leaf grant does not match the provided invocation"
+        );
+    }
+    if let Some(expected_result) = expected_result_hash {
+        ensure!(
+            receipt.body.result == expected_result,
+            "receipt result hash does not match the expected digest"
+        );
+    }
+    Ok(receipt)
+}
 
 /// Lifetime of a grant when the issuer states none: 24 hours.
 pub const DEFAULT_TTL_SECS: u64 = 86_400;

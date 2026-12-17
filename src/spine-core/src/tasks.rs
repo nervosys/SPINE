@@ -1,10 +1,19 @@
 //! Durable read-only task worker with signing-key ownership and explicit admission.
 use anyhow::{bail, ensure, Context, Result};
+use spine_authority::{Action, Effect};
 use spine_protocol::{
-    tasks::{TaskOperation, TaskRecord, TaskSpec, TaskState},
+    hello::AuthorityMode,
+    tasks::{
+        decode_task_request, mesh_task_session_binding, task_operation_hash, TaskOperation,
+        TaskRecord, TaskSpec, TaskState,
+    },
     ToolCall, ToolOutcome,
 };
 use spine_storage::StorageBackend;
+
+use crate::authority::{NodeArea, Requirement};
+use crate::authority_audit::{Admission, AuthorityNode};
+use crate::authority_files::{from_hex, to_hex};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -52,6 +61,7 @@ fn is_terminal(state: TaskState) -> bool {
 pub struct TaskService {
     backend: Arc<dyn StorageBackend>,
     allowed: HashSet<[u8; 32]>,
+    authority: Option<Arc<AuthorityNode>>,
     writes: Mutex<()>,
     pending: Mutex<BTreeSet<Vec<u8>>>,
 }
@@ -73,15 +83,66 @@ fn knowledge_key(owner: &[u8; 32], key: &str) -> Result<Vec<u8>> {
     Ok([owner.as_slice(), key.as_bytes()].concat())
 }
 
+/// Classifies a mesh [`TaskOperation`] into its Layer 3 [`Requirement`] and
+/// server-measured cost unit.
+pub fn classify_task_operation(op: &TaskOperation) -> (Requirement, u64) {
+    match op {
+        TaskOperation::Capabilities | TaskOperation::Status { .. } => (
+            Requirement::of(Action::Read, Effect::Read, NodeArea::Tools),
+            1,
+        ),
+        TaskOperation::Submit { .. } => (
+            Requirement::of(Action::Invoke, Effect::Read, NodeArea::Tools),
+            5,
+        ),
+        TaskOperation::Cancel { .. } => (
+            Requirement::of(Action::Invoke, Effect::Reversible, NodeArea::Tools),
+            2,
+        ),
+        TaskOperation::KnowledgePut { .. } => (
+            Requirement::of(Action::Publish, Effect::Reversible, NodeArea::Knowledge),
+            2,
+        ),
+        TaskOperation::KnowledgeGet { .. } => (
+            Requirement::of(Action::Read, Effect::Read, NodeArea::Knowledge),
+            1,
+        ),
+    }
+}
+
 impl TaskService {
     pub fn new(backend: Arc<dyn StorageBackend>, allowed: Vec<[u8; 32]>) -> Result<Self> {
+        Self::build(backend, allowed, None)
+    }
+
+    /// Creates a task worker governed by `authority`. In `Required` mode
+    /// `allowed` may be empty because admission is controlled by signed grant
+    /// chains; in `Off` and `Audit` modes `allowed` still requires at least one
+    /// explicitly listed peer signing key.
+    pub fn with_authority(
+        backend: Arc<dyn StorageBackend>,
+        allowed: Vec<[u8; 32]>,
+        authority: Arc<AuthorityNode>,
+    ) -> Result<Self> {
+        Self::build(backend, allowed, Some(authority))
+    }
+
+    fn build(
+        backend: Arc<dyn StorageBackend>,
+        allowed: Vec<[u8; 32]>,
+        authority: Option<Arc<AuthorityNode>>,
+    ) -> Result<Self> {
+        let authority_required = authority
+            .as_ref()
+            .is_some_and(|a| a.mode() == AuthorityMode::Required);
         ensure!(
-            !allowed.is_empty(),
+            authority_required || !allowed.is_empty(),
             "task worker requires at least one allowed peer signing key"
         );
         let service = Self {
             backend,
             allowed: allowed.into_iter().collect(),
+            authority,
             writes: Mutex::new(()),
             pending: Mutex::new(BTreeSet::new()),
         };
@@ -108,7 +169,9 @@ impl TaskService {
                 record.state = TaskState::Pending;
                 service.save(&mut record)?;
             }
-            if record.state == TaskState::Pending && service.allowed.contains(&record.owner) {
+            if record.state == TaskState::Pending
+                && (authority_required || service.allowed.contains(&record.owner))
+            {
                 service.pending.lock().unwrap().insert(key);
             }
         }
@@ -240,6 +303,18 @@ impl TaskService {
     }
     /// Persist `record`, stamping `completed_at` the first time it is seen in
     /// a terminal state so every terminal transition records its time.
+    fn peer_permitted(&self, caller: &[u8; 32]) -> bool {
+        let authority_required = self
+            .authority
+            .as_ref()
+            .is_some_and(|a| a.mode() == AuthorityMode::Required);
+        if authority_required {
+            self.allowed.is_empty() || self.allowed.contains(caller)
+        } else {
+            self.allowed.contains(caller)
+        }
+    }
+
     fn save(&self, record: &mut TaskRecord) -> Result<()> {
         if is_terminal(record.state) && record.completed_at.is_none() {
             record.completed_at = Some(now());
@@ -250,7 +325,7 @@ impl TaskService {
             &serde_json::to_vec(record)?,
         )?;
         let key = task_key(&record.owner, record.spec.id);
-        if record.state == TaskState::Pending && self.allowed.contains(&record.owner) {
+        if record.state == TaskState::Pending && self.peer_permitted(&record.owner) {
             self.pending.lock().unwrap().insert(key);
         } else {
             self.pending.lock().unwrap().remove(&key);
@@ -260,7 +335,7 @@ impl TaskService {
 
     pub fn request(&self, caller: [u8; 32], operation: TaskOperation) -> Result<serde_json::Value> {
         ensure!(
-            self.allowed.contains(&caller),
+            self.peer_permitted(&caller),
             "peer signing key is not authorized for tasks"
         );
         let _lock = self.writes.lock().unwrap();
@@ -508,14 +583,107 @@ impl TaskService {
 #[async_trait::async_trait]
 impl spine_mesh::naming_mesh::MeshApplication for TaskService {
     async fn handle(&self, caller: [u8; 32], request: serde_json::Value) -> serde_json::Value {
-        if !self.allowed.contains(&caller) {
+        let authority_mode = self
+            .authority
+            .as_ref()
+            .map_or(AuthorityMode::Off, |node| node.mode());
+
+        // In Off and Audit modes, preserve the explicit peer allowlist check.
+        // In Required mode, signed grant chains govern authorization (if
+        // `task_peers` is non-empty, it also acts as an optional peer filter).
+        if authority_mode != AuthorityMode::Required {
+            if !self.allowed.contains(&caller) {
+                return serde_json::json!({"error":{"code":"not_authorized","message":"peer signing key is not authorized for tasks"}});
+            }
+        } else if !self.allowed.is_empty() && !self.allowed.contains(&caller) {
             return serde_json::json!({"error":{"code":"not_authorized","message":"peer signing key is not authorized for tasks"}});
         }
-        let result = serde_json::from_value(request)
-            .map_err(anyhow::Error::from)
-            .and_then(|op| self.request(caller, op));
-        match result {
-            Ok(value) => serde_json::json!({"result":value}),
+
+        let (op, auth) = match decode_task_request(request) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return serde_json::json!({"error":{"code":"task_rejected","message":error.to_string()}});
+            }
+        };
+
+        let mut authorized_for_receipt = None;
+        if let Some(authority) = self.authority.as_ref() {
+            if authority.mode() != AuthorityMode::Off || auth.is_some() {
+                let (requirement, measured_cost) = classify_task_operation(&op);
+                let (op_hash, encoded_len) = match task_operation_hash(&op) {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        return serde_json::json!({"error":{"code":"task_rejected","message":error.to_string()}});
+                    }
+                };
+                let decoded_auth = match auth {
+                    Some(task_auth) => {
+                        let mut chain_bytes = Vec::with_capacity(task_auth.chain.len());
+                        for item in &task_auth.chain {
+                            match from_hex(item) {
+                                Some(bytes) => chain_bytes.push(bytes),
+                                None => {
+                                    authority.note_malformed();
+                                    return serde_json::json!({"error":{"code":"authority_step_1","message":"malformed hex grant in task auth"}});
+                                }
+                            }
+                        }
+                        let Some(inv_bytes) = from_hex(&task_auth.invocation) else {
+                            authority.note_malformed();
+                            return serde_json::json!({"error":{"code":"authority_step_9","message":"malformed hex invocation in task auth"}});
+                        };
+                        Some((chain_bytes, inv_bytes))
+                    }
+                    None => None,
+                };
+                let recipient = authority.node_key().unwrap_or([0u8; 32]);
+                let session = mesh_task_session_binding(&caller, &recipient);
+                let (chain_ref, inv_ref) = match &decoded_auth {
+                    Some((c, i)) => (Some(c.as_slice()), Some(i.as_slice())),
+                    None => (None, None),
+                };
+                match authority.admit_task(
+                    caller,
+                    chain_ref,
+                    inv_ref,
+                    requirement,
+                    op_hash,
+                    measured_cost,
+                    encoded_len as u64,
+                    session,
+                    now(),
+                ) {
+                    Admission::Refuse { code, message } => {
+                        return serde_json::json!({"error":{"code":code,"message":message}});
+                    }
+                    Admission::Run(authorized) => {
+                        authorized_for_receipt = authorized;
+                    }
+                }
+            }
+        }
+
+        match self.request(caller, op) {
+            Ok(value) => {
+                if let (Some(authority), Some(authorized)) =
+                    (self.authority.as_ref(), authorized_for_receipt)
+                {
+                    let response_bytes = serde_json::to_vec(&value).unwrap_or_default();
+                    let transcript = mesh_task_session_binding(
+                        &caller,
+                        &authority.node_key().unwrap_or([0u8; 32]),
+                    );
+                    if let Some(receipt) =
+                        authority.issue_receipt(&authorized, &response_bytes, transcript, now())
+                    {
+                        return serde_json::json!({
+                            "result": value,
+                            "receipt": to_hex(&receipt),
+                        });
+                    }
+                }
+                serde_json::json!({"result":value})
+            }
             Err(error) => {
                 serde_json::json!({"error":{"code":"task_rejected","message":error.to_string()}})
             }
@@ -1001,5 +1169,120 @@ mod tests {
                 .unwrap()["hash"],
             "test"
         );
+    }
+
+    #[tokio::test]
+    async fn required_authority_governs_mesh_tasks_and_returns_signed_receipt() {
+        use ed25519_dalek::SigningKey;
+        use spine_authority::{Invocation, InvocationBody, Receipt, INVOCATION_VERSION};
+        use spine_mesh::naming_mesh::MeshApplication;
+        use spine_protocol::tasks::{encode_task_request, TaskAuth};
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend: Arc<dyn StorageBackend> = Arc::new(spine_storage::InMemoryBackend::new());
+        let node_key = SigningKey::from_bytes(&[9u8; 32]);
+        let node_pub = node_key.verifying_key().to_bytes();
+        let peer_key = SigningKey::from_bytes(&[3u8; 32]);
+        let peer_pub = peer_key.verifying_key().to_bytes();
+
+        let authority = Arc::new(
+            AuthorityNode::required(
+                &crate::authority_audit::AuditSettings {
+                    trusted_roots: Vec::new(),
+                    skew_secs: 0,
+                    max_invocation_age_secs: 60,
+                },
+                node_key.clone(),
+                backend.clone(),
+                crate::authority_audit::RevocationSettings {
+                    path: dir.path().to_path_buf(),
+                    reload_secs: 10,
+                    max_age_secs: 60,
+                    bounds: None,
+                    feed_name: None,
+                },
+                now(),
+            )
+            .unwrap(),
+        );
+        // Empty peer allowlist is allowed in Required mode because grants govern access.
+        let service = TaskService::with_authority(backend, Vec::new(), authority.clone()).unwrap();
+
+        let op = TaskOperation::Submit { spec: spec() };
+
+        // 1. Plain mesh task without auth is refused with authority_required.
+        let plain_reply = service
+            .handle(peer_pub, encode_task_request(&op, None).unwrap())
+            .await;
+        assert_eq!(plain_reply["error"]["code"], "authority_required");
+
+        // 2. Grant root -> peer over node/tools + node/knowledge.
+        let grant = crate::authority::AuthorityGate::issue_self_root(
+            &node_key,
+            peer_pub,
+            now(),
+            3600,
+            [4u8; 16],
+        )
+        .unwrap();
+        let grant_bytes = grant.encode().unwrap();
+        let (req, _) = classify_task_operation(&op);
+        let (op_hash, _) = task_operation_hash(&op).unwrap();
+        let session = mesh_task_session_binding(&peer_pub, &node_pub);
+        let t = now();
+        let inv = Invocation::sign(
+            &peer_key,
+            InvocationBody {
+                version: INVOCATION_VERSION,
+                invoker: peer_pub,
+                leaf: grant.id().unwrap(),
+                recipient: node_pub,
+                res: vec![req.resource(node_pub)],
+                act: req.action,
+                effect: req.effect,
+                op: op_hash,
+                session,
+                nonce: [11u8; 16],
+                time: t,
+                exp: t + 30,
+                cost: 0,
+                bytes: 0,
+            },
+        )
+        .unwrap();
+        let auth = TaskAuth {
+            chain: vec![to_hex(&grant_bytes)],
+            invocation: to_hex(&inv.encode().unwrap()),
+        };
+
+        // 3. Wrong authenticated mesh caller trying to present peer's invocation is refused at step 9.
+        let impostor_reply = service
+            .handle([77u8; 32], encode_task_request(&op, Some(&auth)).unwrap())
+            .await;
+        assert_eq!(impostor_reply["error"]["code"], "authority_step_9");
+
+        // 4. Genuine peer succeeds and receives a verifiable signed receipt from the node.
+        let ok_reply = service
+            .handle(peer_pub, encode_task_request(&op, Some(&auth)).unwrap())
+            .await;
+        assert!(ok_reply.get("result").is_some(), "{ok_reply}");
+        let receipt_hex = ok_reply["receipt"].as_str().expect("receipt hex");
+        let receipt_bytes = from_hex(receipt_hex).unwrap();
+        let receipt = Receipt::decode(&receipt_bytes).unwrap();
+        assert_eq!(receipt.verify(&node_pub), Ok(()));
+        assert!(receipt.body.allowed);
+        assert!(receipt.body.cost >= 5);
+        assert!(receipt.body.bytes > 0);
+        // Receipt was also persisted in the node's durable ReceiptStore.
+        assert!(authority
+            .receipt_by_invocation(&inv.id().unwrap())
+            .unwrap()
+            .is_some());
+
+        // 5. Replaying the same invocation nonce is refused at step 9.
+        let replay_reply = service
+            .handle(peer_pub, encode_task_request(&op, Some(&auth)).unwrap())
+            .await;
+        assert_eq!(replay_reply["error"]["code"], "authority_step_9");
     }
 }

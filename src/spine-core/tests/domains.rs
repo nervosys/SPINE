@@ -53,6 +53,22 @@ fn domains() -> Vec<(&'static str, &'static [u8])> {
             "DELETE_RESOURCE_DOMAIN",
             spine_protocol::resource::DELETE_RESOURCE_DOMAIN,
         ),
+        (
+            "CHUNK_HASH_DOMAIN",
+            spine_protocol::resource::CHUNK_HASH_DOMAIN,
+        ),
+        (
+            "CHUNK_MANIFEST_DOMAIN",
+            spine_protocol::resource::CHUNK_MANIFEST_DOMAIN,
+        ),
+        (
+            "MESH_TASK_SESSION_DOMAIN",
+            spine_protocol::tasks::MESH_TASK_SESSION_DOMAIN,
+        ),
+        (
+            "MESH_TASK_OP_DOMAIN",
+            spine_protocol::tasks::MESH_TASK_OP_DOMAIN,
+        ),
         // spine-name
         ("RESOURCE_ID_DOMAIN", spine_name::RESOURCE_ID_DOMAIN),
         ("SIGNING_DOMAIN", spine_name::record::SIGNING_DOMAIN),

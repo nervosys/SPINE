@@ -1860,8 +1860,17 @@ fn build_authority(
                 max_invocation_age_secs: config.authority.max_invocation_age_secs,
             };
             let mut node = AuthorityNode::audit(&settings, signer, ledger, unix_now())?;
-            if !config.authority.revocations_path.is_empty() {
+            if !config.authority.revocations_path.is_empty()
+                || !config.authority.revocations_feed_name.is_empty()
+            {
                 node.attach_revocations(revocation_settings(config), unix_now())?;
+            }
+            if !config.authority.self_root_path.is_empty() {
+                node.ensure_self_root(
+                    std::path::Path::new(&config.authority.self_root_path),
+                    spine_core::authority_files::DEFAULT_TTL_SECS,
+                    unix_now(),
+                )?;
             }
             Ok(node)
         }
@@ -1883,13 +1892,21 @@ fn build_authority(
                 !config.namespace.records_path.is_empty(),
                 "authority.mode = \"required\" needs a durable usage ledger (namespace.records_path)"
             );
-            AuthorityNode::required(
+            let node = AuthorityNode::required(
                 &settings,
                 signer,
                 backend.clone(),
                 revocation_settings(config),
                 unix_now(),
-            )
+            )?;
+            if !config.authority.self_root_path.is_empty() {
+                node.ensure_self_root(
+                    std::path::Path::new(&config.authority.self_root_path),
+                    spine_core::authority_files::DEFAULT_TTL_SECS,
+                    unix_now(),
+                )?;
+            }
+            Ok(node)
         }
     }
 }
@@ -1900,7 +1917,169 @@ fn revocation_settings(config: &SpineConfig) -> spine_core::authority_audit::Rev
         path: std::path::PathBuf::from(&config.authority.revocations_path),
         reload_secs: config.authority.revocations_reload_secs,
         max_age_secs: config.authority.revocations_max_age_secs,
+        bounds: Some(config.authority.revocation_bounds()),
+        feed_name: (!config.authority.revocations_feed_name.is_empty())
+            .then(|| config.authority.revocations_feed_name.clone()),
     }
+}
+
+/// Resolves and fetches the configured Layer 2 revocation feed resource and
+/// applies its signed bundle to `state.authority`.
+async fn sync_revocation_feed(state: &Arc<BrowserState>) -> Result<usize> {
+    let Some(feed_name) = state.authority.revocations_feed_name() else {
+        return Ok(0);
+    };
+    let uri = spine_name::SpineUri::parse(feed_name)
+        .map_err(|e| anyhow::anyhow!("invalid revocations_feed_name: {e}"))?;
+    let inception_key = uri
+        .public_key()
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("revocations_feed_name must be a did: name"))?;
+    let resolution = resolve_one(state, feed_name, None).await;
+    let record_val = match resolution {
+        spine_protocol::NameResolution::Resolved { record, .. } => record,
+        other => anyhow::bail!("revocation feed name did not resolve to Resolved: {other:?}"),
+    };
+    let record: spine_name::NameRecord =
+        serde_json::from_value(record_val).context("decoding resolved revocation feed record")?;
+    let expected_hash = record
+        .content_hash
+        .ok_or_else(|| anyhow::anyhow!("revocation feed record carries no content_hash"))?;
+    // Publisher key is the name's current key (accounting for any verified succession log).
+    let publisher_key = match state.names.succession_state(&inception_key) {
+        Some(s) => match s.current() {
+            spine_name::Current::Key(k) => k,
+            spine_name::Current::Retired => {
+                anyhow::bail!("revocation feed name has been retired")
+            }
+        },
+        None => inception_key,
+    };
+
+    // Try the local resource store first (in bounded chunks); if absent, fetch from the first TCP endpoint.
+    let (content_type, bundle_bytes) = match read_local_resource_bounded(
+        &state.resources,
+        expected_hash,
+        spine_core::authority_files::MAX_FEED_BUNDLE_BYTES,
+    ) {
+        Ok(pair) => pair,
+        Err(spine_core::resources::ReadError::NotFound) => {
+            fetch_revocation_feed_remote(&record, expected_hash).await?
+        }
+        Err(err) => anyhow::bail!("reading local revocation feed resource: {err}"),
+    };
+    spine_name::verify_resource(&expected_hash, &content_type, &bundle_bytes)
+        .map_err(|e| anyhow::anyhow!("verifying revocation feed resource id: {e}"))?;
+    state
+        .authority
+        .apply_revocation_feed_bundle(publisher_key, &bundle_bytes, unix_now())
+}
+
+fn read_local_resource_bounded(
+    store: &spine_core::resources::ResourceStore,
+    hash: [u8; 32],
+    max_total: usize,
+) -> std::result::Result<(String, Vec<u8>), spine_core::resources::ReadError> {
+    let mut data = Vec::new();
+    let mut content_type = String::new();
+    loop {
+        let remaining = max_total
+            .saturating_sub(data.len())
+            .min(spine_protocol::resource::MAX_RESOURCE_CHUNK as usize)
+            as u32;
+        if remaining == 0 {
+            return Err(spine_core::resources::ReadError::Internal(anyhow::anyhow!(
+                "local resource exceeded maximum bundle size"
+            )));
+        }
+        let chunk = store.read(hash, data.len() as u64, remaining)?;
+        if content_type.is_empty() {
+            content_type = chunk.content_type;
+        }
+        data.extend_from_slice(&chunk.data);
+        if chunk.complete || chunk.data.is_empty() {
+            return Ok((content_type, data));
+        }
+    }
+}
+
+async fn fetch_revocation_feed_remote(
+    record: &spine_name::NameRecord,
+    expected_hash: [u8; 32],
+) -> Result<(String, Vec<u8>)> {
+    let endpoint = record
+        .endpoints
+        .iter()
+        .find(|ep| ep.transport == "tcp")
+        .ok_or_else(|| anyhow::anyhow!("revocation feed record lists no tcp endpoint"))?;
+    let stream = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::net::TcpStream::connect(&endpoint.address),
+    )
+    .await
+    .context("timed out connecting to revocation feed origin")??;
+    let mut conn = spine_protocol::native::client_connect(stream)
+        .await
+        .context("handshake with revocation feed origin failed")?;
+    let mut data = Vec::new();
+    let mut content_type = String::new();
+    let mut req_id = 1u64;
+    loop {
+        let remaining = spine_core::authority_files::MAX_FEED_BUNDLE_BYTES
+            .saturating_sub(data.len())
+            .min(spine_protocol::resource::MAX_RESOURCE_CHUNK as usize)
+            as u32;
+        if remaining == 0 {
+            anyhow::bail!("revocation feed resource exceeded maximum bundle size");
+        }
+        let cmd = BrowserCommand::ReadResource {
+            hash: expected_hash,
+            offset: data.len() as u64,
+            max_bytes: remaining,
+        };
+        let body = spine_protocol::native::encode_command(&cmd)
+            .map_err(|e| anyhow::anyhow!("encoding read_resource: {e}"))?;
+        let frame = spine_protocol::frame::Frame {
+            frame_type: spine_protocol::frame::FrameType::Request,
+            request_id: req_id,
+            body,
+        };
+        req_id += 1;
+        spine_protocol::native::send_bounded(&mut conn, frame)
+            .await
+            .map_err(|e| anyhow::anyhow!("sending read_resource: {e}"))?;
+        let reply_frame = tokio::time::timeout(std::time::Duration::from_secs(10), conn.recv())
+            .await
+            .context("timed out reading revocation feed resource")?
+            .map_err(|e| anyhow::anyhow!("receiving revocation feed resource: {e}"))?
+            .ok_or_else(|| anyhow::anyhow!("revocation feed origin closed stream early"))?;
+        let reply: spine_protocol::body::Reply<spine_protocol::resource::ResourceChunk> =
+            spine_protocol::native::decode_reply(&reply_frame.body)
+                .map_err(|e| anyhow::anyhow!("decoding revocation feed reply: {e}"))?;
+        let chunk = match reply {
+            spine_protocol::body::Reply::Ok(chunk) => chunk,
+            spine_protocol::body::Reply::Err(err) => {
+                anyhow::bail!(
+                    "revocation feed origin returned {}: {}",
+                    err.code,
+                    err.message
+                )
+            }
+        };
+        if content_type.is_empty() {
+            content_type = chunk.content_type;
+        }
+        if chunk.data.len() + data.len() > spine_core::authority_files::MAX_FEED_BUNDLE_BYTES {
+            anyhow::bail!("revocation feed resource exceeded maximum bundle size");
+        }
+        data.extend_from_slice(&chunk.data);
+        if chunk.complete || chunk.data.is_empty() {
+            break;
+        }
+    }
+    spine_name::verify_resource(&expected_hash, &content_type, &data)
+        .map_err(|e| anyhow::anyhow!("verifying remote feed resource id: {e}"))?;
+    Ok((content_type, data))
 }
 
 #[tokio::main]
@@ -1958,14 +2137,15 @@ async fn main() -> Result<()> {
                 &config.namespace.records_path,
             )?)
         };
-    // In mode `required` no inbound mesh application call is served: the mesh
-    // envelope carries no grant, so nothing could authorise it. The
-    // configuration check already refuses `tasks_enabled` with `required`.
-    let application = if config.authority.mode == config::AuthorityMode::Required {
-        None
-    } else {
-        namespace::task_application(&config.namespace, name_backend.clone())?
-    };
+    let authority = Arc::new(build_authority(&config, &name_backend)?);
+    info!("{}", authority.startup_summary());
+    // Mesh task RPCs now carry signed Layer 3 authority chains in `audit` and
+    // `required` modes and verify through `authority`.
+    let application = namespace::task_application(
+        &config.namespace,
+        name_backend.clone(),
+        Some(authority.clone()),
+    )?;
     // The mesh service's succession log book is kept beside the local one when
     // the namespace has a records path (its own namespaces, spec 02 decision 50).
     let mesh_log_store: Option<Arc<dyn spine_mesh::logbook_store::LogBookStore>> =
@@ -2069,8 +2249,6 @@ async fn main() -> Result<()> {
         namespace_counters.clone(),
         admission.clone(),
     )?;
-    let authority = Arc::new(build_authority(&config, &name_backend)?);
-    info!("{}", authority.startup_summary());
     spine_core::authority_audit::spawn_revocation_reload(authority.clone());
     let state = Arc::new(BrowserState {
         // A blob named by a record this node currently publishes is never
@@ -2131,6 +2309,29 @@ async fn main() -> Result<()> {
         authority,
         admission,
     });
+
+    if state.authority.revocations_feed_name().is_some() {
+        match sync_revocation_feed(&state).await {
+            Ok(count) => info!("authority: loaded {count} revocation(s) from Layer 2 feed"),
+            Err(err) => warn!(
+                "authority: initial Layer 2 revocation feed sync failed (fail-closed until refreshed): {err:#}"
+            ),
+        }
+        if let Some(every) = state.authority.reload_interval() {
+            let feed_state = state.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(every);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    if let Err(err) = sync_revocation_feed(&feed_state).await {
+                        warn!("authority: periodic Layer 2 revocation feed sync failed: {err:#}");
+                    }
+                }
+            });
+        }
+    }
 
     state.load_sessions().context("load retained sessions")?;
     info!("Loaded {} persisted sessions", state.sessions.len());

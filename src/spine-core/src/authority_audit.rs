@@ -55,7 +55,10 @@ use spine_protocol::BrowserCommand;
 use spine_storage::StorageBackend;
 use tracing::{error, info, warn};
 
-use crate::authority::{classify, AuthorityGate, Authorized, GateSettings, Refusal, RefusalCause};
+use crate::authority::{
+    classify, AuthorityGate, Authorized, GateSettings, Refusal, RefusalCause, Requirement,
+};
+use crate::authority_ledger::ReceiptStore;
 use crate::operations::AuthorityCounts;
 
 /// The wire code of each gate step, indexed by step number minus one.
@@ -318,14 +321,30 @@ impl LogBudget {
 #[derive(Debug, Clone)]
 pub struct RevocationSettings {
     /// A file of revocations, or a directory of `.rev` files
-    /// ([`crate::authority_files::load_revocations`]).
+    /// ([`crate::authority_files::load_revocations`]). May be empty when
+    /// `feed_name` supplies revocations through Layer 2.
     pub path: PathBuf,
     /// How often the daemon reads it again, in seconds.
     pub reload_secs: u64,
-    /// How old the data may be before every command is refused at step 8: the
-    /// staleness bound for all three effect classes, in seconds. The data is
-    /// as old as the last load that succeeded.
+    /// Default staleness bound for all three effect classes when `bounds` is
+    /// `None`, in seconds.
     pub max_age_secs: u64,
+    /// Optional per-effect-class staleness bounds overriding `max_age_secs`.
+    pub bounds: Option<RevocationBounds>,
+    /// Optional Layer 2 `spine://did:.../` name carrying a signed
+    /// [`crate::authority_files::RevocationFeedBundle`].
+    pub feed_name: Option<String>,
+}
+
+impl RevocationSettings {
+    /// Effective per-effect-class staleness bounds.
+    pub fn effective_bounds(&self) -> RevocationBounds {
+        self.bounds.unwrap_or(RevocationBounds {
+            read: self.max_age_secs,
+            reversible: self.max_age_secs,
+            irreversible: self.max_age_secs,
+        })
+    }
 }
 
 fn bump(counter: &AtomicU64) {
@@ -354,12 +373,13 @@ fn who(identity: Option<[u8; 32]>) -> String {
 }
 
 /// The node's authority state: the mode, the gate and the node key (in mode
-/// `audit`), and the counters.
+/// `audit`), optional durable receipt store, and the counters.
 pub struct AuthorityNode {
     mode: AuthorityMode,
     gate: Option<AuthorityGate>,
     signer: Option<SigningKey>,
     revocations: Option<RevocationSettings>,
+    receipts: Option<Mutex<ReceiptStore>>,
     log_budget: LogBudget,
     tally: Tally,
 }
@@ -381,6 +401,7 @@ impl AuthorityNode {
             gate: None,
             signer: None,
             revocations: None,
+            receipts: None,
             log_budget: LogBudget::default(),
             tally: Tally::default(),
         }
@@ -439,21 +460,28 @@ impl AuthorityNode {
             .gate
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("a node in mode off has no gate to take revocations"))?;
-        let age = revocations.max_age_secs;
-        gate.set_revocation_bounds(RevocationBounds {
-            read: age,
-            reversible: age,
-            irreversible: age,
-        });
+        gate.set_revocation_bounds(revocations.effective_bounds());
         let path = revocations.path.clone();
+        let has_path = !path.as_os_str().is_empty();
+        let has_feed = revocations
+            .feed_name
+            .as_deref()
+            .is_some_and(|name| !name.is_empty());
+        anyhow::ensure!(
+            has_path || has_feed,
+            "attach_revocations needs either a local revocations_path or a Layer 2 revocations_feed_name"
+        );
         self.revocations = Some(revocations);
-        self.reload_revocations(now).map(|_| ()).map_err(|e| {
-            anyhow::anyhow!(
-                "the revocations at {} could not be read at start-up ({e:#}); \
-                 a node does not run on a revocation source it has never read",
-                path.display()
-            )
-        })
+        if has_path {
+            self.reload_revocations(now).map(|_| ()).map_err(|e| {
+                anyhow::anyhow!(
+                    "the revocations at {} could not be read at start-up ({e:#}); \
+                     a node does not run on a revocation source it has never read",
+                    path.display()
+                )
+            })?;
+        }
+        Ok(())
     }
 
     fn build(
@@ -475,18 +503,23 @@ impl AuthorityNode {
             max_invocation_age_secs: settings.max_invocation_age_secs,
             ..GateSettings::default()
         };
-        let gate = match backend {
+        let (gate, receipts) = match backend {
             Some(backend) => {
-                AuthorityGate::new_durable(recipient, roots, gate_settings, backend, now)
-                    .map_err(|e| anyhow::anyhow!("opening the authority usage ledger: {e}"))?
+                let receipt_store = ReceiptStore::open(backend.clone())
+                    .map_err(|e| anyhow::anyhow!("opening the authority receipt store: {e}"))?;
+                let gate =
+                    AuthorityGate::new_durable(recipient, roots, gate_settings, backend, now)
+                        .map_err(|e| anyhow::anyhow!("opening the authority usage ledger: {e}"))?;
+                (gate, Some(Mutex::new(receipt_store)))
             }
-            None => AuthorityGate::new(recipient, roots, gate_settings),
+            None => (AuthorityGate::new(recipient, roots, gate_settings), None),
         };
         let node = AuthorityNode {
             mode,
             gate: Some(gate),
             signer: Some(signer),
             revocations: None,
+            receipts,
             log_budget: LogBudget::default(),
             tally: Tally::default(),
         };
@@ -534,6 +567,9 @@ impl AuthorityNode {
         let (Some(source), Some(gate)) = (self.revocations.as_ref(), self.gate.as_ref()) else {
             return Ok(0);
         };
+        if source.path.as_os_str().is_empty() {
+            return Ok(gate.revocation_record_count());
+        }
         let loaded = crate::authority_files::load_revocations(&source.path).and_then(|records| {
             gate.add_revocation_records(records, now)
                 .map_err(|e| anyhow::anyhow!("the revocations are refused: {e}"))
@@ -561,6 +597,94 @@ impl AuthorityNode {
         }
     }
 
+    /// Verifies and applies a Layer 2 [`crate::authority_files::RevocationFeedBundle`]
+    /// published under `publisher`'s key. Updates the gate's completeness
+    /// timestamp to `head.as_of` (never `now`) and enforces monotonic feed
+    /// sequence numbers.
+    pub fn apply_revocation_feed_bundle(
+        &self,
+        publisher: PublicKey,
+        bundle_bytes: &[u8],
+        now: u64,
+    ) -> anyhow::Result<usize> {
+        let Some(gate) = self.gate.as_ref() else {
+            return Ok(0);
+        };
+        let loaded = crate::authority_files::decode_revocation_feed_bundle(bundle_bytes).and_then(
+            |(head, revocations)| {
+                gate.load_revocation_feed(&head, revocations, publisher, now)
+                    .map_err(|e| anyhow::anyhow!("revocation feed rejected: {e}"))
+            },
+        );
+        match loaded {
+            Ok((held, head_as_of)) => {
+                self.tally
+                    .revocation_records
+                    .store(held as u64, Ordering::Relaxed);
+                let prev = self.tally.revocation_as_of.load(Ordering::Relaxed);
+                self.tally
+                    .revocation_as_of
+                    .store(prev.max(head_as_of), Ordering::Relaxed);
+                Ok(held)
+            }
+            Err(error) => {
+                bump(&self.tally.revocation_reload_failures);
+                if self.log_budget.allow(now) {
+                    error!(
+                        "authority: Layer 2 revocation feed could not be applied, last good data \
+                         stays and ages ({error:#})"
+                    );
+                } else {
+                    bump(&self.tally.log_suppressed);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Configured Layer 2 revocation feed name, if any.
+    pub fn revocations_feed_name(&self) -> Option<&str> {
+        self.revocations
+            .as_ref()
+            .and_then(|s| s.feed_name.as_deref())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Issues a single-user self-root grant chain for this node's own key at
+    /// `path` if the file does not already exist (with `0600` permissions on
+    /// Unix). Returns `Ok(true)` if a new file was written, `Ok(false)` if it
+    /// already existed or authority is off.
+    pub fn ensure_self_root(
+        &self,
+        path: &std::path::Path,
+        ttl_secs: u64,
+        now: u64,
+    ) -> anyhow::Result<bool> {
+        let Some(signer) = self.signer.as_ref() else {
+            return Ok(false);
+        };
+        if path.exists() {
+            return Ok(false);
+        }
+        let audience = signer.verifying_key().to_bytes();
+        let grant = AuthorityGate::issue_self_root(signer, audience, now, ttl_secs, rand::random())
+            .map_err(|e| anyhow::anyhow!("issuing single-user self-root grant: {e}"))?;
+        let bytes = grant
+            .encode()
+            .map_err(|e| anyhow::anyhow!("encoding single-user self-root grant: {e}"))?;
+        crate::authority_files::create_file(
+            path,
+            &crate::authority_files::chain_text(std::slice::from_ref(&bytes)),
+            true,
+        )?;
+        info!(
+            path = %path.display(),
+            ttl_secs,
+            "authority: issued single-user self-root grant chain for node key"
+        );
+        Ok(true)
+    }
+
     /// How often the daemon reloads the revocations, when there is a source.
     pub fn reload_interval(&self) -> Option<Duration> {
         self.revocations
@@ -583,22 +707,31 @@ impl AuthorityNode {
                 let source = self.revocations.as_ref().map_or_else(
                     || "none".to_string(),
                     |s| {
+                        let bounds = s.effective_bounds();
+                        let origin = match (
+                            !s.path.as_os_str().is_empty(),
+                            s.feed_name.as_deref().filter(|n| !n.is_empty()),
+                        ) {
+                            (true, Some(feed)) => format!("{} + feed {}", s.path.display(), feed),
+                            (true, None) => s.path.display().to_string(),
+                            (false, Some(feed)) => format!("feed {feed}"),
+                            (false, None) => "none".to_string(),
+                        };
                         format!(
-                            "{} (reloaded every {} s, every command refused when the last good \
-                             load is over {} s old)",
-                            s.path.display(),
-                            s.reload_secs,
-                            s.max_age_secs
+                            "{origin} (reloaded every {} s, staleness bounds read={} s / \
+                             reversible={} s / irreversible={} s)",
+                            s.reload_secs, bounds.read, bounds.reversible, bounds.irreversible
                         )
                     },
                 );
                 format!(
                     "authority mode required: every command needs a verified grant chain and \
                      invocation. Mediated: all 21 commands on the native TCP, WebSocket and QUIC \
-                     listeners. Refused: plain requests, inbound mesh application calls, \
-                     execute_binary programs that declare network, storage or search. Not \
-                     mediated: the metrics and health listener (read-only, runs no command) and \
-                     the mesh name protocol (signed records, bounded cache). Revocations: {source}"
+                     listeners and authority-governed mesh task RPCs. Refused: plain requests, \
+                     unauthenticated mesh task calls, execute_binary programs that declare \
+                     network, storage or search. Not mediated: the metrics and health listener \
+                     (read-only, runs no command) and the mesh name protocol (signed records, \
+                     bounded cache). Revocations: {source}"
                 )
             }
         }
@@ -774,13 +907,105 @@ impl AuthorityNode {
         if self.revocations.is_none() && self.mode == AuthorityMode::Audit {
             gate.refresh_revocations(context.now);
         }
-        gate.authorize(
+        gate.authorize_measured(
             &request.chain,
             &request.invocation,
             &request.command,
             crate::authority::operation_hash(&request.command_bytes),
+            request.command_bytes.len(),
             context.binding,
             context.now,
+        )
+    }
+
+    /// Authorizes a mesh task application request carrying an explicit
+    /// [`Requirement`], `op_hash`, and server-measured `(measured_cost, measured_bytes)`.
+    ///
+    /// Enforces the C3.5 identity rule (`invocation.body.invoker == caller`),
+    /// checks the full 11-step gate, charges the durable ledger, and returns an
+    /// [`Admission`] consistent with the node's mode (`off`, `audit`, `required`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_task(
+        &self,
+        caller: PublicKey,
+        chain_bytes: Option<&[Vec<u8>]>,
+        invocation_bytes: Option<&[u8]>,
+        requirement: Requirement,
+        op_hash: [u8; 32],
+        measured_cost: u64,
+        measured_bytes: u64,
+        session: [u8; 32],
+        now: u64,
+    ) -> Admission {
+        let (kind, verdict) = match (chain_bytes, invocation_bytes) {
+            (Some(chain), Some(invocation)) => {
+                let v = if needs_gate(self.mode, FrameKind::AuthRequest) {
+                    Some(self.ask_gate_custom(
+                        caller,
+                        chain,
+                        invocation,
+                        requirement,
+                        op_hash,
+                        measured_cost,
+                        measured_bytes,
+                        session,
+                        now,
+                    ))
+                } else {
+                    None
+                };
+                (FrameKind::AuthRequest, v)
+            }
+            _ => (FrameKind::Request, None),
+        };
+        let summary = verdict.as_ref().map(|result| match result {
+            Ok(_) => GateVerdict::Authorised,
+            Err(refusal) => GateVerdict::Refused(refusal.step()),
+        });
+        let plan = decide(self.mode, kind, summary);
+        self.record(plan.outcome);
+        match (plan.refuse_with, verdict) {
+            (Some((code, message)), _) => Admission::Refuse { code, message },
+            (None, Some(Ok(authorized))) if plan.receipt => {
+                Admission::Run(Some(Box::new(authorized)))
+            }
+            (None, _) => Admission::Run(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ask_gate_custom(
+        &self,
+        caller: PublicKey,
+        chain_bytes: &[Vec<u8>],
+        invocation_bytes: &[u8],
+        requirement: Requirement,
+        op_hash: [u8; 32],
+        measured_cost: u64,
+        measured_bytes: u64,
+        session: [u8; 32],
+        now: u64,
+    ) -> Result<Authorized, Refusal> {
+        let Some(gate) = self.gate.as_ref() else {
+            return Err(Refusal::from(RefusalCause::LedgerUnavailable));
+        };
+        if let Ok(invocation) = Invocation::decode(invocation_bytes) {
+            if invocation.body.invoker != caller {
+                return Err(Refusal::from(RefusalCause::IdentityMismatch));
+            }
+        }
+        if self.revocations.is_none() && self.mode == AuthorityMode::Audit {
+            gate.refresh_revocations(now);
+        }
+        gate.authorize_custom(
+            chain_bytes,
+            invocation_bytes,
+            requirement,
+            op_hash,
+            measured_cost,
+            measured_bytes,
+            session,
+            now,
         )
     }
 
@@ -863,6 +1088,14 @@ impl AuthorityNode {
         match made {
             Ok(bytes) => {
                 bump(&self.tally.receipts);
+                if let (Some(store), Ok(inv_id)) =
+                    (self.receipts.as_ref(), authorized.invocation.id())
+                {
+                    let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Err(err) = guard.record(inv_id, &bytes) {
+                        warn!("authority: failed to persist signed receipt: {err:#}");
+                    }
+                }
                 Some(bytes)
             }
             Err(message) => {
@@ -871,6 +1104,27 @@ impl AuthorityNode {
                 None
             }
         }
+    }
+
+    /// Returns up to `limit` most recent persisted signed receipts (newest first).
+    pub fn recent_receipts(&self, limit: usize) -> anyhow::Result<Vec<([u8; 32], Vec<u8>)>> {
+        let Some(store) = self.receipts.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.recent(limit)
+    }
+
+    /// Looks up a persisted signed receipt by its invocation id.
+    pub fn receipt_by_invocation(
+        &self,
+        invocation_id: &[u8; 32],
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let Some(store) = self.receipts.as_ref() else {
+            return Ok(None);
+        };
+        let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.get_by_invocation(invocation_id)
     }
 }
 
@@ -1374,6 +1628,8 @@ mod tests {
                 path: dir.to_path_buf(),
                 reload_secs: 10,
                 max_age_secs,
+                bounds: None,
+                feed_name: None,
             },
             NOW,
         )
@@ -1630,5 +1886,119 @@ mod tests {
         w.node.note_rate_limited();
         let counts = w.node.counts();
         assert_eq!((counts.malformed, counts.rate_limited), (1, 1));
+    }
+
+    #[test]
+    fn issued_receipts_persist_and_survive_reopen_and_self_root_is_created_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend: Arc<dyn StorageBackend> = Arc::new(spine_storage::InMemoryBackend::new());
+        let node_key = key(9);
+        let node = AuthorityNode::required(
+            &settings(),
+            node_key.clone(),
+            backend.clone(),
+            RevocationSettings {
+                path: dir.path().to_path_buf(),
+                reload_secs: 10,
+                max_age_secs: 60,
+                bounds: None,
+                feed_name: None,
+            },
+            NOW,
+        )
+        .unwrap();
+
+        // Single-user self-root issuance writes once and refuses to clobber.
+        let self_root_path = dir.path().join("self-root.chain");
+        assert!(node.ensure_self_root(&self_root_path, 3600, NOW).unwrap());
+        assert!(!node.ensure_self_root(&self_root_path, 3600, NOW).unwrap());
+        let chain = crate::authority_files::read_chain(&self_root_path).unwrap();
+        assert_eq!(chain.len(), 1);
+
+        // Issue a request using the auto-generated self-root grant and verify receipt persistence.
+        let command = navigate();
+        let command_bytes = spine_protocol::cbor::to_vec(&command).unwrap();
+        let req = crate::authority::classify(&command);
+        let leaf = Grant::decode(&chain[0]).unwrap();
+        let inv = Invocation::sign(
+            &node_key,
+            InvocationBody {
+                version: INVOCATION_VERSION,
+                invoker: public(&node_key),
+                leaf: leaf.id().unwrap(),
+                recipient: public(&node_key),
+                res: vec![req.resource(public(&node_key))],
+                act: req.action,
+                effect: req.effect,
+                op: crate::authority::operation_hash(&command_bytes),
+                session: BINDING,
+                nonce: [7u8; 16],
+                time: NOW,
+                exp: NOW + 30,
+                cost: 0,
+                bytes: 0,
+            },
+        )
+        .unwrap();
+        let encoded = encode_auth_request(&chain, &inv.encode().unwrap(), &command).unwrap();
+        let decoded = decode_auth_request(&encoded).unwrap();
+        let Admission::Run(Some(authorized)) = node.admit_auth(&decoded, &ctx(None)) else {
+            panic!("self-root grant should authorize Navigate");
+        };
+        let receipt_bytes = node
+            .issue_receipt(&authorized, &[0xa0], [0x33; 32], NOW)
+            .unwrap();
+        let inv_id = authorized.invocation.id().unwrap();
+        assert_eq!(
+            node.receipt_by_invocation(&inv_id).unwrap(),
+            Some(receipt_bytes.clone())
+        );
+
+        // Reopen ReceiptStore on the same backend and verify the receipt survived.
+        let reopened = ReceiptStore::open(backend).unwrap();
+        assert_eq!(
+            reopened.get_by_invocation(&inv_id).unwrap(),
+            Some(receipt_bytes)
+        );
+    }
+
+    #[test]
+    fn layer2_revocation_feed_bundle_roundtrips_through_authority_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let publisher = key(55);
+        let pub_key = public(&publisher);
+        let node_key = key(9);
+        let node = AuthorityNode::required(
+            &settings(),
+            node_key.clone(),
+            Arc::new(spine_storage::InMemoryBackend::new()),
+            RevocationSettings {
+                path: PathBuf::new(),
+                reload_secs: 10,
+                max_age_secs: 60,
+                bounds: Some(RevocationBounds {
+                    read: 300,
+                    reversible: 60,
+                    irreversible: 15,
+                }),
+                feed_name: Some("spine://did:test/revocations".to_string()),
+            },
+            NOW,
+        )
+        .unwrap();
+
+        let head = spine_authority::FeedHead::issue(&publisher, 1, NOW, &[]).unwrap();
+        let bundle = crate::authority_files::encode_revocation_feed_bundle(&head, &[]).unwrap();
+        assert_eq!(
+            node.apply_revocation_feed_bundle(pub_key, &bundle, NOW)
+                .unwrap(),
+            0
+        );
+        // Tampered publisher key fails and increments reload failures.
+        assert!(node
+            .apply_revocation_feed_bundle(public(&key(56)), &bundle, NOW)
+            .is_err());
+        assert_eq!(node.counts().revocation_reload_failures, 1);
+        let _ = dir;
     }
 }

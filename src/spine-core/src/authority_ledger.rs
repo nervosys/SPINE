@@ -138,6 +138,12 @@ pub const USAGE_NAMESPACE: &str = "spine-authority-usage-v1";
 /// Namespace of the low-water mark row.
 pub const FLOOR_NAMESPACE: &str = "spine-authority-floor-v1";
 
+/// Namespace of persisted signed authority receipts.
+pub const RECEIPT_NAMESPACE: &str = "spine-authority-receipts-v1";
+
+/// Maximum signed receipts retained in [`ReceiptStore`] (oldest evicted first).
+pub const MAX_STORED_RECEIPTS: usize = 4_096;
+
 /// The key of the low-water mark row.
 pub const FLOOR_KEY: &[u8] = b"floor";
 
@@ -757,6 +763,175 @@ pub fn reset_floor_at_path(
     );
     let backend = spine_storage::sqlite::SqliteBackend::open(records_path)?;
     Ok(reset_floor(&backend, now, skew_secs)?)
+}
+
+/// Key length of a receipt row in [`RECEIPT_NAMESPACE`]: `seq (8) || invocation_id (32)`.
+const RECEIPT_KEY_LEN: usize = 40;
+
+fn encode_receipt_key(seq: u64, invocation_id: &[u8; 32]) -> [u8; RECEIPT_KEY_LEN] {
+    let mut key = [0u8; RECEIPT_KEY_LEN];
+    key[..8].copy_from_slice(&seq.to_be_bytes());
+    key[8..].copy_from_slice(invocation_id);
+    key
+}
+
+fn decode_receipt_key(key: &[u8]) -> Option<(u64, [u8; 32])> {
+    if key.len() != RECEIPT_KEY_LEN {
+        return None;
+    }
+    let seq = u64::from_be_bytes(key[..8].try_into().ok()?);
+    let inv: [u8; 32] = key[8..].try_into().ok()?;
+    Some((seq, inv))
+}
+
+/// Bounded durable store of signed authority receipts (`RECEIPT_NAMESPACE`),
+/// retaining the most recent [`MAX_STORED_RECEIPTS`] receipts across restarts.
+pub struct ReceiptStore {
+    backend: Arc<dyn StorageBackend>,
+    capacity: usize,
+    next_seq: u64,
+    /// Ordered ring of `(seq, invocation_id)` keys currently in storage.
+    order: std::collections::VecDeque<(u64, [u8; 32])>,
+    /// Lookup from invocation id to its sequence key.
+    by_invocation: std::collections::HashMap<[u8; 32], u64>,
+}
+
+impl std::fmt::Debug for ReceiptStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReceiptStore")
+            .field("capacity", &self.capacity)
+            .field("stored", &self.order.len())
+            .field("next_seq", &self.next_seq)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReceiptStore {
+    /// Opens the receipt store backed by `backend`, scanning existing entries
+    /// so ordering and capacity bounds survive restarts.
+    pub fn open(backend: Arc<dyn StorageBackend>) -> anyhow::Result<Self> {
+        Self::open_with_capacity(backend, MAX_STORED_RECEIPTS)
+    }
+
+    /// Opens the receipt store with an explicit ring capacity (at least 1).
+    pub fn open_with_capacity(
+        backend: Arc<dyn StorageBackend>,
+        capacity: usize,
+    ) -> anyhow::Result<Self> {
+        let capacity = capacity.max(1);
+        let rows = backend.scan(RECEIPT_NAMESPACE, None)?;
+        let mut keys: Vec<(u64, [u8; 32])> = Vec::with_capacity(rows.len());
+        for (key, _) in rows {
+            if let Some(parsed) = decode_receipt_key(&key) {
+                keys.push(parsed);
+            }
+        }
+        keys.sort_unstable_by_key(|(seq, _)| *seq);
+        let next_seq = keys.last().map_or(1, |(seq, _)| seq.saturating_add(1));
+        let mut order = std::collections::VecDeque::with_capacity(keys.len().min(capacity));
+        let mut by_invocation = std::collections::HashMap::with_capacity(keys.len().min(capacity));
+        for entry in keys {
+            order.push_back(entry);
+            by_invocation.insert(entry.1, entry.0);
+        }
+        let mut store = Self {
+            backend,
+            capacity,
+            next_seq,
+            order,
+            by_invocation,
+        };
+        store.evict_overflow();
+        Ok(store)
+    }
+
+    /// Persists one canonical CBOR receipt keyed by its invocation id,
+    /// evicting the oldest receipt if the ring is full.
+    pub fn record(&mut self, invocation_id: [u8; 32], receipt_bytes: &[u8]) -> anyhow::Result<()> {
+        if let Some(old_seq) = self.by_invocation.remove(&invocation_id) {
+            let _ = self.backend.delete(
+                RECEIPT_NAMESPACE,
+                &encode_receipt_key(old_seq, &invocation_id),
+            );
+            self.order
+                .retain(|(s, id)| !(*s == old_seq && *id == invocation_id));
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let key = encode_receipt_key(seq, &invocation_id);
+        self.backend.put(RECEIPT_NAMESPACE, &key, receipt_bytes)?;
+        self.order.push_back((seq, invocation_id));
+        self.by_invocation.insert(invocation_id, seq);
+        self.evict_overflow();
+        Ok(())
+    }
+
+    fn evict_overflow(&mut self) {
+        while self.order.len() > self.capacity {
+            if let Some((old_seq, old_inv)) = self.order.pop_front() {
+                if self.by_invocation.get(&old_inv).copied() == Some(old_seq) {
+                    self.by_invocation.remove(&old_inv);
+                }
+                let _ = self
+                    .backend
+                    .delete(RECEIPT_NAMESPACE, &encode_receipt_key(old_seq, &old_inv));
+            }
+        }
+    }
+
+    /// Fetches the persisted canonical CBOR receipt for `invocation_id`, if held.
+    pub fn get_by_invocation(&self, invocation_id: &[u8; 32]) -> anyhow::Result<Option<Vec<u8>>> {
+        let Some(&seq) = self.by_invocation.get(invocation_id) else {
+            return Ok(None);
+        };
+        self.backend
+            .get(RECEIPT_NAMESPACE, &encode_receipt_key(seq, invocation_id))
+    }
+
+    /// Returns up to `limit` most recent `(invocation_id, receipt_bytes)` pairs,
+    /// newest first.
+    pub fn recent(&self, limit: usize) -> anyhow::Result<Vec<([u8; 32], Vec<u8>)>> {
+        let mut out = Vec::new();
+        for &(seq, inv) in self.order.iter().rev().take(limit) {
+            if let Some(bytes) = self
+                .backend
+                .get(RECEIPT_NAMESPACE, &encode_receipt_key(seq, &inv))?
+            {
+                out.push((inv, bytes));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Number of stored receipts.
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Whether the receipt store holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+}
+
+/// Lists up to `limit` most recent receipts stored in the SQLite database at
+/// `records_path` (`spine authority list-receipts`).
+pub fn list_receipts_at_path(
+    records_path: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<([u8; 32], Vec<u8>)>> {
+    anyhow::ensure!(
+        !records_path.is_empty(),
+        "the configuration has no namespace.records_path: receipts are not persisted without it"
+    );
+    anyhow::ensure!(
+        std::path::Path::new(records_path).is_file(),
+        "there is no ledger store at {records_path}"
+    );
+    let backend: Arc<dyn StorageBackend> =
+        Arc::new(spine_storage::sqlite::SqliteBackend::open(records_path)?);
+    let store = ReceiptStore::open(backend)?;
+    store.recent(limit)
 }
 
 /// A backend that can be told to fail, for tests.

@@ -148,8 +148,29 @@ pub struct AuthorityConfig {
     /// How old the revocation data may get before every command is refused at
     /// step 8, in seconds: at least `revocations_reload_secs`, at most
     /// [`MAX_REVOCATIONS_AGE_SECS`]. The data is as old as the last read that
-    /// succeeded.
+    /// succeeded. Used as the default bound for all three effect classes unless
+    /// overridden below.
     pub revocations_max_age_secs: u64,
+    /// Optional per-effect-class revocation staleness bound for `read`
+    /// commands, in seconds. Falls back to `revocations_max_age_secs`.
+    pub revocations_read_max_age_secs: Option<u64>,
+    /// Optional per-effect-class revocation staleness bound for `reversible`
+    /// commands, in seconds. Falls back to `revocations_max_age_secs`.
+    pub revocations_reversible_max_age_secs: Option<u64>,
+    /// Optional per-effect-class revocation staleness bound for `irreversible`
+    /// commands, in seconds. Falls back to `revocations_max_age_secs`.
+    pub revocations_irreversible_max_age_secs: Option<u64>,
+    /// Optional Layer 2 `spine://did:.../` name whose signed resource holds a
+    /// CBOR revocation feed bundle (`FeedHead` + signed revocations) signed by
+    /// the name's key. When set, the node resolves and fetches the feed through
+    /// Layer 2 on start-up and on every `revocations_reload_secs` tick.
+    pub revocations_feed_name: String,
+    /// Optional path for automatic single-user self-root grant issuance. When
+    /// set in `audit` or `required` mode and the file does not yet exist, the
+    /// daemon issues a self-root grant (`AuthorityGate::issue_self_root`) for
+    /// the node's own key and writes it with owner-only permissions (`0600` on
+    /// Unix). Empty: disabled.
+    pub self_root_path: String,
 }
 
 /// The largest `authority.revocations_reload_secs`, in seconds.
@@ -168,11 +189,30 @@ impl Default for AuthorityConfig {
             revocations_path: String::new(),
             revocations_reload_secs: 30,
             revocations_max_age_secs: 120,
+            revocations_read_max_age_secs: None,
+            revocations_reversible_max_age_secs: None,
+            revocations_irreversible_max_age_secs: None,
+            revocations_feed_name: String::new(),
+            self_root_path: String::new(),
         }
     }
 }
 
 impl AuthorityConfig {
+    /// Effective per-effect-class revocation staleness bounds for step 8.
+    pub fn revocation_bounds(&self) -> spine_authority::RevocationBounds {
+        spine_authority::RevocationBounds {
+            read: self
+                .revocations_read_max_age_secs
+                .unwrap_or(self.revocations_max_age_secs),
+            reversible: self
+                .revocations_reversible_max_age_secs
+                .unwrap_or(self.revocations_max_age_secs),
+            irreversible: self
+                .revocations_irreversible_max_age_secs
+                .unwrap_or(self.revocations_max_age_secs),
+        }
+    }
     /// The configured root keys, decoded.
     ///
     /// Fails if an entry is not exactly 64 hex characters or appears twice.
@@ -210,6 +250,36 @@ impl AuthorityConfig {
             "authority.revocations_max_age_secs must be at least revocations_reload_secs and \
              at most 86400"
         );
+        for (label, value) in [
+            (
+                "authority.revocations_read_max_age_secs",
+                self.revocations_read_max_age_secs,
+            ),
+            (
+                "authority.revocations_reversible_max_age_secs",
+                self.revocations_reversible_max_age_secs,
+            ),
+            (
+                "authority.revocations_irreversible_max_age_secs",
+                self.revocations_irreversible_max_age_secs,
+            ),
+        ] {
+            if let Some(age) = value {
+                anyhow::ensure!(
+                    age >= self.revocations_reload_secs && age <= MAX_REVOCATIONS_AGE_SECS,
+                    "{label} must be at least revocations_reload_secs and at most 86400"
+                );
+            }
+        }
+        if !self.revocations_feed_name.is_empty() {
+            let parsed = spine_name::SpineUri::parse(&self.revocations_feed_name).map_err(|e| {
+                anyhow::anyhow!("authority.revocations_feed_name is not a valid spine:// name: {e}")
+            })?;
+            anyhow::ensure!(
+                parsed.public_key().is_some(),
+                "authority.revocations_feed_name must be a self-certifying did: name"
+            );
+        }
         anyhow::ensure!(
             self.skew_secs <= spine_authority::MAX_CLOCK_SKEW_SECS,
             "authority.skew_secs must be at most 300"
@@ -248,12 +318,6 @@ impl AuthorityConfig {
              listener accepts peer session transfers, knowledge and proposals that no grant covers"
         );
         anyhow::ensure!(
-            !namespace.tasks_enabled,
-            "authority.mode = \"required\" cannot be honoured with namespace.tasks_enabled: a \
-             mesh peer on task_peers would run tools with no grant, because the mesh envelope \
-             carries none; set tasks_enabled = false"
-        );
-        anyhow::ensure!(
             !namespace.key_path.is_empty(),
             "authority.mode = \"required\" needs namespace.key_path: the node key is the root of \
              authority"
@@ -264,9 +328,10 @@ impl AuthorityConfig {
              durable, or a restart forgets every spent nonce and every charge"
         );
         anyhow::ensure!(
-            !self.revocations_path.is_empty(),
-            "authority.mode = \"required\" needs authority.revocations_path (an empty directory is \
-             fine): without a revocation source no grant could be revoked"
+            !self.revocations_path.is_empty() || !self.revocations_feed_name.is_empty(),
+            "authority.mode = \"required\" needs authority.revocations_path or \
+             authority.revocations_feed_name (an empty directory is fine): without a revocation \
+             source no grant could be revoked"
         );
         Ok(())
     }
@@ -1283,8 +1348,38 @@ seeds = ["spine://host:seed.example.org:9440/", "10.0.0.7:9440"]
         tasks.namespace.enabled = true;
         tasks.namespace.tasks_enabled = true;
         tasks.namespace.task_peers = vec!["ab".repeat(32)];
-        let error = tasks.validate().unwrap_err().to_string();
-        assert!(error.contains("tasks_enabled"), "{error}");
+        // Mesh tasks now carry authority grants and verify through the gate in `required` mode.
+        assert!(tasks.validate().is_ok());
+
+        // A Layer 2 revocation feed name satisfies the revocation source check in `required` mode.
+        let mut feed_only = required_config();
+        feed_only.authority.revocations_path = String::new();
+        let feed_key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32])
+            .verifying_key()
+            .to_bytes();
+        feed_only.authority.revocations_feed_name = spine_name::SpineUri::did(feed_key)
+            .with_path("/revocations")
+            .to_string();
+        assert!(feed_only.validate().is_ok());
+
+        // Per-effect-class staleness bounds are validated and reflected by `revocation_bounds()`.
+        let mut per_class = required_config();
+        per_class.authority.revocations_reload_secs = 10;
+        per_class.authority.revocations_max_age_secs = 120;
+        per_class.authority.revocations_read_max_age_secs = Some(300);
+        per_class.authority.revocations_reversible_max_age_secs = Some(60);
+        per_class.authority.revocations_irreversible_max_age_secs = Some(15);
+        assert!(per_class.validate().is_ok());
+        assert_eq!(
+            per_class.authority.revocation_bounds(),
+            spine_authority::RevocationBounds {
+                read: 300,
+                reversible: 60,
+                irreversible: 15,
+            }
+        );
+        per_class.authority.revocations_irreversible_max_age_secs = Some(5);
+        assert!(per_class.validate().is_err());
 
         let mut volatile = required_config();
         volatile.namespace.records_path = String::new();
