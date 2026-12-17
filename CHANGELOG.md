@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-17
+
+### Upgrade Notes (`2.0.x -> 3.0.0`)
+
+- **Breaking mesh session handshake (`spine-mesh-hs-v1` -> `spine-mesh-noise-v2\0`).** Nodes on `3.0.0` speak the 3-message Noise XX-style hybrid X25519 + ML-KEM-768 + Ed25519 handshake and reject legacy `2.0.x` `spine-mesh-hs-v1` peers cleanly with `WrongProtocol`. Upgrade all mesh nodes together; mixed `2.0.x` / `3.0.0` mesh peers do not interoperate.
+- **Breaking native wire (`spine-wire v1`).** Native clients and daemons speak deterministic CBOR `spine-wire v1` (`docs/spec/00-wire.md`); pre-v1 `SP`-framed clients are no longer accepted.
+- **Automatic SQLite storage migration (`v0 -> v2`).** Existing `2.0.x` unversioned SQLite databases (`namespace.records_path`) migrate forward idempotently to `CURRENT_SCHEMA_VERSION = 2` (`spine-meta-v1/schema_version`) on startup while preserving all names, succession logs, resources, authority ledger rows, and tasks. Downgrading a `v2` database to an older binary is refused; export an encrypted backup (`spine_core::backup::export_encrypted_backup`) before upgrading.
+- **Default authority posture.** `[authority] mode = "off"` remains the default until independent external cryptographic review (`HANDSHAKE-REVIEW.md`, `docs/CRYPTO_REVIEW_PACKET.md`) completes. Opt in to `audit` or `required` only after preparing the node key and revocation source.
+- **Crate versioning.** All 20 root workspace crates and 14 `research/` crates advance from `2.0.2` to `3.0.0`; `research/spine-embedded` remains at `0.2.0` (`no_std` embedded preview).
+- **Provisional protocol decisions.** Provisional decisions `P1`–`P88` in `docs/spec/00-wire.md` through `docs/spec/07-execution.md` remain explicitly marked provisional and reversible prior to final specification freeze and external cryptographic review.
+
 ### Security
 
 - **Workspace `unsafe` & `spine-ffi` soundness audit and remediation (`spine-ffi`, `spine-stream`, `spine-transport`, `docs/UNSAFE_AUDIT.md`).** Eliminated 8 `unsafe` blocks across `src/` and fixed 4 real soundness/UB issues: removed fabricated `&'static str` lifetime in `spine-ffi::to_str` and added `std::panic::catch_unwind` guards around all 13 `extern "C"` FFI entry points; replaced `unsafe` raw-pointer casts in `spine-stream::latent` with safe little-endian `f32` encoding and checked multiplication; replaced aliasing UB / unsound `Sync` in `spine-transport::buffer::RingBuffer` with `parking_lot::Mutex`; and replaced raw-pointer use-after-free + missing `remote_off` offset in `spine-transport::rdma::LocalShmRdma` with `Weak<ShmRegBuffer>` liveness checks and safe slice copies. Full inventory recorded in `docs/UNSAFE_AUDIT.md` (noting `cargo +nightly miri` was not installed locally).
