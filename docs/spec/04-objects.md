@@ -1,6 +1,6 @@
-# Layer 4: Objects (resources, content, provenance)
+# Layer 4: Objects (normative specification)
 
-Status: description of the code as built on branch `completion/agent-web`. It is not a design. Where the code does not determine a behaviour the text says "Undetermined" and names the file inspected. Every behavioural statement carries a `path:line` reference relative to the repository root. The target direction is in `docs/FIRST_PRINCIPLES.md` (layer 4, line 42); the gaps against it are collected in the final section.
+Status (updated 2026-12-16): normative specification for SPINE Layer 4 on branch `completion/agent-web`, checked by the independent Python reference (`scripts/objects_v1.py`) and conformance test vectors (`docs/spec/04-objects.vectors.json`, verified in `src/spine-protocol/tests/object_vectors.rs` and `src/spine-agent/src/provenance.rs`). All Stage 3 fixes (content-type-bound resource ids, raw-byte `spine-resources-v3` storage, per-publisher fair-share quotas, wire-authenticated deletion, record size bounds) are incorporated. Section 7 tracks remaining gaps against `docs/FIRST_PRINCIPLES.md`.
 
 Note (2026-11-21): the resource store changed: raw-byte blobs in `spine-resources-v3` with accounting rows, one verification per blob per process, per-publisher fair-share eviction, owner-checked delete (section 4.4). Passages below that describe JSON blobs or per-chunk hashing are superseded by it.
 
@@ -82,6 +82,32 @@ RESOURCE_ID_DOMAIN = "spine/resource-id/v1" followed by one zero byte (21 bytes)
 `content_type` is the UTF-8 (ASCII) bytes of the string. Length prefixes make the encoding unambiguous, so moving a byte across the type/data boundary changes the id. The domain constant keeps a resource id from colliding with the plain `content_hash` of the same bytes. Content types are exact-match canonical, not normalised: 1 to 256 bytes of printable ASCII (0x20 to 0x7e), no uppercase letters, no leading or trailing space; anything else is `NameError::InvalidContentType`. A type or bytes that differ from what the id commits to is `NameError::ResourceIdMismatch`. The plain `content_hash` (SHA-256 of bytes) remains for `blob:` names and the `spine.content/hash` tool only; it is not a resource id.
 
 Verification (`record.rs:269-282`) uses the public key inside the `did:` name; there is no other trust anchor. The signing key must match the name (`record.rs:254-265`).
+
+### 2.7 Chunk hashes and Layer-4 conformance vectors (2026-12-16)
+
+Each chunk of a resource has a canonical domain-separated digest (`spine_protocol::resource::chunk_hash`):
+
+```
+chunk_hash = SHA-256( CHUNK_HASH_DOMAIN
+                   || resource_id (32 bytes)
+                   || u64_be(offset)
+                   || u32_be(len(data))
+                   || data )
+CHUNK_HASH_DOMAIN = "spine/chunk-hash/v1" followed by one zero byte (20 bytes)
+```
+
+An ordered chunk sequence has a canonical manifest digest (`spine_protocol::resource::chunk_manifest_hash`):
+
+```
+manifest_hash = SHA-256( CHUNK_MANIFEST_DOMAIN
+                      || resource_id (32 bytes)
+                      || u64_be(total_bytes)
+                      || u32_be(len(chunk_hashes))
+                      || chunk_hash_0 || ... || chunk_hash_{n-1} )
+CHUNK_MANIFEST_DOMAIN = "spine/chunk-manifest/v1" followed by one zero byte (24 bytes)
+```
+
+Independent conformance vectors for resource ids, invalid content types, `blob:` URIs, chunk hashes, chunk manifests, deterministic CBOR `ResourceChunk` encodings and token estimates live in `docs/spec/04-objects.vectors.json` (generated and verified by `scripts/objects_v1.py`, checked in Rust by `src/spine-protocol/tests/object_vectors.rs` and `src/spine-agent/src/provenance.rs`).
 
 ### 2.4 Validator and freshness
 
@@ -318,7 +344,7 @@ Observed consequences of the code, for a reader relying on the output:
 
 - `script` and `style` elements are not special-cased, so their text appears as `Text` inside a `Container { tag: "script" }` or `"style"` (`lib.rs:279-294`). Whether the `scraper` crate excludes such text from `Node::Text` was not checked.
 
-> Still undetermined (2026-12-08): the `scraper` 0.18 source is not in the checkout or the local cargo registry, and `parse_node` has no branch for `script` or `style`, so it passes on whatever child nodes `scraper` builds. A test in `spine-parser` that parses `<div><script>x</script><style>y</style></div>` and prints the result would establish it; no existing test in `spine-parser/src` mentions either element.
+> Resolved (2026-12-16): `scraper` 0.18 DOES produce `Node::Text` children inside `<script>` and `<style>` elements. `parse_node` (`src/spine-parser/src/lib.rs`) now drops `"script"` and `"style"` elements so executable JavaScript and CSS never leak into `UnifiedRepresentation` text (provisional hardening). Test: `scraper_yields_script_and_style_text_and_parser_drops_them`.
 
 - Nothing distinguishes hidden content (for example elements hidden by attributes or CSS) from visible content. The parser reads no `style`, `hidden` or `aria` attributes.
 - There is no depth limit in `parse_node`; recursion depth follows document nesting. Bounds on input size come only from the callers (1 MiB for the tool, `tools.rs:26`; 2 MiB default fetch, `docs/NATIVE_OPERATIONS.md`).
@@ -471,8 +497,8 @@ Further defects and unsafe properties found while reading (not in the requested 
 > 1. Resolved: no code resolves a `blob:` name; see the note under section 2.2 (`src/spine-name/src/resolver.rs` `LocalResolver::resolve`).
 > 2. Resolved: yes, a size check applies; see the note under section 2.5 (`src/spine-name/src/record.rs` `NameRecord::validate_size`, called from `src/spine-mesh/src/naming.rs` `NameService::accept_announcement_with_log`).
 > 3. Resolved: the record and its succession log only; see the note under section 3.1 (`src/spine-mesh/src/naming_mesh.rs` `MeshNameResolver::replicate`).
-> 4. Still undetermined: see the note under section 6.2; a parser test on `<script>` and `<style>` would establish it.
+> 4. Resolved (2026-12-16): see the note under section 6.2; `scraper` 0.18 yields `Node::Text` inside `<script>` and `<style>`, and `parse_node` drops both elements (`scraper_yields_script_and_style_text_and_parser_drops_them`).
 > 5. Resolved: `ResourceChunk.data` is a CBOR byte string (`#[serde(with = "crate::wirefmt::bytes")]`), not an array of integers, so a 64 KiB chunk's reply body is its bytes plus an envelope of under 160 bytes, as the test `a_chunk_costs_its_bytes_plus_an_envelope` asserts on `response_ok_body` (the 11-byte frame header and any compression are not included). The paragraph under section 3.2 that says `data` crosses as a JSON array of integers is stale. (`src/spine-protocol/src/resource.rs` `ResourceChunk`.)
 > 6. Resolved: `session_store.rs` holds the persistence helpers for `spine-core`'s session snapshot. `write` serialises JSON through a `BoundedWriter` that fails past `MAX_SNAPSHOT_BYTES` (64 MiB) into a temporary file in the same directory, syncs it, atomically renames it over the target and, on Unix, syncs the directory; `read` refuses a file over a caller-given limit, checked by metadata and again on a `take(limit + 1)` read; `valid_id` accepts 1 to 128 ASCII alphanumerics, `-` and `_`; `restored_age` returns the age of a detached session or `None` when it is at or past the retention period (a zero or future timestamp counts as age 0); `MAX_LEGACY_BYTES` (16 MiB) bounds each pre-manifest file. The daemon writes one manifest, `spine-sessions-v1.json`, and reads it at start, migrating older per-session files in the `sessions` and `knowledge` directories once. Tests: `restore_handles_legacy_future_and_expired_timestamps`, `replacement_is_authoritative_and_failed_write_preserves_previous_snapshot`, `ids_and_streaming_byte_limits_are_bounded`. (`src/spine-core/src/session_store.rs`; `src/spine-core/src/main.rs` `AppState::save_sessions`, `AppState::load_sessions`.)
 
-Status 2026-12-08: 6 entries; 5 resolved, 0 are decisions, 1 still undetermined.
+Status 2026-12-16: 6 entries; 6 resolved, 0 decisions, 0 undetermined.
