@@ -54,7 +54,7 @@
 //! malformed stamp is ignored like any other metadata. A record that advertises
 //! no capability is never asked for a stamp at any requirement.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -494,6 +494,9 @@ enum Prepared {
 /// later `check` is answered from the cache.
 pub struct AdmissionPolicy {
     required_bits: u8,
+    /// Optional publisher keys exempted from proof-of-work admission by an
+    /// explicit trusted-voucher set (empty by default).
+    voucher_exemptions: HashSet<[u8; 32]>,
     cache: Mutex<VerifyCache>,
     free_permits: Mutex<usize>,
     permit_freed: Condvar,
@@ -533,11 +536,24 @@ impl AdmissionPolicy {
         }
         Ok(Self {
             required_bits,
+            voucher_exemptions: HashSet::new(),
             cache: Mutex::new(VerifyCache::default()),
             free_permits: Mutex::new(VERIFY_PERMITS),
             permit_freed: Condvar::new(),
             counters: Counters::default(),
         })
+    }
+
+    /// Exempt publishers holding any of `keys` (explicit trusted vouchers) from
+    /// proof-of-work admission stamps.
+    pub fn with_voucher_exemptions(mut self, keys: HashSet<[u8; 32]>) -> Self {
+        self.voucher_exemptions = keys;
+        self
+    }
+
+    /// True if `key` is explicitly exempted by a trusted voucher.
+    pub fn is_voucher_exempt(&self, key: &[u8; 32]) -> bool {
+        self.voucher_exemptions.contains(key)
     }
 
     /// The configured difficulty, in leading zero bits.
@@ -590,6 +606,11 @@ impl AdmissionPolicy {
     fn prepare(&self, record: &NameRecord, now_secs: u64) -> Result<Prepared, AdmissionError> {
         if self.required_bits == 0 || record.capabilities.is_empty() {
             return Ok(Prepared::NotRequired);
+        }
+        if let Some(key) = record.name.public_key() {
+            if self.voucher_exemptions.contains(key) {
+                return Ok(Prepared::NotRequired);
+            }
         }
         let stamp = AdmissionStamp::from_record(record)?.ok_or(AdmissionError::Missing)?;
         let key = *record.name.public_key().ok_or(AdmissionError::NoKey)?;
@@ -990,5 +1011,23 @@ mod tests {
 
     fn stamp_text(epoch: u64, nonce: u64) -> String {
         AdmissionStamp { epoch, nonce }.to_string()
+    }
+
+    #[test]
+    fn voucher_exemption_admits_exempt_key_without_stamp_but_requires_stamp_for_others() {
+        let now = now_in(EPOCH);
+        let exempt_rec = record_for(1, &["web.search"]);
+        let other_rec = record_for(2, &["web.search"]);
+        let exempt_key = *exempt_rec.name.public_key().unwrap();
+
+        let mut exempt = HashSet::new();
+        exempt.insert(exempt_key);
+        let policy = AdmissionPolicy::new(8)
+            .unwrap()
+            .with_voucher_exemptions(exempt);
+
+        assert!(policy.is_voucher_exempt(&exempt_key));
+        assert_eq!(policy.check(&exempt_rec, now), Ok(()));
+        assert_eq!(policy.check(&other_rec, now), Err(AdmissionError::Missing));
     }
 }

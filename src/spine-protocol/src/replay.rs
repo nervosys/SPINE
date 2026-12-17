@@ -364,6 +364,41 @@ impl ReplayVerifier {
             avg_latency: self.trace.avg_latency(),
         }
     }
+
+    /// Verify that `replay` reproduces the exact sequence of directions and
+    /// canonical CBOR-encoded messages of this trace, ignoring wall-clock
+    /// timestamps and execution durations (`docs/spec/07-execution.md`).
+    pub fn verify_deterministic_execution(&self, replay: &TraceLog) -> Result<(), String> {
+        if self.trace.entries.len() != replay.entries.len() {
+            return Err(format!(
+                "trace length mismatch: baseline has {} entries, replay has {}",
+                self.trace.entries.len(),
+                replay.entries.len()
+            ));
+        }
+        for (idx, (expected, actual)) in self
+            .trace
+            .entries
+            .iter()
+            .zip(replay.entries.iter())
+            .enumerate()
+        {
+            if expected.direction != actual.direction {
+                return Err(format!(
+                    "entry {idx} direction mismatch: expected {:?}, got {:?}",
+                    expected.direction, actual.direction
+                ));
+            }
+            let exp_bytes = crate::cbor::to_vec(&expected.message)
+                .map_err(|e| format!("entry {idx} baseline encode failed: {e}"))?;
+            let act_bytes = crate::cbor::to_vec(&actual.message)
+                .map_err(|e| format!("entry {idx} replay encode failed: {e}"))?;
+            if exp_bytes != act_bytes {
+                return Err(format!("entry {idx} canonical CBOR message bytes diverged"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Result of a single verification step
@@ -497,5 +532,24 @@ mod tests {
 
         // Cleanup
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn verify_deterministic_execution_detects_bit_identical_and_divergent_replays() {
+        let mut a = TraceLog::with_session("run-a");
+        a.record_send(&make_ping(10), Duration::from_micros(5));
+        a.record_recv(&make_ping(11), Duration::from_micros(99));
+
+        let mut b = TraceLog::with_session("run-b");
+        b.record_send(&make_ping(10), Duration::from_micros(420));
+        b.record_recv(&make_ping(11), Duration::from_micros(1));
+
+        let verifier = ReplayVerifier::new(a);
+        assert!(verifier.verify_deterministic_execution(&b).is_ok());
+
+        let mut divergent = TraceLog::with_session("run-c");
+        divergent.record_send(&make_ping(10), Duration::from_micros(1));
+        divergent.record_recv(&make_ping(12), Duration::from_micros(1));
+        assert!(verifier.verify_deterministic_execution(&divergent).is_err());
     }
 }

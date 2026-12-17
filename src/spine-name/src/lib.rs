@@ -86,8 +86,10 @@ pub use admission::{
     AdmissionStamp, ADMISSION_META_KEY, MAX_DIFFICULTY_BITS,
 };
 pub use attestation::{
-    AttestationError, LabelAttestation, LABEL_ATTESTATION_DOMAIN, LABEL_ATTESTATION_VERSION,
-    MAX_ATTESTATION_TTL_SECS, MAX_LABEL_BYTES, MAX_NOTE_BYTES,
+    AttestationError, LabelAttestation, ProviderAttestation, LABEL_ATTESTATION_DOMAIN,
+    LABEL_ATTESTATION_VERSION, MAX_ATTESTATION_SCORE, MAX_ATTESTATION_TTL_SECS, MAX_LABEL_BYTES,
+    MAX_NOTE_BYTES, MIN_ATTESTATION_SCORE, PROVIDER_ATTESTATION_DOMAIN,
+    PROVIDER_ATTESTATION_VERSION,
 };
 pub use cache::{CacheLookup, CacheStats, ResolverCache};
 pub use frontier::{CrawlBudget, CrawlFrontier, Skipped, Visit};

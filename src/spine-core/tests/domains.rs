@@ -88,6 +88,10 @@ fn domains() -> Vec<(&'static str, &'static [u8])> {
             "LABEL_ATTESTATION_DOMAIN",
             spine_name::LABEL_ATTESTATION_DOMAIN,
         ),
+        (
+            "PROVIDER_ATTESTATION_DOMAIN",
+            spine_name::PROVIDER_ATTESTATION_DOMAIN,
+        ),
         // spine-mesh
         ("AGENT_ID_DOMAIN", spine_mesh::AGENT_ID_DOMAIN),
         ("ENVELOPE_SIG_DOMAIN", spine_mesh::mesh::ENVELOPE_SIG_DOMAIN),

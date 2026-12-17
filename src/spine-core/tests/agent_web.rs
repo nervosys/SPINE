@@ -746,7 +746,7 @@ async fn signed_mesh_tasks_dependencies_knowledge_restart_and_authorization() {
             .await
             .unwrap();
         assert_eq!(metadata["version"], 1);
-        assert_eq!(metadata["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(metadata["tools"].as_array().unwrap().len(), 3);
         let first = TaskSpec {
             id: uuid::Uuid::new_v4(),
             tool: "spine.content/hash".into(),

@@ -1,11 +1,23 @@
 //! Portable, read-only native tools with bounded idempotency replay, dry-run
 //! preview mode, and effect-class gating (`docs/spec/05-interaction.md`).
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 use spine_protocol::body::{ERR_INVALID_ARGS, ERR_PARSE_ERROR, ERR_UNSUPPORTED_TOOL};
-use spine_protocol::{Capability, EffectClass, ToolCall, ToolOutcome};
+use spine_protocol::{Capability, EffectClass, SpineBinary, ToolCall, ToolOutcome};
+use spine_wasm::WasmRuntime;
+
+/// Process-wide lazily initialized [`WasmRuntime`] fallback used when
+/// [`invoke`] runs `"spine.wasm/execute"` outside the daemon's shared runtime
+/// (e.g., from background `TaskService` workers).
+fn default_wasm_runtime() -> Result<&'static WasmRuntime, &'static str> {
+    static RUNTIME: OnceLock<Result<WasmRuntime, String>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| WasmRuntime::new().map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|_| "WASM runtime failed to initialize")
+}
 
 /// Maximum idempotency keys retained in memory by [`ToolIdempotencyCache`].
 pub const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
@@ -14,7 +26,7 @@ pub const MAX_IDEMPOTENCY_ENTRIES: usize = 1024;
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 128;
 
 pub fn capabilities() -> Vec<Capability> {
-    [
+    let mut caps: Vec<Capability> = [
         (
             "spine.html/parse",
             "Extract the structured semantic representation of supplied HTML",
@@ -42,7 +54,33 @@ pub fn capabilities() -> Vec<Capability> {
         idempotent: Some(true),
         estimated_cost: Some(1),
     })
-    .collect()
+    .collect();
+
+    caps.push(Capability {
+        uri: "spine.wasm/execute".into(),
+        description: "Execute a compiled SpineBinary inside the fuel-, memory-, and capability-confined WASM sandbox".into(),
+        embedding: None,
+        input_schema: serde_json::json!({
+            "type": "object",
+            "required": ["binary"],
+            "properties": {
+                "binary": { "type": "object" },
+                "allowed_capabilities": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "deterministic": { "type": "boolean" }
+            },
+            "x-spine-version": 1,
+            "x-spine-permission": "tool.execute"
+        }),
+        output_schema: serde_json::json!({ "type": "object" }),
+        effect: Some(EffectClass::Read),
+        idempotent: Some(true),
+        estimated_cost: Some(5),
+    });
+
+    caps
 }
 
 /// Gate a tool invocation issued by model output (`docs/spec/05-interaction.md`).
@@ -182,23 +220,102 @@ fn args_hash(args: &serde_json::Value, dry_run: bool) -> [u8; 32] {
 }
 
 pub fn invoke(call: ToolCall) -> ToolOutcome {
+    invoke_inner(call, None)
+}
+
+/// Like [`invoke`], reusing the caller's shared [`WasmRuntime`] for
+/// `"spine.wasm/execute"`.
+pub fn invoke_with_wasm(call: ToolCall, wasm: &WasmRuntime) -> ToolOutcome {
+    invoke_inner(call, Some(wasm))
+}
+
+fn invoke_inner(call: ToolCall, wasm: Option<&WasmRuntime>) -> ToolOutcome {
     let dry_run = call.is_dry_run();
-    let result = (|| -> Result<serde_json::Value, (&str, &str)> {
+    let result = (|| -> Result<serde_json::Value, (&str, String)> {
         // The name decides first: an unknown tool is unsupported whatever its
         // arguments look like.
         if !matches!(
             call.name.as_str(),
-            "spine.content/hash" | "spine.html/parse"
+            "spine.content/hash" | "spine.html/parse" | "spine.wasm/execute"
         ) {
-            return Err((ERR_UNSUPPORTED_TOOL, "tool is not available on this origin"));
+            return Err((
+                ERR_UNSUPPORTED_TOOL,
+                "tool is not available on this origin".into(),
+            ));
         }
+
+        if call.name == "spine.wasm/execute" {
+            let binary_val = call.args.get("binary").cloned().ok_or((
+                ERR_INVALID_ARGS,
+                "binary must be a SpineBinary object".into(),
+            ))?;
+            let binary: SpineBinary = serde_json::from_value(binary_val)
+                .map_err(|e| (ERR_INVALID_ARGS, format!("invalid SpineBinary: {e}")))?;
+            let allowed_capabilities: Vec<String> = match call.args.get("allowed_capabilities") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(v) => serde_json::from_value(v.clone()).map_err(|_| {
+                    (
+                        ERR_INVALID_ARGS,
+                        "allowed_capabilities must be an array of strings".into(),
+                    )
+                })?,
+            };
+            let deterministic = call
+                .args
+                .get("deterministic")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            for cap in &binary.capabilities {
+                if !allowed_capabilities.contains(cap) {
+                    return Err((
+                        spine_protocol::body::ERR_CAPABILITY_DENIED,
+                        format!("capability confinement denied: `{cap}` is not granted"),
+                    ));
+                }
+            }
+            if dry_run {
+                return Ok(serde_json::json!({
+                    "dry_run": true,
+                    "tool": "spine.wasm/execute",
+                    "effect": "read",
+                    "idempotent": true,
+                    "estimated_cost": 5,
+                    "instruction_count": binary.instructions.len(),
+                    "allowed_capabilities": allowed_capabilities,
+                    "deterministic": deterministic,
+                }));
+            }
+            let rt = match wasm {
+                Some(rt) => rt,
+                None => default_wasm_runtime()
+                    .map_err(|m| (spine_protocol::body::ERR_INTERNAL, m.to_string()))?,
+            };
+            let exec = rt
+                .execute_confined(&binary, &allowed_capabilities, deterministic)
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    let code = if msg.contains("capability confinement denied") {
+                        spine_protocol::body::ERR_CAPABILITY_DENIED
+                    } else {
+                        spine_protocol::body::ERR_EXECUTION_FAILED
+                    };
+                    (code, msg)
+                })?;
+            return serde_json::to_value(exec).map_err(|_| {
+                (
+                    spine_protocol::body::ERR_INTERNAL,
+                    "result encoding failed".into(),
+                )
+            });
+        }
+
         let text = call
             .args
             .get("text")
             .and_then(serde_json::Value::as_str)
-            .ok_or((ERR_INVALID_ARGS, "text must be a string"))?;
+            .ok_or((ERR_INVALID_ARGS, "text must be a string".into()))?;
         if text.len() > 1024 * 1024 {
-            return Err((ERR_INVALID_ARGS, "tool text exceeds 1 MiB"));
+            return Err((ERR_INVALID_ARGS, "tool text exceeds 1 MiB".into()));
         }
         if dry_run {
             return Ok(serde_json::json!({
@@ -218,18 +335,25 @@ pub fn invoke(call: ToolCall) -> ToolOutcome {
             }
             "spine.html/parse" => {
                 let parsed = spine_parser::parse_html(text)
-                    .map_err(|_| (ERR_PARSE_ERROR, "HTML parsing failed"))?;
-                serde_json::to_value(parsed)
-                    .map_err(|_| (spine_protocol::body::ERR_INTERNAL, "result encoding failed"))
+                    .map_err(|_| (ERR_PARSE_ERROR, "HTML parsing failed".into()))?;
+                serde_json::to_value(parsed).map_err(|_| {
+                    (
+                        spine_protocol::body::ERR_INTERNAL,
+                        "result encoding failed".into(),
+                    )
+                })
             }
-            _ => Err((ERR_UNSUPPORTED_TOOL, "tool is not available on this origin")),
+            _ => Err((
+                ERR_UNSUPPORTED_TOOL,
+                "tool is not available on this origin".into(),
+            )),
         }
     })();
     match result {
         Ok(content) => ToolOutcome::Ok { content },
         Err((code, message)) => ToolOutcome::Err {
             code: code.into(),
-            message: message.into(),
+            message,
             details: None,
         },
     }
@@ -350,5 +474,87 @@ mod tests {
 
         // Unknown / undeclared capability is refused without explicit authority.
         assert!(gate_model_tool_call(&mut_call, None, false).is_err());
+    }
+
+    #[test]
+    fn wasm_execute_tool_confines_capabilities_and_replays_bit_identically() {
+        use spine_protocol::replay::{ReplayVerifier, TraceLog};
+        use spine_protocol::{BrowserCommand, Instruction, Message};
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        let pure_binary = SpineBinary {
+            instructions: vec![
+                Instruction::DefineElement {
+                    id: 1,
+                    tag: "article".into(),
+                },
+                Instruction::Push(serde_json::json!(42)),
+                Instruction::Return,
+            ],
+            data: Vec::new(),
+            render_start: 0,
+            exported_functions: BTreeMap::new(),
+            capabilities: Vec::new(),
+        };
+
+        let call = ToolCall::new(
+            "spine.wasm/execute",
+            serde_json::json!({
+                "binary": pure_binary,
+                "allowed_capabilities": [],
+                "deterministic": true,
+            }),
+        );
+
+        let rt = WasmRuntime::new().unwrap();
+        let run1 = invoke_with_wasm(call.clone(), &rt);
+        let run2 = invoke_with_wasm(call.clone(), &rt);
+        assert_eq!(run1, run2);
+        let ToolOutcome::Ok { ref content } = run1 else {
+            panic!("wasm execute failed: {run1:?}");
+        };
+        assert_eq!(content["value"], 42);
+        assert_eq!(content["stats"]["compile_time_us"], 0);
+        assert_eq!(content["stats"]["execution_time_us"], 0);
+
+        // Verify bit-identical trace replay via spine-protocol ReplayVerifier.
+        let mut trace1 = TraceLog::with_session("wasm-run-1");
+        trace1.record_send(
+            &Message::Command(BrowserCommand::ToolCall(call.clone())),
+            Duration::from_micros(10),
+        );
+        trace1.record_recv(
+            &Message::Reply(run1.into_reply()),
+            Duration::from_micros(500),
+        );
+
+        let mut trace2 = TraceLog::with_session("wasm-run-2");
+        trace2.record_send(
+            &Message::Command(BrowserCommand::ToolCall(call)),
+            Duration::from_micros(99),
+        );
+        trace2.record_recv(&Message::Reply(run2.into_reply()), Duration::from_micros(5));
+        ReplayVerifier::new(trace1)
+            .verify_deterministic_execution(&trace2)
+            .expect("deterministic wasm execution must replay bit-identically");
+
+        // Capability confinement rejects undeclared capabilities before running.
+        let mut privileged = pure_binary;
+        privileged.capabilities.push("network".into());
+        let denied = invoke_with_wasm(
+            ToolCall::new(
+                "spine.wasm/execute",
+                serde_json::json!({
+                    "binary": privileged,
+                    "allowed_capabilities": [],
+                }),
+            ),
+            &rt,
+        );
+        assert!(matches!(
+            denied,
+            ToolOutcome::Err { ref code, .. } if code == spine_protocol::body::ERR_CAPABILITY_DENIED
+        ));
     }
 }

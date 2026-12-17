@@ -585,7 +585,14 @@ async fn admit_publication(
     }
     spine_mesh::naming_mesh::warm_admission(policy, record, now)
         .await
-        .map_err(|e| fail(ERR_RECORD_REJECTED, format!("record rejected: {e}")))
+        .map_err(|e| {
+            fail(ERR_RECORD_REJECTED, format!("record rejected: {e}")).with_details(
+                serde_json::json!({
+                    "required_bits": policy.required_bits(),
+                    "reason": e.reason(),
+                }),
+            )
+        })
 }
 
 /// Resolve one name, honouring a caller-supplied content-hash validator.
@@ -1148,9 +1155,25 @@ async fn handle_command(
                     if let Some(n) = limit {
                         providers.truncate(n);
                     }
+                    // Carry succession logs for rotated providers so clients
+                    // (`find_providers_ranked`) verify and retain them instead
+                    // of dropping records with a `spine.succession` claim.
+                    let mut logs = serde_json::Map::new();
+                    for rec in &providers {
+                        if let Some(key) = rec.name.public_key() {
+                            if let Some(log) = state.names.succession_log(key) {
+                                if !log.entries.is_empty() {
+                                    if let Ok(val) = serde_json::to_value(log) {
+                                        logs.insert(rec.name.to_string(), val);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Ok(Output::Json(serde_json::json!({
                         "capability": capability,
                         "providers": serde_json::to_value(&providers).unwrap_or_default(),
+                        "logs": serde_json::Value::Object(logs),
                         "count": providers.len(),
                     })))
                 }
@@ -3699,9 +3722,10 @@ async fn answer_job(
         }
         BrowserCommand::ToolCall(call) => {
             let outcome = if state.check_rate_limit(&tool_rate.id) {
+                let wasm = Arc::clone(&state.wasm_runtime);
                 state
                     .tool_idempotency
-                    .invoke(call, spine_core::tools::invoke)
+                    .invoke(call, |c| spine_core::tools::invoke_with_wasm(c, &wasm))
             } else {
                 // Not run: no receipt for it.
                 authorized.take();

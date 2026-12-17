@@ -51,6 +51,18 @@ pub struct WasmExecutionResult {
     pub value: serde_json::Value,
 }
 
+impl WasmExecutionResult {
+    /// Return a copy with non-deterministic wall-clock timings (`compile_time_us`
+    /// and `execution_time_us`) zeroed so identical inputs produce bit-identical
+    /// canonical encodings for deterministic replay verification (`docs/spec/07-execution.md`).
+    pub fn deterministic_copy(&self) -> Self {
+        let mut copy = self.clone();
+        copy.stats.compile_time_us = 0;
+        copy.stats.execution_time_us = 0;
+        copy
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WasmAction {
     Navigate(String),
@@ -2130,6 +2142,47 @@ impl WasmRuntime {
         let wat = HlbToWatCompiler::compile_launching(binary, Some(entry))?;
         let wasm_bytes = wat::parse_str(&wat).context("Failed to parse WAT")?;
         self.run_wasm(&wasm_bytes, compile_start, Some(payload))
+    }
+
+    /// Execute `binary` under strict capability confinement and optional
+    /// deterministic output mode (`docs/spec/07-execution.md`, Stage 10).
+    ///
+    /// Before compiling, every capability declared in `binary.capabilities` must
+    /// be listed in `allowed_capabilities`. After execution, every requested
+    /// [`WasmAction`] is likewise checked against `allowed_capabilities` so no
+    /// undeclared side effect can escape. When `deterministic` is true, wall-clock
+    /// timings in [`WasmStats`] are zeroed so replays are bit-identical.
+    pub fn execute_confined(
+        &self,
+        binary: &SpineBinary,
+        allowed_capabilities: &[String],
+        deterministic: bool,
+    ) -> Result<WasmExecutionResult> {
+        let allowed: HashSet<&str> = allowed_capabilities.iter().map(String::as_str).collect();
+        for cap in &binary.capabilities {
+            if !allowed.contains(cap.as_str()) {
+                anyhow::bail!("capability confinement denied: `{cap}` is not granted");
+            }
+        }
+        let result = self.execute(binary)?;
+        for action in &result.actions {
+            let needed = match action {
+                WasmAction::Navigate(_) => "network",
+                WasmAction::Search(_) => "search",
+                WasmAction::StoreKnowledge { .. } | WasmAction::QueryKnowledge { .. } => "storage",
+                WasmAction::Reason(_) => "reason",
+            };
+            if !allowed.contains(needed) {
+                anyhow::bail!(
+                    "capability confinement denied: action requires ungranted capability `{needed}`"
+                );
+            }
+        }
+        if deterministic {
+            Ok(result.deterministic_copy())
+        } else {
+            Ok(result)
+        }
     }
 
     /// Everything after the WAT is parsed: compile the module, set up the

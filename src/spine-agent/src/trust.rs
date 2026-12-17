@@ -3,11 +3,11 @@
 //! The node orders (and may truncate) provider lists by a value the provider
 //! chooses: its endpoint count. This module ranks client-side by nothing the
 //! provider declares. Only the key in the signed name counts.
-use crate::resources::authorise_without_log;
+use crate::resources::authorise;
 use crate::AgentClient;
 use anyhow::{Context, Result};
-use spine_name::{content_hash, NameRecord};
-use std::collections::{BTreeMap, BTreeSet};
+use spine_name::{content_hash, NameRecord, ProviderAttestation, SuccessionLog};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Which provider keys a caller trusts, and how much, for ranking the answer
@@ -32,6 +32,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub struct TrustPolicy {
     trusted: BTreeMap<[u8; 32], u32>,
     distrusted: BTreeSet<[u8; 32]>,
+    /// Attester keys whose signed [`ProviderAttestation`]s contribute to
+    /// provider ranking, scaled by their assigned weight.
+    attesters: BTreeMap<[u8; 32], u32>,
     require_trusted: bool,
     seed: [u8; 32],
 }
@@ -70,25 +73,76 @@ impl TrustPolicy {
         self
     }
 
+    /// Trust `attester` to vouch for or warn against providers via signed
+    /// [`ProviderAttestation`]s, scaling its score by `weight`.
+    pub fn trust_attester(mut self, attester: [u8; 32], weight: u32) -> Self {
+        self.attesters.insert(attester, weight);
+        self
+    }
+
     /// Apply the policy to `providers`.
     pub fn rank(&self, providers: Vec<NameRecord>) -> Vec<NameRecord> {
-        let mut kept: Vec<(Option<u32>, [u8; 32], NameRecord)> = Vec::new();
+        self.rank_with_attestations(providers, "", &[], 0)
+    }
+
+    /// Apply the policy to `providers`, incorporating verified, unexpired
+    /// [`ProviderAttestation`]s signed by attesters registered via
+    /// [`Self::trust_attester`] (untrusted attesters have zero effect;
+    /// distrusted providers are always removed).
+    pub fn rank_with_attestations(
+        &self,
+        providers: Vec<NameRecord>,
+        capability: &str,
+        attestations: &[ProviderAttestation],
+        now_secs: u64,
+    ) -> Vec<NameRecord> {
+        // Accumulate verified attestation scores per provider inception key.
+        let mut att_scores: BTreeMap<[u8; 32], i64> = BTreeMap::new();
+        if !self.attesters.is_empty() && !attestations.is_empty() {
+            for att in attestations {
+                let Some(&weight) = self.attesters.get(&att.attester) else {
+                    continue;
+                };
+                if !capability.is_empty() && !att.capability.eq_ignore_ascii_case(capability) {
+                    continue;
+                }
+                if att.verify_at(now_secs).is_err() {
+                    continue;
+                }
+                if let Some(&provider_key) = att.provider.public_key() {
+                    let delta = i64::from(weight).saturating_mul(i64::from(att.score));
+                    let entry = att_scores.entry(provider_key).or_insert(0);
+                    *entry = entry.saturating_add(delta);
+                }
+            }
+        }
+
+        let mut kept: Vec<(Option<i64>, [u8; 32], NameRecord)> = Vec::new();
         for record in providers {
             let key = record.name.public_key().copied();
             if key.is_some_and(|k| self.distrusted.contains(&k)) {
                 continue;
             }
-            let weight = key.and_then(|k| self.trusted.get(&k).copied());
-            if self.require_trusted && weight.is_none() {
+            let direct = key
+                .and_then(|k| self.trusted.get(&k).copied())
+                .map(i64::from);
+            let attested = key.and_then(|k| att_scores.get(&k).copied());
+            let effective = match (direct, attested) {
+                (Some(d), Some(a)) => Some(d.saturating_add(a)),
+                (Some(d), None) => Some(d),
+                (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            if self.require_trusted && effective.is_none() {
                 continue;
             }
             let identity = match key {
                 Some(k) => k.to_vec(),
                 None => record.name.to_string().into_bytes(),
             };
-            kept.push((weight, self.tie_break(&identity), record));
+            kept.push((effective, self.tie_break(&identity), record));
         }
-        // `Some(w)` orders above `None`, so unknown providers come last.
+        // `Some(score)` orders above `None`, so unknown providers come last.
         kept.sort_by(|a, b| {
             b.0.cmp(&a.0)
                 .then_with(|| a.1.cmp(&b.1))
@@ -126,6 +180,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
         let body = self.find_providers(capability, None).await?;
         let records: Vec<NameRecord> = serde_json::from_value(body["providers"].clone())
             .context("provider answer carries no provider list")?;
+        let logs: HashMap<String, SuccessionLog> = body
+            .get("logs")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs();
@@ -136,7 +195,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
                     && r.capabilities
                         .iter()
                         .any(|c| c.eq_ignore_ascii_case(capability))
-                    && authorise_without_log(r).is_ok()
+                    && authorise(r, logs.get(&r.name.to_string())).is_ok()
             })
             .collect();
         let mut ranked = policy.rank(verified);
@@ -254,5 +313,60 @@ mod tests {
         assert_eq!(keys(&zero.rank(input.clone())), keys(&zero.rank(reversed)));
         let other = TrustPolicy::new().with_seed([9; 32]);
         assert_ne!(keys(&zero.rank(input.clone())), keys(&other.rank(input)));
+    }
+
+    #[test]
+    fn provider_attestations_influence_ranking_only_for_trusted_attesters() {
+        use spine_protocol::identify::SigningKey;
+        let trusted_attester = SigningKey::from_bytes(&[0x41; 32]);
+        let untrusted_attester = SigningKey::from_bytes(&[0x42; 32]);
+
+        let p1 = provider(1, 0);
+        let p2 = provider(2, 0);
+        let p3 = provider(3, 0);
+
+        // Trusted attester boosts p2 (+80) and warns against p1 (-50).
+        let a_boost = ProviderAttestation::issue(
+            &trusted_attester,
+            p2.name.clone(),
+            "web.search",
+            80,
+            1_000,
+            3_600,
+            None,
+        )
+        .unwrap();
+        let a_warn = ProviderAttestation::issue(
+            &trusted_attester,
+            p1.name.clone(),
+            "web.search",
+            -50,
+            1_000,
+            3_600,
+            None,
+        )
+        .unwrap();
+        // Untrusted attester tries to boost p1 (+100) — must have zero effect.
+        let a_spam = ProviderAttestation::issue(
+            &untrusted_attester,
+            p1.name.clone(),
+            "web.search",
+            100,
+            1_000,
+            3_600,
+            None,
+        )
+        .unwrap();
+
+        let policy = TrustPolicy::new()
+            .trust_attester(trusted_attester.verifying_key().to_bytes(), 1)
+            .distrust([3; 32]);
+        let ranked = policy.rank_with_attestations(
+            vec![p1, p2, p3],
+            "web.search",
+            &[a_boost, a_warn, a_spam],
+            1_500,
+        );
+        assert_eq!(keys(&ranked), vec![2, 1]);
     }
 }

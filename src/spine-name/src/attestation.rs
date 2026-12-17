@@ -24,6 +24,18 @@ use crate::uri::SpineUri;
 /// Domain-separation prefix for signing a [`LabelAttestation`].
 pub const LABEL_ATTESTATION_DOMAIN: &[u8] = b"spine/label-attestation/v1\x00";
 
+/// Domain-separation prefix for signing a [`ProviderAttestation`] (Layer 6 discovery).
+pub const PROVIDER_ATTESTATION_DOMAIN: &[u8] = b"spine/provider-attestation/v1\x00";
+
+/// Format version of [`ProviderAttestation`].
+pub const PROVIDER_ATTESTATION_VERSION: u64 = 1;
+
+/// Minimum allowed score on a [`ProviderAttestation`].
+pub const MIN_ATTESTATION_SCORE: i16 = -100;
+
+/// Maximum allowed score on a [`ProviderAttestation`].
+pub const MAX_ATTESTATION_SCORE: i16 = 100;
+
 /// Maximum UTF-8 byte length of a human-meaningful label.
 pub const MAX_LABEL_BYTES: usize = 128;
 
@@ -275,6 +287,162 @@ impl LabelAttestation {
     }
 }
 
+/// Signed Layer 6 discovery attestation by `attester` vouching for (or warning
+/// against) a `provider` (`did:` URI) for a specific `capability` term.
+///
+/// Outside the name resolution trust path: clients choose which attester keys
+/// to trust in `spine_agent::TrustPolicy::trust_attester`; untrusted attesters
+/// have zero influence on ranking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderAttestation {
+    /// Format version (`1`).
+    pub version: u64,
+    /// Target provider's self-certifying `spine://did:.../` URI.
+    pub provider: SpineUri,
+    /// Capability term being attested (1..=128 printable UTF-8 bytes).
+    pub capability: String,
+    /// Signed endorsement (`+1..=+100`) or negative warning (`-100..=-1`) score.
+    pub score: i16,
+    /// Ed25519 public key of the attester.
+    pub attester: [u8; 32],
+    /// Unix seconds when issued.
+    pub issued_at: u64,
+    /// Unix seconds when expired (strictly after `issued_at`, max 30 days).
+    pub expires_at: u64,
+    /// Optional human-readable rationale (at most 512 printable UTF-8 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Strict Ed25519 signature over [`Self::signing_bytes`].
+    #[serde(with = "sig_bytes")]
+    pub signature: [u8; 64],
+}
+
+impl ProviderAttestation {
+    /// Issue and sign a new [`ProviderAttestation`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue(
+        signer: &SigningKey,
+        provider: SpineUri,
+        capability: impl Into<String>,
+        score: i16,
+        issued_at: u64,
+        ttl_secs: u64,
+        note: Option<String>,
+    ) -> Result<Self, AttestationError> {
+        if ttl_secs == 0 || ttl_secs > MAX_ATTESTATION_TTL_SECS {
+            return Err(AttestationError::InvalidWindow(
+                "ttl_secs must be between 1 and 30 days",
+            ));
+        }
+        let expires_at = issued_at
+            .checked_add(ttl_secs)
+            .ok_or(AttestationError::InvalidWindow("expires_at overflow"))?;
+        let mut att = Self {
+            version: PROVIDER_ATTESTATION_VERSION,
+            provider,
+            capability: capability.into(),
+            score,
+            attester: signer.verifying_key().to_bytes(),
+            issued_at,
+            expires_at,
+            note,
+            signature: [0u8; 64],
+        };
+        att.validate_shape()?;
+        let msg = att.signing_bytes();
+        att.signature = signer.sign(&msg).to_bytes();
+        Ok(att)
+    }
+
+    /// Canonical domain-separated bytes signed by `attester`.
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let provider_str = self.provider.to_string();
+        let note_bytes = self.note.as_deref().unwrap_or("").as_bytes();
+        let mut buf = Vec::with_capacity(
+            PROVIDER_ATTESTATION_DOMAIN.len()
+                + 8
+                + 4
+                + provider_str.len()
+                + 4
+                + self.capability.len()
+                + 2
+                + 32
+                + 16
+                + 1
+                + 4
+                + note_bytes.len(),
+        );
+        buf.extend_from_slice(PROVIDER_ATTESTATION_DOMAIN);
+        buf.extend_from_slice(&self.version.to_be_bytes());
+        buf.extend_from_slice(&(provider_str.len() as u32).to_be_bytes());
+        buf.extend_from_slice(provider_str.as_bytes());
+        buf.extend_from_slice(&(self.capability.len() as u32).to_be_bytes());
+        buf.extend_from_slice(self.capability.as_bytes());
+        buf.extend_from_slice(&self.score.to_be_bytes());
+        buf.extend_from_slice(&self.attester);
+        buf.extend_from_slice(&self.issued_at.to_be_bytes());
+        buf.extend_from_slice(&self.expires_at.to_be_bytes());
+        match &self.note {
+            Some(text) => {
+                buf.push(1);
+                buf.extend_from_slice(&(text.len() as u32).to_be_bytes());
+                buf.extend_from_slice(text.as_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf
+    }
+
+    fn validate_shape(&self) -> Result<(), AttestationError> {
+        if self.version != PROVIDER_ATTESTATION_VERSION {
+            return Err(AttestationError::UnknownVersion(self.version));
+        }
+        if self.provider.public_key().is_none() {
+            return Err(AttestationError::TargetNotDid);
+        }
+        validate_label(&self.capability)?;
+        if !(MIN_ATTESTATION_SCORE..=MAX_ATTESTATION_SCORE).contains(&self.score) {
+            return Err(AttestationError::InvalidLabel(
+                "score must be in -100..=100",
+            ));
+        }
+        validate_note(self.note.as_deref())?;
+        if self.expires_at <= self.issued_at {
+            return Err(AttestationError::InvalidWindow(
+                "expires_at must be strictly after issued_at",
+            ));
+        }
+        if self.expires_at - self.issued_at > MAX_ATTESTATION_TTL_SECS {
+            return Err(AttestationError::InvalidWindow(
+                "validity window exceeds maximum 30 days",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verify structure and strict Ed25519 signature (independent of clock).
+    pub fn verify_signature(&self) -> Result<(), AttestationError> {
+        self.validate_shape()?;
+        let vk = pubkey::parse(&self.attester).map_err(|_| AttestationError::InvalidAttesterKey)?;
+        let sig = Signature::from_bytes(&self.signature);
+        vk.verify_strict(&self.signing_bytes(), &sig)
+            .map_err(|_| AttestationError::BadSignature)
+    }
+
+    /// Verify structure, strict signature, clock skew, and expiry at `now_secs`.
+    pub fn verify_at(&self, now_secs: u64) -> Result<(), AttestationError> {
+        self.verify_signature()?;
+        if self.issued_at > now_secs.saturating_add(MAX_CLOCK_SKEW_SECS) {
+            return Err(AttestationError::PostDated);
+        }
+        if now_secs >= self.expires_at {
+            return Err(AttestationError::Expired);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +490,42 @@ mod tests {
             LabelAttestation::issue(&attester, "search", cap, 1_000, 60, None),
             Err(AttestationError::TargetNotDid)
         );
+    }
+
+    #[test]
+    fn provider_attestation_verifies_and_rejects_tampering_and_bad_scores() {
+        let attester = key(30);
+        let provider_key = key(31).verifying_key().to_bytes();
+        let provider = SpineUri::did(provider_key);
+
+        let att = ProviderAttestation::issue(
+            &attester,
+            provider.clone(),
+            "web.search",
+            85,
+            1_000,
+            3_600,
+            Some("Low latency, accurate results".into()),
+        )
+        .unwrap();
+        assert_eq!(att.verify_at(1_500), Ok(()));
+
+        let mut tampered = att.clone();
+        tampered.score = 100;
+        assert_eq!(
+            tampered.verify_at(1_500),
+            Err(AttestationError::BadSignature)
+        );
+
+        assert!(ProviderAttestation::issue(
+            &attester,
+            provider,
+            "web.search",
+            101,
+            1_000,
+            60,
+            None
+        )
+        .is_err());
     }
 }
