@@ -661,4 +661,22 @@ mod tests {
         assert_eq!(grouped(1_000), "1,000");
         assert_eq!(grouped(1_234_567), "1,234,567");
     }
+
+    #[test]
+    fn token_estimates_match_layer4_vectors() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("docs")
+            .join("spec")
+            .join("04-objects.vectors.json");
+        let text = std::fs::read_to_string(&path).expect("read 04-objects.vectors.json");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("parse vectors JSON");
+        for row in doc["token_estimates"].as_array().unwrap() {
+            let ct = row["content_type"].as_str().unwrap();
+            let size = row["size_bytes"].as_u64().unwrap();
+            let expected = row["approx_tokens"].as_u64();
+            assert_eq!(estimate_tokens(ct, size), expected, "{ct}@{size}");
+        }
+    }
 }

@@ -3,8 +3,56 @@
 //! download queue remaining active on the server.
 use ed25519_dalek::{Signature, Signer};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub use crate::identify::SigningKey;
+
+/// Domain separator for a single content-addressed chunk digest
+/// (`docs/spec/04-objects.md`, Layer 4 chunk hashes).
+pub const CHUNK_HASH_DOMAIN: &[u8] = b"spine/chunk-hash/v1\x00";
+
+/// Domain separator for an ordered chunk manifest digest binding a resource id,
+/// its declared total length, and every chunk hash in sequence.
+pub const CHUNK_MANIFEST_DOMAIN: &[u8] = b"spine/chunk-manifest/v1\x00";
+
+/// Compute the canonical digest of one chunk of a resource:
+///
+/// ```text
+/// SHA-256("spine/chunk-hash/v1\0" || resource_id (32) || u64_be(offset) || u32_be(len(data)) || data)
+/// ```
+///
+/// Binding `resource_id`, `offset` and `data.len()` ensures a chunk from one
+/// object or offset cannot be substituted into another.
+pub fn chunk_hash(resource_id: &[u8; 32], offset: u64, data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(CHUNK_HASH_DOMAIN);
+    h.update(resource_id);
+    h.update(offset.to_be_bytes());
+    h.update((data.len() as u32).to_be_bytes());
+    h.update(data);
+    h.finalize().into()
+}
+
+/// Compute the canonical digest over an ordered sequence of chunk hashes:
+///
+/// ```text
+/// SHA-256("spine/chunk-manifest/v1\0" || resource_id (32) || u64_be(total_bytes) || u32_be(count) || hash_0 || ...)
+/// ```
+pub fn chunk_manifest_hash(
+    resource_id: &[u8; 32],
+    total_bytes: u64,
+    chunk_hashes: &[[u8; 32]],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(CHUNK_MANIFEST_DOMAIN);
+    h.update(resource_id);
+    h.update(total_bytes.to_be_bytes());
+    h.update((chunk_hashes.len() as u32).to_be_bytes());
+    for digest in chunk_hashes {
+        h.update(digest);
+    }
+    h.finalize().into()
+}
 
 /// The domain separator at the start of the message a `delete_resource` proof
 /// signs: the text, then a zero byte. No other signed object of SPINE uses it.
@@ -237,5 +285,21 @@ mod tests {
         );
         let reply: crate::Reply<ResourceChunk> = cbor::from_slice(&body).unwrap();
         assert_eq!(reply.into_result().unwrap(), chunk);
+    }
+
+    #[test]
+    fn chunk_hash_binds_resource_id_offset_and_data() {
+        let rid_a = [0x11; 32];
+        let rid_b = [0x22; 32];
+        let h0 = chunk_hash(&rid_a, 0, b"hello");
+        assert_eq!(h0, chunk_hash(&rid_a, 0, b"hello"));
+        assert_ne!(h0, chunk_hash(&rid_b, 0, b"hello"));
+        assert_ne!(h0, chunk_hash(&rid_a, 5, b"hello"));
+        assert_ne!(h0, chunk_hash(&rid_a, 0, b"hell0"));
+
+        let h1 = chunk_hash(&rid_a, 5, b" world");
+        let m1 = chunk_manifest_hash(&rid_a, 11, &[h0, h1]);
+        assert_ne!(m1, chunk_manifest_hash(&rid_a, 11, &[h1, h0]));
+        assert_ne!(m1, chunk_manifest_hash(&rid_a, 12, &[h0, h1]));
     }
 }

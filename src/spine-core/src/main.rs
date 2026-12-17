@@ -495,8 +495,8 @@ impl BrowserState {
     }
 
     fn check_rate_limit(&self, session_id: &str) -> bool {
-        let max_tokens = 100.0;
-        let refill_rate = 10.0; // tokens per second
+        let max_tokens = self.config.server.rate_limit_burst;
+        let refill_rate = self.config.server.rate_limit_per_sec; // tokens per second
 
         let mut entry = self
             .rate_limits
@@ -2860,6 +2860,9 @@ where
     // (32 bytes from the operating system's random source) and `time` (the
     // system clock) are drawn by `negotiate`, once for every connection.
     let mut local = native::local_config();
+    local.max_frame = state.config.server.max_frame_bytes;
+    local.max_inflight = state.config.server.max_inflight;
+    local.agent = state.config.server.hello_agent.clone();
     local.authority = state.authority.mode();
     match Connection::server_handshake(stream, &local, deadline).await {
         Ok(mut conn) => {

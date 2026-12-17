@@ -20,7 +20,7 @@ sha2 = "0.10"
 aes-gcm = "0.10"
 hkdf = "0.12"
 subtle = "2.5"
-ml-kem = "0.2"
+ml-kem = { version = "0.2", features = ["zeroize"] }
 zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]

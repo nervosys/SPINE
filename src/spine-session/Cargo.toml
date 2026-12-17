@@ -16,6 +16,6 @@ rand.workspace = true
 sha2 = "0.10"
 aes-gcm = "0.10"
 hkdf = "0.12"
-ml-kem = "0.2"
+ml-kem = { version = "0.2", features = ["zeroize"] }
 ed25519-dalek.workspace = true
 zeroize = { version = "1.8", features = ["derive"] }

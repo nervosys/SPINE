@@ -331,6 +331,7 @@ fn parse_node(node: ego_tree::NodeRef<Node>, depth: usize) -> Option<Element> {
                         ordered: tag == "ol",
                     })
                 }
+                "script" | "style" => None,
                 "input" => {
                     let label = el
                         .attr("placeholder")
@@ -381,6 +382,28 @@ mod agent_web_tests {
 
     fn page(body: &str) -> UnifiedRepresentation {
         parse_html(&format!("<html><body>{body}</body></html>")).unwrap()
+    }
+
+    #[test]
+    fn scraper_yields_script_and_style_text_and_parser_drops_them() {
+        let html = "<html><body><div><script>const x = 1;</script><style>body{color:red}</style><p>visible</p></div></body></html>";
+        // Establish empirically that scraper 0.18 builds Node::Text children
+        // under <script> and <style> elements (docs/spec/04-objects.md 6.2).
+        let doc = parse_document_bounded(html).unwrap();
+        let script_sel = Selector::parse("script").unwrap();
+        let style_sel = Selector::parse("style").unwrap();
+        let script_text: String = doc.select(&script_sel).next().unwrap().text().collect();
+        let style_text: String = doc.select(&style_sel).next().unwrap().text().collect();
+        assert_eq!(script_text, "const x = 1;");
+        assert_eq!(style_text, "body{color:red}");
+
+        // UnifiedRepresentation excludes script and style blocks so executable
+        // code and CSS never reach an agent as content.
+        let ur = parse_html(html).unwrap();
+        let rendered = serde_json::to_string(&ur).unwrap();
+        assert!(!rendered.contains("const x = 1"));
+        assert!(!rendered.contains("color:red"));
+        assert!(rendered.contains("visible"));
     }
 
     #[test]

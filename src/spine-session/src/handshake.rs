@@ -930,4 +930,15 @@ mod tests {
         let (_, b) = Initiator::start_with_rng(&alice, &mut rand::rngs::StdRng::seed_from_u64(7));
         assert_eq!(a, b, "the seam is for reproducible vectors, and reproduces");
     }
+
+    /// Resolves docs/spec/01-session.md Undetermined #3 (O8): `ml-kem`'s
+    /// `zeroize` feature must be active so ephemeral decapsulation keys wipe
+    /// `dk_pke` and `z` on drop.
+    #[test]
+    fn ml_kem_decapsulation_key_implements_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<DecapsulationKey<MlKem768Params>>();
+        assert_zeroize_on_drop::<Initiator>();
+        assert_zeroize_on_drop::<Session>();
+    }
 }

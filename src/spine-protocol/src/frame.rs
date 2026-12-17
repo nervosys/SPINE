@@ -350,13 +350,17 @@ fn decompress_body(body: &[u8], max_frame: u32) -> Result<Vec<u8>, FrameError> {
     if declared > limit {
         return Err(FrameError::UncompressedTooLarge { declared, limit });
     }
-    let mut decoder = zstd::stream::read::Decoder::new(&body[4..])
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(&body[4..])
         .map_err(|e| FrameError::Decompress(e.to_string()))?;
     decoder
         .window_log_max(ZSTD_WINDOW_LOG_MAX)
         .map_err(|e| FrameError::Decompress(e.to_string()))?;
+    // Enforce a single zstd frame (docs/spec/00-wire.md section 4 rule 3):
+    // concatenated frames, skippable frames and trailing bytes are refused.
+    let mut decoder = decoder.single_frame();
     let mut output = Vec::new();
     decoder
+        .by_ref()
         .take(u64::from(declared) + 1)
         .read_to_end(&mut output)
         .map_err(|e| FrameError::Decompress(e.to_string()))?;
@@ -365,6 +369,12 @@ fn decompress_body(body: &[u8], max_frame: u32) -> Result<Vec<u8>, FrameError> {
             declared,
             actual: output.len() as u64,
         });
+    }
+    let remainder = decoder.finish();
+    if !remainder.is_empty() {
+        return Err(FrameError::Decompress(
+            "trailing bytes or extra zstd frame after compressed body".to_string(),
+        ));
     }
     Ok(output)
 }
@@ -500,6 +510,16 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
     r: &mut R,
     max_frame: u32,
 ) -> Result<Option<Frame>, FrameError> {
+    Ok(read_frame_flagged(r, max_frame).await?.map(|(f, _)| f))
+}
+
+/// Like [`read_frame`], also returning the raw frame `flags` byte so callers
+/// (such as [`crate::connection::Connection`]) can account for compressed
+/// frame budgets without widening [`Frame`].
+pub async fn read_frame_flagged<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max_frame: u32,
+) -> Result<Option<(Frame, u8)>, FrameError> {
     let mut len_buf = [0u8; 4];
     let n = read_fill(r, &mut len_buf).await?;
     if n == 0 {
@@ -525,11 +545,14 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
         remaining -= chunk;
     }
     let body = finish_body(flags, raw, max_frame)?;
-    Ok(Some(Frame {
-        frame_type,
-        request_id,
-        body,
-    }))
+    Ok(Some((
+        Frame {
+            frame_type,
+            request_id,
+            body,
+        },
+        flags,
+    )))
 }
 
 /// Encode a frame (see [`encode_frame`]), write it and flush.
@@ -1028,6 +1051,40 @@ mod tests {
         let bytes = raw(1, 0x10, FLAG_COMPRESSED, 1, &b);
         let err = decode_frame(&bytes, MAX_FRAME).unwrap_err();
         assert!(matches!(err, FrameError::Decompress(_)));
+        assert_eq!(err.close_code(), Some(CloseCode::MalformedFrame));
+    }
+
+    #[test]
+    fn concatenated_skippable_and_trailing_zstd_bytes_are_rejected() {
+        let part_a = b"hello ";
+        let part_b = b"world!";
+        let z_a = zstd::stream::encode_all(&part_a[..], ZSTD_LEVEL).unwrap();
+        let z_b = zstd::stream::encode_all(&part_b[..], ZSTD_LEVEL).unwrap();
+
+        // 1. Two concatenated zstd frames whose combined length equals declared.
+        let mut concat = ((part_a.len() + part_b.len()) as u32)
+            .to_be_bytes()
+            .to_vec();
+        concat.extend_from_slice(&z_a);
+        concat.extend_from_slice(&z_b);
+        let err = decode_frame(&raw(1, 0x10, FLAG_COMPRESSED, 1, &concat), MAX_FRAME).unwrap_err();
+        assert_eq!(err.close_code(), Some(CloseCode::MalformedFrame));
+
+        // 2. A skippable zstd frame (magic 0x184D2A50, len 0) followed by a data frame.
+        let mut skippable = (part_a.len() as u32).to_be_bytes().to_vec();
+        skippable.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+        skippable.extend_from_slice(&0u32.to_le_bytes());
+        skippable.extend_from_slice(&z_a);
+        let err =
+            decode_frame(&raw(1, 0x10, FLAG_COMPRESSED, 1, &skippable), MAX_FRAME).unwrap_err();
+        assert_eq!(err.close_code(), Some(CloseCode::MalformedFrame));
+
+        // 3. A valid single zstd frame followed by trailing garbage bytes.
+        let mut trailing = (part_a.len() as u32).to_be_bytes().to_vec();
+        trailing.extend_from_slice(&z_a);
+        trailing.extend_from_slice(&[0xff, 0x00, 0xaa]);
+        let err =
+            decode_frame(&raw(1, 0x10, FLAG_COMPRESSED, 1, &trailing), MAX_FRAME).unwrap_err();
         assert_eq!(err.close_code(), Some(CloseCode::MalformedFrame));
     }
 

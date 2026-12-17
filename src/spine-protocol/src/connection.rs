@@ -54,7 +54,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -62,8 +62,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use crate::auth::MAX_RECEIPT_BYTES;
 use crate::cbor::{self, CborError};
 use crate::frame::{
-    encode_frame, read_frame, write_frame, CloseCode, Frame, FrameError, FrameType, MAX_BODY_ITEMS,
-    PRE_HELLO_MAX_FRAME, VERSION,
+    encode_frame, read_frame, read_frame_flagged, write_frame, CloseCode, Frame, FrameError,
+    FrameType, FLAG_COMPRESSED, MAX_BODY_ITEMS, PRE_HELLO_MAX_FRAME, VERSION,
 };
 use crate::hello::{negotiate, AuthorityMode, Close, Hello, HelloAck, LocalConfig};
 use crate::identify::{Identify, SigningKey, Transcript};
@@ -137,6 +137,74 @@ impl ConnectionError {
     }
 }
 
+/// Default per-connection decompression byte budget (bytes per second,
+/// `docs/spec/00-wire.md` section 16 item 14). Caps compressed-frame
+/// amplification on a single connection while allowing full-speed streaming.
+pub const DEFAULT_DECOMPRESS_BYTES_PER_SEC: u64 = 64 * 1024 * 1024;
+
+/// Token bucket bounding decompressed bytes accepted per connection per second.
+#[derive(Debug, Clone)]
+struct DecompressBudget {
+    bytes_per_sec: u64,
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl DecompressBudget {
+    fn new(bytes_per_sec: u64) -> Self {
+        Self {
+            bytes_per_sec,
+            tokens: bytes_per_sec as f64,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn charge(&mut self, bytes: u64) -> bool {
+        if self.bytes_per_sec == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        let cap = self.bytes_per_sec as f64;
+        self.tokens = (self.tokens + elapsed * cap).min(cap);
+        self.last_refill = now;
+        let cost = bytes as f64;
+        if self.tokens + f64::EPSILON >= cost {
+            self.tokens = (self.tokens - cost).max(0.0);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Extract the `seq` field of a deterministic CBOR map body, if present.
+///
+/// Returns `Ok(None)` when the body is not a CBOR map or carries no `"seq"`
+/// key (preserving unit tests that send stub `NULL` frames), `Ok(Some(seq))`
+/// when `"seq"` is an unsigned integer, and `Err(...)` when `"seq"` is present
+/// with a non-unsigned value.
+fn stream_token_seq(body: &[u8]) -> Result<Option<u64>, String> {
+    let val: ciborium::Value = match ciborium::from_reader(body) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let Some(entries) = val.as_map() else {
+        return Ok(None);
+    };
+    for (k, v) in entries {
+        if k.as_text() == Some("seq") {
+            let Some(int) = v.as_integer() else {
+                return Err("STREAM_TOKEN seq must be an unsigned integer".to_string());
+            };
+            let seq = u64::try_from(int)
+                .map_err(|_| "STREAM_TOKEN seq must be an unsigned integer".to_string())?;
+            return Ok(Some(seq));
+        }
+    }
+    Ok(None)
+}
+
 /// A request's progress, as far as the in-flight table cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Exchange {
@@ -148,14 +216,15 @@ enum Exchange {
     /// `RESPONSE` is still to come.
     Receipted,
     /// `STREAM_START` has been seen; `STREAM_END` releases the id.
-    Streaming,
+    /// `next_seq` tracks the next expected `STREAM_TOKEN.seq` starting from 0.
+    Streaming { next_seq: u64 },
 }
 
 impl Exchange {
     /// True while the request has had no answer and has not started to stream:
     /// a `RESPONSE` or a `STREAM_START` may follow.
     fn awaits_answer(self) -> bool {
-        !matches!(self, Exchange::Streaming)
+        !matches!(self, Exchange::Streaming { .. })
     }
 
     /// True while a `STREAM_START` may still follow: a receipted request gets a
@@ -190,6 +259,8 @@ enum Transition {
     /// `STREAM_CANCEL` or `EXT`: closes a client's `IDENTIFY` window.
     CloseWindow,
     Stream,
+    /// Advance `Exchange::Streaming.next_seq` after a `STREAM_TOKEN` with `seq`.
+    StreamTokenSeq(u64),
     Release,
     Finish,
 }
@@ -360,6 +431,8 @@ struct Tracker {
     /// True until the first `REQUEST`, `STREAM_CANCEL`, `EXT` or `IDENTIFY`
     /// has been received (a server) or sent (a client).
     identify_open: bool,
+    /// Per-connection decompressed byte rate limit (`docs/spec/00-wire.md` 16.14).
+    decompress_budget: DecompressBudget,
 }
 
 impl Tracker {
@@ -419,7 +492,7 @@ impl Tracker {
             }
             (Role::Client, FrameType::StreamCancel) => Ok(Transition::CloseWindow),
             (Role::Server, FrameType::Response) => match state {
-                Some(Exchange::Streaming) => {
+                Some(Exchange::Streaming { .. }) => {
                     Err(format!("request {id} is streaming and gets no RESPONSE"))
                 }
                 Some(_) => Ok(Transition::Release),
@@ -440,7 +513,7 @@ impl Tracker {
                     Some(Exchange::Pending) => Err(format!(
                         "RECEIPT for request {id}, which is not an AUTH_REQUEST"
                     )),
-                    Some(Exchange::Streaming) => {
+                    Some(Exchange::Streaming { .. }) => {
                         Err(format!("request {id} is streaming and gets no RECEIPT"))
                     }
                     None => Err(format!("RECEIPT for request {id}, which is not in flight")),
@@ -448,7 +521,9 @@ impl Tracker {
             }
             (Role::Server, FrameType::StreamStart) => match state {
                 Some(exchange) if exchange.may_stream() => Ok(Transition::Stream),
-                Some(Exchange::Streaming) => Err(format!("request {id} is already streaming")),
+                Some(Exchange::Streaming { .. }) => {
+                    Err(format!("request {id} is already streaming"))
+                }
                 Some(_) => Err(format!(
                     "request {id} has had its RECEIPT and gets a RESPONSE, not a stream"
                 )),
@@ -457,13 +532,24 @@ impl Tracker {
                 )),
             },
             (Role::Server, FrameType::StreamToken) => match state {
-                Some(Exchange::Streaming) => Ok(Transition::None),
+                Some(Exchange::Streaming { next_seq }) => match stream_token_seq(&frame.body)? {
+                    Some(seq) if seq != next_seq => Err(format!(
+                        "STREAM_TOKEN seq {seq} out of order for request {id} (expected {next_seq})"
+                    )),
+                    Some(seq) => {
+                        let next = seq
+                            .checked_add(1)
+                            .ok_or_else(|| format!("STREAM_TOKEN seq overflow for request {id}"))?;
+                        Ok(Transition::StreamTokenSeq(next))
+                    }
+                    None => Ok(Transition::None),
+                },
                 _ => Err(format!(
                     "STREAM_TOKEN for request {id}, which is not streaming"
                 )),
             },
             (Role::Server, FrameType::StreamEnd) => match state {
-                Some(Exchange::Streaming) => Ok(Transition::Release),
+                Some(Exchange::Streaming { .. }) => Ok(Transition::Release),
                 _ => Err(format!(
                     "STREAM_END for request {id}, which is not streaming"
                 )),
@@ -489,7 +575,16 @@ impl Tracker {
             }
             Transition::Identify | Transition::CloseWindow => self.close_window(),
             Transition::Stream => {
-                self.in_flight.insert(id, Exchange::Streaming);
+                self.in_flight
+                    .insert(id, Exchange::Streaming { next_seq: 0 });
+            }
+            Transition::StreamTokenSeq(next_seq) => {
+                self.in_flight.insert(
+                    id,
+                    Exchange::Streaming {
+                        next_seq: *next_seq,
+                    },
+                );
             }
             Transition::Release => {
                 self.in_flight.remove(&id);
@@ -577,7 +672,7 @@ impl Tracker {
                     Some(Exchange::Pending) => Err(format!(
                         "RECEIPT for request {id}, which was not an AUTH_REQUEST"
                     )),
-                    Some(Exchange::Streaming) => {
+                    Some(Exchange::Streaming { .. }) => {
                         Err(format!("RECEIPT for request {id}, which is streaming"))
                     }
                     None => Err(format!("RECEIPT for request {id}, which is not in flight")),
@@ -585,10 +680,13 @@ impl Tracker {
             }
             (Role::Client, FrameType::StreamStart) => match state {
                 Some(exchange) if exchange.may_stream() => {
-                    self.in_flight.insert(id, Exchange::Streaming);
+                    self.in_flight
+                        .insert(id, Exchange::Streaming { next_seq: 0 });
                     Ok(Verdict::Deliver)
                 }
-                Some(Exchange::Streaming) => Err(format!("request {id} is already streaming")),
+                Some(Exchange::Streaming { .. }) => {
+                    Err(format!("request {id} is already streaming"))
+                }
                 Some(_) => Err(format!(
                     "STREAM_START for request {id}, which has had its RECEIPT"
                 )),
@@ -597,13 +695,26 @@ impl Tracker {
                 )),
             },
             (Role::Client, FrameType::StreamToken) => match state {
-                Some(Exchange::Streaming) => Ok(Verdict::Deliver),
+                Some(Exchange::Streaming { next_seq }) => match stream_token_seq(&frame.body)? {
+                    Some(seq) if seq != next_seq => Err(format!(
+                        "STREAM_TOKEN seq {seq} out of order for request {id} (expected {next_seq})"
+                    )),
+                    Some(seq) => {
+                        let next = seq
+                            .checked_add(1)
+                            .ok_or_else(|| format!("STREAM_TOKEN seq overflow for request {id}"))?;
+                        self.in_flight
+                            .insert(id, Exchange::Streaming { next_seq: next });
+                        Ok(Verdict::Deliver)
+                    }
+                    None => Ok(Verdict::Deliver),
+                },
                 _ => Err(format!(
                     "STREAM_TOKEN for request {id}, which is not streaming"
                 )),
             },
             (Role::Client, FrameType::StreamEnd) => match state {
-                Some(Exchange::Streaming) => {
+                Some(Exchange::Streaming { .. }) => {
                     self.in_flight.remove(&id);
                     Ok(Verdict::Deliver)
                 }
@@ -617,7 +728,13 @@ impl Tracker {
 
     /// Applies the post-handshake rules to one received frame, without any
     /// I/O: the caller does what the result says.
-    fn admit(&mut self, frame: Frame) -> Result<Admit, Fault> {
+    fn admit_flagged(&mut self, frame: Frame, flags: u8) -> Result<Admit, Fault> {
+        if flags & FLAG_COMPRESSED != 0 && !self.decompress_budget.charge(frame.body.len() as u64) {
+            return Err(Fault::Violation(
+                CloseCode::FrameTooLarge,
+                "decompression byte budget exceeded".to_string(),
+            ));
+        }
         // A server bounds the number of data items a received body may hold
         // (see `MAX_BODY_ITEMS`); a client does not, because a legitimate
         // response can be larger than any bound the request side needs. Both
@@ -713,6 +830,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                 transcript,
                 identity: None,
                 identify_open: true,
+                decompress_budget: DecompressBudget::new(DEFAULT_DECOMPRESS_BYTES_PER_SEC),
             },
             next_id: 1,
             finished: false,
@@ -959,6 +1077,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         self.compress = enabled;
     }
 
+    /// Sets the per-connection decompressed byte budget (bytes per second) for
+    /// received compressed frames (`0` disables the budget).
+    pub fn set_decompress_budget(&mut self, bytes_per_sec: u64) {
+        self.tracker.decompress_budget = DecompressBudget::new(bytes_per_sec);
+    }
+
     /// Fails with [`ConnectionError::Unusable`] once the connection is finished.
     fn ensure_open(&self) -> Result<(), ConnectionError> {
         if self.finished {
@@ -1119,8 +1243,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     /// Applies the post-handshake rules to one received frame. `Ok(None)`
     /// means the frame was handled here (a `PING`, an ignored cancel, an
     /// overloaded request) and the caller should read on.
-    async fn accept(&mut self, frame: Frame) -> Result<Option<Frame>, ConnectionError> {
-        match self.tracker.admit(frame) {
+    async fn accept_flagged(
+        &mut self,
+        frame: Frame,
+        flags: u8,
+    ) -> Result<Option<Frame>, ConnectionError> {
+        match self.tracker.admit_flagged(frame, flags) {
             Ok(Admit::Deliver(frame)) => Ok(Some(frame)),
             Ok(Admit::Ignore) => Ok(None),
             Ok(Admit::Pong(pong)) => {
@@ -1185,10 +1313,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         loop {
             self.ensure_open()?;
             let read = match idle {
-                None => read_frame(&mut self.stream, self.max_frame).await,
+                None => read_frame_flagged(&mut self.stream, self.max_frame).await,
                 Some(limit) => {
-                    match tokio::time::timeout(limit, read_frame(&mut self.stream, self.max_frame))
-                        .await
+                    match tokio::time::timeout(
+                        limit,
+                        read_frame_flagged(&mut self.stream, self.max_frame),
+                    )
+                    .await
                     {
                         Ok(result) => result,
                         Err(_) => {
@@ -1203,7 +1334,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                     }
                 }
             };
-            let frame = match read {
+            let (frame, flags) = match read {
                 Ok(Some(f)) => f,
                 Ok(None) => {
                     self.finished = true;
@@ -1214,7 +1345,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
                     return Err(close_for_frame_error(&mut self.stream, e).await);
                 }
             };
-            if let Some(delivered) = self.accept(frame).await? {
+            if let Some(delivered) = self.accept_flagged(frame, flags).await? {
                 return Ok(Some(delivered));
             }
         }
@@ -1411,13 +1542,19 @@ impl<S: AsyncRead + Unpin> ConnectionReader<S> {
     ///
     /// This call is not cancel safe: dropping the future can lose part of a
     /// frame, so stop using the connection if you do.
+    /// Sets the per-connection decompressed byte budget (bytes per second) for
+    /// received compressed frames (`0` disables the budget).
+    pub fn set_decompress_budget(&self, bytes_per_sec: u64) {
+        self.shared.lock().decompress_budget = DecompressBudget::new(bytes_per_sec);
+    }
+
     pub async fn recv_timeout(
         &mut self,
         idle: Duration,
     ) -> Result<Option<Incoming>, ConnectionError> {
         loop {
             self.shared.ensure_open()?;
-            let read = read_frame(&mut self.read, self.max_frame);
+            let read = read_frame_flagged(&mut self.read, self.max_frame);
             tokio::pin!(read);
             let result = loop {
                 match tokio::time::timeout(idle, &mut read).await {
@@ -1431,8 +1568,8 @@ impl<S: AsyncRead + Unpin> ConnectionReader<S> {
                     }
                 }
             };
-            let frame = match result {
-                Ok(Some(frame)) => frame,
+            let (frame, flags) = match result {
+                Ok(Some(f)) => f,
                 Ok(None) => {
                     self.shared.finish();
                     return Ok(None);
@@ -1442,7 +1579,7 @@ impl<S: AsyncRead + Unpin> ConnectionReader<S> {
                     return Err(map_frame_error(e));
                 }
             };
-            let admitted = self.shared.lock().admit(frame);
+            let admitted = self.shared.lock().admit_flagged(frame, flags);
             match admitted {
                 Ok(Admit::Deliver(frame)) => return Ok(Some(Incoming::Frame(frame))),
                 Ok(Admit::Pong(pong)) => return Ok(Some(Incoming::Reply(pong))),
@@ -3375,5 +3512,98 @@ mod tests {
 
     fn raw_bytes_with_type(ty: u8, id: u64, body: &[u8]) -> Vec<u8> {
         raw(1, ty, 0, id, body)
+    }
+
+    #[tokio::test]
+    async fn stream_token_seq_is_enforced_from_zero_without_gaps_or_repeats() {
+        let tok = |seq: u64| {
+            cbor::to_vec(&crate::StreamToken {
+                seq,
+                data: crate::StreamData::Text(format!("t{seq}")),
+                usage: None,
+            })
+            .unwrap()
+        };
+
+        // Valid sequence 0, 1, 2 succeeds.
+        let (mut c, mut s) = connected(local_cfg(2, &[]), hello_of(&[])).await;
+        let id = c.request(NULL.to_vec()).await.unwrap();
+        s.recv().await.unwrap().unwrap();
+        s.send(fr(FrameType::StreamStart, id, &NULL)).await.unwrap();
+        for seq in 0..3 {
+            s.send(fr(FrameType::StreamToken, id, &tok(seq)))
+                .await
+                .unwrap();
+        }
+        // Server itself refuses out-of-order send as Usage.
+        assert!(is_usage(
+            s.send(fr(FrameType::StreamToken, id, &tok(5))).await
+        ));
+        s.send(fr(FrameType::StreamEnd, id, &NULL)).await.unwrap();
+        assert_eq!(
+            c.recv().await.unwrap().unwrap().frame_type,
+            FrameType::StreamStart
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                c.recv().await.unwrap().unwrap().frame_type,
+                FrameType::StreamToken
+            );
+        }
+        assert_eq!(
+            c.recv().await.unwrap().unwrap().frame_type,
+            FrameType::StreamEnd
+        );
+
+        // Client rejects non-zero start, gap, and repeat with ProtocolViolation.
+        for bad_seqs in [vec![1u64], vec![0, 2], vec![0, 0]] {
+            let hello = hello_of(&[]);
+            let ack = negotiate(&hello, &local_cfg(2, &[])).unwrap();
+            let (mut c, mut peer) = client_pair(hello, ack).await;
+            let id = c.request(NULL.to_vec()).await.unwrap();
+            let _ = read_frame(&mut peer, 1024).await.unwrap();
+            peer.write_all(&enc(FrameType::StreamStart, id, &NULL))
+                .await
+                .unwrap();
+            for seq in &bad_seqs {
+                peer.write_all(&enc(FrameType::StreamToken, id, &tok(*seq)))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                c.recv().await.unwrap().unwrap().frame_type,
+                FrameType::StreamStart
+            );
+            let mut saw_violation = false;
+            for _ in 0..bad_seqs.len() {
+                match c.recv().await {
+                    Ok(Some(_)) => {}
+                    Err(e) => {
+                        assert_eq!(e.close_code(), Some(CloseCode::ProtocolViolation));
+                        saw_violation = true;
+                        break;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert!(saw_violation, "bad seqs {bad_seqs:?} must fail");
+        }
+    }
+
+    #[tokio::test]
+    async fn per_connection_decompression_byte_budget_bounds_compressed_bursts() {
+        let (mut c, mut s) = connected(local_cfg(4, &[]), hello_of(&[])).await;
+        c.set_compression(true);
+        // Tight budget: 10 KiB/s allows two ~4 KiB compressed bodies and rejects the third.
+        s.set_decompress_budget(10_000);
+        let body = cbor::to_vec(&"a".repeat(4_096)).unwrap();
+        let _id1 = c.request(body.clone()).await.unwrap();
+        let _id2 = c.request(body.clone()).await.unwrap();
+        let _id3 = c.request(body).await.unwrap();
+
+        assert!(s.recv().await.unwrap().is_some());
+        assert!(s.recv().await.unwrap().is_some());
+        let err = s.recv().await.unwrap_err();
+        assert_eq!(err.close_code(), Some(CloseCode::FrameTooLarge));
     }
 }

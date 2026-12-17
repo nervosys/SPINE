@@ -405,6 +405,16 @@ pub struct ServerConfig {
     pub persistence_interval_secs: u64,
     /// Graceful shutdown timeout (seconds)
     pub shutdown_timeout_secs: u64,
+    /// Maximum native wire frame size in bytes (1024..=16 MiB).
+    pub max_frame_bytes: u32,
+    /// Maximum in-flight requests advertised per native connection (1..=256).
+    pub max_inflight: u32,
+    /// Optional `agent` string advertised in `HELLO_ACK`.
+    pub hello_agent: Option<String>,
+    /// Per-connection command rate-limiter token bucket burst size (>= 1.0).
+    pub rate_limit_burst: f64,
+    /// Per-connection command rate-limiter refill rate in tokens/sec (> 0.0).
+    pub rate_limit_per_sec: f64,
     /// Accept native clients from beyond loopback without mutual TLS.
     ///
     /// The native server has no per-client authorization: every connected
@@ -487,6 +497,11 @@ impl Default for ServerConfig {
             session_retention_secs: 3600,
             persistence_interval_secs: 60,
             shutdown_timeout_secs: 30,
+            max_frame_bytes: spine_protocol::frame::MAX_FRAME,
+            max_inflight: spine_protocol::native::DAEMON_MAX_INFLIGHT,
+            hello_agent: None,
+            rate_limit_burst: 100.0,
+            rate_limit_per_sec: 10.0,
             allow_unauthenticated_remote: false,
         }
     }
@@ -781,6 +796,23 @@ impl SpineConfig {
             self.namespace.capability_admission_bits <= spine_name::MAX_DIFFICULTY_BITS,
             "namespace.capability_admission_bits must be at most {} (0 asks no admission cost)",
             spine_name::MAX_DIFFICULTY_BITS
+        );
+        anyhow::ensure!(
+            (1024..=spine_protocol::frame::MAX_FRAME).contains(&self.server.max_frame_bytes),
+            "server.max_frame_bytes must be 1024..={}",
+            spine_protocol::frame::MAX_FRAME
+        );
+        anyhow::ensure!(
+            (1..=256).contains(&self.server.max_inflight),
+            "server.max_inflight must be 1..=256"
+        );
+        anyhow::ensure!(
+            self.server.rate_limit_burst.is_finite() && self.server.rate_limit_burst >= 1.0,
+            "server.rate_limit_burst must be finite and >= 1.0"
+        );
+        anyhow::ensure!(
+            self.server.rate_limit_per_sec.is_finite() && self.server.rate_limit_per_sec > 0.0,
+            "server.rate_limit_per_sec must be finite and > 0.0"
         );
         Ok(())
     }

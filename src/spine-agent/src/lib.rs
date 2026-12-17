@@ -64,6 +64,9 @@ pub struct AgentClient<S> {
     /// The URL of the last `navigate` that succeeded on this connection: what
     /// the `_labelled` page methods name as the origin of the page.
     page_url: Option<String>,
+    /// Optional per-call deadline applied to native requests and pings
+    /// (`docs/spec/00-wire.md` section 16 item 18).
+    call_timeout: Option<std::time::Duration>,
 }
 
 impl AgentClient<TcpStream> {
@@ -276,6 +279,7 @@ where
             connected_at: std::time::Instant::now(),
             credentials: None,
             page_url: None,
+            call_timeout: None,
         })
     }
 
@@ -297,7 +301,26 @@ where
             connected_at: std::time::Instant::now(),
             credentials: None,
             page_url: None,
+            call_timeout: None,
         })
+    }
+
+    /// Apply a per-call deadline to every native request and ping sent through
+    /// this client. On timeout the connection is abandoned per section 14 of
+    /// `docs/spec/00-wire.md`; reconnect before sending another request.
+    pub fn with_call_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.call_timeout = Some(timeout);
+        self
+    }
+
+    /// Update or clear the per-call deadline for subsequent calls.
+    pub fn set_call_timeout(&mut self, timeout: Option<std::time::Duration>) {
+        self.call_timeout = timeout;
+    }
+
+    /// The configured per-call deadline, if any.
+    pub fn call_timeout(&self) -> Option<std::time::Duration> {
+        self.call_timeout
     }
 
     /// Attaches credentials: from now on every command method of this client
@@ -423,20 +446,35 @@ where
     where
         T: serde::Serialize + serde::de::DeserializeOwned,
     {
-        if let Some(credentials) = self.credentials.clone() {
-            let scope = authority::scope_for(command, credentials.node());
-            let outcome = self
-                .request_authorized::<T>(&credentials, &scope, command)
+        let timeout = self.call_timeout;
+        let fut = async {
+            if let Some(credentials) = self.credentials.clone() {
+                let scope = authority::scope_for(command, credentials.node());
+                let outcome = self
+                    .request_authorized::<T>(&credentials, &scope, command)
+                    .await
+                    .map_err(|error| match error.downcast::<native::NativeError>() {
+                        Ok(native) => native,
+                        Err(other) => native::NativeError::Unexpected(other.to_string()),
+                    })?;
+                return outcome.reply.map_err(native::NativeError::from);
+            }
+            native::call(&mut self.conn, command)
                 .await
-                .map_err(|error| match error.downcast::<native::NativeError>() {
-                    Ok(native) => native,
-                    Err(other) => native::NativeError::Unexpected(other.to_string()),
-                })?;
-            return outcome.reply.map_err(native::NativeError::from);
+                .map_err(authority::explain_required)
+        };
+        match timeout {
+            Some(limit) => match tokio::time::timeout(limit, fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    self.conn.abandon();
+                    Err(native::NativeError::Connection(
+                        spine_protocol::connection::ConnectionError::Timeout,
+                    ))
+                }
+            },
+            None => fut.await,
         }
-        native::call(&mut self.conn, command)
-            .await
-            .map_err(authority::explain_required)
     }
 
     /// Invoke a native tool once. Calls are serialized on this client and are
@@ -645,18 +683,32 @@ where
         };
         native::send_bounded(&mut self.conn, ping).await?;
 
-        loop {
-            match self.conn.recv().await? {
-                Some(frame) if frame.frame_type == FrameType::Pong && frame.request_id == id => {
-                    let token = native::ping_token(&frame.body)?;
-                    let end = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_millis() as u64;
-                    return Ok(end.saturating_sub(token));
+        let wait_pong = async {
+            loop {
+                match self.conn.recv().await? {
+                    Some(frame)
+                        if frame.frame_type == FrameType::Pong && frame.request_id == id =>
+                    {
+                        let token = native::ping_token(&frame.body)?;
+                        let end = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_millis() as u64;
+                        return Ok(end.saturating_sub(token));
+                    }
+                    Some(_) => {}
+                    None => anyhow::bail!("connection closed before the pong"),
                 }
-                Some(_) => {}
-                None => anyhow::bail!("connection closed before the pong"),
             }
+        };
+        match self.call_timeout {
+            Some(limit) => match tokio::time::timeout(limit, wait_pong).await {
+                Ok(res) => res,
+                Err(_) => {
+                    self.conn.abandon();
+                    anyhow::bail!("ping deadline exceeded; reconnect before another request")
+                }
+            },
+            None => wait_pong.await,
         }
     }
 
@@ -1117,6 +1169,33 @@ mod tests {
             .await
             .unwrap();
         assert!(result.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn call_timeout_aborts_stalled_request_and_ping() {
+        let (client_io, server_io) = duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let mut conn = spine_protocol::connection::Connection::server_handshake(
+                server_io,
+                &native::local_config(),
+                LIMIT,
+            )
+            .await
+            .unwrap();
+            // Read the request and intentionally never reply.
+            let _ = conn.recv().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let mut client = AgentClient::over(client_io)
+            .await
+            .unwrap()
+            .with_call_timeout(Duration::from_millis(80));
+        assert_eq!(client.call_timeout(), Some(Duration::from_millis(80)));
+        let err = client.namespace_status().await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        // Connection is abandoned after timeout: subsequent calls fail immediately.
+        assert!(client.ping().await.is_err());
         server.abort();
     }
 
