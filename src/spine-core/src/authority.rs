@@ -373,11 +373,10 @@ pub fn representative_commands() -> Vec<BrowserCommand> {
             peer_key: [0u8; 32],
             payload: null,
         },
-        BrowserCommand::ToolCall(spine_protocol::ToolCall {
-            name: "spine.content/hash".to_string(),
-            args: serde_json::Value::Null,
-            trace: None,
-        }),
+        BrowserCommand::ToolCall(spine_protocol::ToolCall::new(
+            "spine.content/hash",
+            serde_json::Value::Null,
+        )),
         BrowserCommand::CapabilityQuery(spine_protocol::CapabilityQuery {
             selector: spine_protocol::CapabilitySelector::All,
         }),
@@ -1399,11 +1398,7 @@ mod tests {
                 peer_key: [0u8; 32],
                 payload: null.clone(),
             },
-            BrowserCommand::ToolCall(ToolCall {
-                name: "spine.content/hash".to_string(),
-                args: null,
-                trace: None,
-            }),
+            BrowserCommand::ToolCall(ToolCall::new("spine.content/hash", null)),
             BrowserCommand::CapabilityQuery(CapabilityQuery {
                 selector: CapabilitySelector::All,
             }),

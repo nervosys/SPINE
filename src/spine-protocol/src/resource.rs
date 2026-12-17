@@ -15,6 +15,350 @@ pub const CHUNK_HASH_DOMAIN: &[u8] = b"spine/chunk-hash/v1\x00";
 /// its declared total length, and every chunk hash in sequence.
 pub const CHUNK_MANIFEST_DOMAIN: &[u8] = b"spine/chunk-manifest/v1\x00";
 
+/// Domain separator for a signed Layer 4 object provenance attestation
+/// (`docs/spec/04-objects.md`, Stage 9).
+pub const PROVENANCE_DOMAIN: &[u8] = b"spine/provenance/v1\x00";
+
+/// Signed third-party-verifiable provenance attestation for a [`TypedObject`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SignedProvenance {
+    #[serde(with = "crate::wirefmt::byte_array")]
+    pub signer: [u8; 32],
+    #[serde(with = "crate::wirefmt::byte_array")]
+    pub resource_id: [u8; 32],
+    pub schema_id: String,
+    pub content_type: String,
+    pub issued_at: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived_from: Vec<[u8; 32]>,
+    #[serde(with = "crate::wirefmt::byte_array")]
+    pub signature: [u8; 64],
+}
+
+#[derive(Serialize)]
+struct UnsignedProvenance<'a> {
+    #[serde(with = "crate::wirefmt::byte_array")]
+    signer: &'a [u8; 32],
+    #[serde(with = "crate::wirefmt::byte_array")]
+    resource_id: &'a [u8; 32],
+    schema_id: &'a str,
+    content_type: &'a str,
+    issued_at: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    derived_from: &'a Vec<[u8; 32]>,
+}
+
+impl SignedProvenance {
+    fn signing_bytes(
+        signer: &[u8; 32],
+        resource_id: &[u8; 32],
+        schema_id: &str,
+        content_type: &str,
+        issued_at: u64,
+        derived_from: &Vec<[u8; 32]>,
+    ) -> Result<Vec<u8>, String> {
+        let body = crate::cbor::to_vec(&UnsignedProvenance {
+            signer,
+            resource_id,
+            schema_id,
+            content_type,
+            issued_at,
+            derived_from,
+        })
+        .map_err(|e| format!("failed to encode provenance: {e}"))?;
+        let mut msg = Vec::with_capacity(PROVENANCE_DOMAIN.len() + body.len());
+        msg.extend_from_slice(PROVENANCE_DOMAIN);
+        msg.extend_from_slice(&body);
+        Ok(msg)
+    }
+
+    /// Sign a provenance attestation for `resource_id`, `schema_id`, and
+    /// `content_type`.
+    pub fn sign(
+        signing: &SigningKey,
+        resource_id: [u8; 32],
+        schema_id: impl Into<String>,
+        content_type: impl Into<String>,
+        issued_at: u64,
+        derived_from: Vec<[u8; 32]>,
+    ) -> Result<Self, String> {
+        let schema_id = schema_id.into();
+        let content_type = content_type.into();
+        if schema_id.is_empty() || schema_id.len() > 256 {
+            return Err("schema_id must be 1..=256 bytes".into());
+        }
+        spine_name::validate_content_type(&content_type)
+            .map_err(|e| format!("invalid content_type: {e}"))?;
+        let signer = signing.verifying_key().to_bytes();
+        let msg = Self::signing_bytes(
+            &signer,
+            &resource_id,
+            &schema_id,
+            &content_type,
+            issued_at,
+            &derived_from,
+        )?;
+        let signature = signing.sign(&msg).to_bytes();
+        Ok(Self {
+            signer,
+            resource_id,
+            schema_id,
+            content_type,
+            issued_at,
+            derived_from,
+            signature,
+        })
+    }
+
+    /// Verify strict Ed25519 signature over canonical public key and fields.
+    pub fn verify(&self) -> Result<(), String> {
+        if self.schema_id.is_empty() || self.schema_id.len() > 256 {
+            return Err("schema_id must be 1..=256 bytes".into());
+        }
+        spine_name::validate_content_type(&self.content_type)
+            .map_err(|e| format!("invalid content_type: {e}"))?;
+        let vk = spine_name::pubkey::parse(&self.signer)
+            .map_err(|_| "provenance signer is not a canonical Ed25519 public key".to_string())?;
+        let msg = Self::signing_bytes(
+            &self.signer,
+            &self.resource_id,
+            &self.schema_id,
+            &self.content_type,
+            self.issued_at,
+            &self.derived_from,
+        )?;
+        vk.verify_strict(&msg, &Signature::from_bytes(&self.signature))
+            .map_err(|_| "provenance signature verification failed".to_string())
+    }
+}
+
+/// A Layer 4 typed object carrying its schema identifier, content type,
+/// optional signed provenance attestation, and raw payload bytes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TypedObject {
+    pub schema_id: String,
+    pub content_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<SignedProvenance>,
+    #[serde(with = "crate::wirefmt::bytes")]
+    pub payload: Vec<u8>,
+}
+
+impl TypedObject {
+    /// Compute the Layer 4 content-addressed resource id committing to both
+    /// `content_type` and `payload`.
+    pub fn resource_id(&self) -> Result<[u8; 32], String> {
+        spine_name::resource_id(&self.content_type, &self.payload)
+            .map_err(|e| format!("invalid content_type: {e}"))
+    }
+
+    /// Construct a typed object signed with `signing`.
+    pub fn signed(
+        signing: &SigningKey,
+        schema_id: impl Into<String>,
+        content_type: impl Into<String>,
+        payload: Vec<u8>,
+        issued_at: u64,
+        derived_from: Vec<[u8; 32]>,
+    ) -> Result<Self, String> {
+        let schema_id = schema_id.into();
+        let content_type = content_type.into();
+        let rid = spine_name::resource_id(&content_type, &payload)
+            .map_err(|e| format!("invalid content_type: {e}"))?;
+        let provenance = SignedProvenance::sign(
+            signing,
+            rid,
+            schema_id.clone(),
+            content_type.clone(),
+            issued_at,
+            derived_from,
+        )?;
+        Ok(Self {
+            schema_id,
+            content_type,
+            provenance: Some(provenance),
+            payload,
+        })
+    }
+
+    /// Verify schema bounds, content type, and (if present) that `provenance`
+    /// has a valid strict Ed25519 signature matching this object's exact
+    /// resource ID, schema ID, and content type.
+    pub fn verify(&self) -> Result<[u8; 32], String> {
+        if self.schema_id.is_empty() || self.schema_id.len() > 256 {
+            return Err("schema_id must be 1..=256 bytes".into());
+        }
+        let rid = self.resource_id()?;
+        if let Some(prov) = &self.provenance {
+            prov.verify()?;
+            if prov.resource_id != rid {
+                return Err("provenance resource_id does not match payload".into());
+            }
+            if prov.schema_id != self.schema_id {
+                return Err("provenance schema_id does not match object".into());
+            }
+            if prov.content_type != self.content_type {
+                return Err("provenance content_type does not match object".into());
+            }
+        }
+        Ok(rid)
+    }
+}
+
+/// Manifest describing a streaming chunked object that may exceed the 8 MiB
+/// single-frame `MAX_RESOURCE_BYTES` ceiling.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChunkedObjectManifest {
+    #[serde(with = "crate::wirefmt::byte_array")]
+    pub resource_id: [u8; 32],
+    pub content_type: String,
+    pub total_bytes: u64,
+    pub chunk_size: u32,
+    pub chunk_hashes: Vec<[u8; 32]>,
+    #[serde(with = "crate::wirefmt::byte_array")]
+    pub manifest_hash: [u8; 32],
+}
+
+impl ChunkedObjectManifest {
+    /// Build a manifest from ordered chunk hashes and validate chunk sizing.
+    pub fn new(
+        resource_id: [u8; 32],
+        content_type: impl Into<String>,
+        total_bytes: u64,
+        chunk_size: u32,
+        chunk_hashes: Vec<[u8; 32]>,
+    ) -> Result<Self, String> {
+        let content_type = content_type.into();
+        spine_name::validate_content_type(&content_type)
+            .map_err(|e| format!("invalid content_type: {e}"))?;
+        if chunk_size == 0 || chunk_size > MAX_RESOURCE_CHUNK {
+            return Err(format!(
+                "chunk_size must be 1..={MAX_RESOURCE_CHUNK}, got {chunk_size}"
+            ));
+        }
+        let expected_chunks = if total_bytes == 0 {
+            0usize
+        } else {
+            total_bytes.div_ceil(u64::from(chunk_size)) as usize
+        };
+        if chunk_hashes.len() != expected_chunks {
+            return Err(format!(
+                "chunk count {} does not match expected {expected_chunks}",
+                chunk_hashes.len()
+            ));
+        }
+        let manifest_hash = chunk_manifest_hash(&resource_id, total_bytes, &chunk_hashes);
+        Ok(Self {
+            resource_id,
+            content_type,
+            total_bytes,
+            chunk_size,
+            chunk_hashes,
+            manifest_hash,
+        })
+    }
+
+    /// Verify internal consistency of `manifest_hash` and chunk count.
+    pub fn verify_manifest(&self) -> Result<(), String> {
+        spine_name::validate_content_type(&self.content_type)
+            .map_err(|e| format!("invalid content_type: {e}"))?;
+        if self.chunk_size == 0 || self.chunk_size > MAX_RESOURCE_CHUNK {
+            return Err("invalid chunk_size".into());
+        }
+        let expected_chunks = if self.total_bytes == 0 {
+            0usize
+        } else {
+            self.total_bytes.div_ceil(u64::from(self.chunk_size)) as usize
+        };
+        if self.chunk_hashes.len() != expected_chunks {
+            return Err("manifest chunk count mismatch".into());
+        }
+        let computed = chunk_manifest_hash(&self.resource_id, self.total_bytes, &self.chunk_hashes);
+        if computed != self.manifest_hash {
+            return Err("manifest_hash mismatch".into());
+        }
+        Ok(())
+    }
+}
+
+/// Streaming incremental verifier for chunked transfers beyond 8 MiB: checks
+/// every chunk's [`chunk_hash`] on arrival and accumulates the overall Layer 4
+/// resource digest (`SHA-256(RESOURCE_ID_DOMAIN || content_type || 0x00 || payload)`)
+/// using O(1) memory rather than buffering the full object.
+#[derive(Debug, Clone)]
+pub struct ChunkedObjectVerifier {
+    manifest: ChunkedObjectManifest,
+    next_index: usize,
+    received_bytes: u64,
+    hasher: Sha256,
+}
+
+impl ChunkedObjectVerifier {
+    /// Start incremental verification against a verified [`ChunkedObjectManifest`].
+    pub fn new(manifest: ChunkedObjectManifest) -> Result<Self, String> {
+        manifest.verify_manifest()?;
+        let mut hasher = Sha256::new();
+        hasher.update(spine_name::RESOURCE_ID_DOMAIN);
+        hasher.update(manifest.content_type.as_bytes());
+        hasher.update([0u8]);
+        Ok(Self {
+            manifest,
+            next_index: 0,
+            received_bytes: 0,
+            hasher,
+        })
+    }
+
+    /// Verify and feed the next chunk in order.
+    pub fn push_chunk(&mut self, offset: u64, data: &[u8]) -> Result<(), String> {
+        if self.next_index >= self.manifest.chunk_hashes.len() {
+            return Err("unexpected trailing chunk past manifest end".into());
+        }
+        if offset != self.received_bytes {
+            return Err(format!(
+                "chunk offset mismatch: expected {}, got {offset}",
+                self.received_bytes
+            ));
+        }
+        if data.is_empty() || data.len() > self.manifest.chunk_size as usize {
+            return Err("chunk length out of bounds".into());
+        }
+        let expected_hash = self.manifest.chunk_hashes[self.next_index];
+        let actual_hash = chunk_hash(&self.manifest.resource_id, offset, data);
+        if actual_hash != expected_hash {
+            return Err(format!("chunk {} digest mismatch", self.next_index));
+        }
+        self.hasher.update(data);
+        self.received_bytes = self
+            .received_bytes
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| "byte offset overflow".to_string())?;
+        if self.received_bytes > self.manifest.total_bytes {
+            return Err("streamed bytes exceed manifest total_bytes".into());
+        }
+        self.next_index += 1;
+        Ok(())
+    }
+
+    /// Finalize verification once all chunks have arrived and verify the
+    /// overall Layer 4 `resource_id`.
+    pub fn finish(self) -> Result<[u8; 32], String> {
+        if self.next_index != self.manifest.chunk_hashes.len()
+            || self.received_bytes != self.manifest.total_bytes
+        {
+            return Err("incomplete chunked transfer".into());
+        }
+        let actual_rid: [u8; 32] = self.hasher.finalize().into();
+        if actual_rid != self.manifest.resource_id {
+            return Err("assembled resource_id does not match manifest".into());
+        }
+        Ok(actual_rid)
+    }
+}
+
 /// Compute the canonical digest of one chunk of a resource:
 ///
 /// ```text
@@ -301,5 +645,68 @@ mod tests {
         let m1 = chunk_manifest_hash(&rid_a, 11, &[h0, h1]);
         assert_ne!(m1, chunk_manifest_hash(&rid_a, 11, &[h1, h0]));
         assert_ne!(m1, chunk_manifest_hash(&rid_a, 12, &[h0, h1]));
+    }
+
+    #[test]
+    fn typed_object_and_signed_provenance_verify_and_reject_tampering() {
+        let key = owner_key();
+        let obj = TypedObject::signed(
+            &key,
+            "spine.schema/article/v1",
+            "application/json",
+            br#"{"title":"hello"}"#.to_vec(),
+            1_700_000_000,
+            vec![[0xAA; 32]],
+        )
+        .unwrap();
+        let rid = obj.verify().unwrap();
+        assert_eq!(rid, obj.resource_id().unwrap());
+
+        let mut tampered = obj.clone();
+        tampered.payload.push(b' ');
+        assert!(tampered.verify().is_err());
+
+        let mut bad_schema = obj.clone();
+        bad_schema.schema_id = "spine.schema/other/v1".into();
+        assert!(bad_schema.verify().is_err());
+    }
+
+    #[test]
+    fn chunked_object_verifier_streams_beyond_single_frame_limit_in_o1_memory() {
+        let chunk_size = MAX_RESOURCE_CHUNK as usize;
+        let total_bytes = 10 * 1024 * 1024u64;
+        let content_type = "application/octet-stream";
+
+        let mut rid_hasher = Sha256::new();
+        rid_hasher.update(spine_name::RESOURCE_ID_DOMAIN);
+        rid_hasher.update(content_type.as_bytes());
+        rid_hasher.update([0u8]);
+        let chunk_count = total_bytes.div_ceil(chunk_size as u64) as usize;
+        for i in 0..chunk_count {
+            let len = (total_bytes as usize - i * chunk_size).min(chunk_size);
+            let buf = vec![(i & 0xFF) as u8; len];
+            rid_hasher.update(&buf);
+        }
+        let rid: [u8; 32] = rid_hasher.finalize().into();
+
+        let mut hashes = Vec::with_capacity(chunk_count);
+        for i in 0..chunk_count {
+            let offset = (i * chunk_size) as u64;
+            let len = (total_bytes as usize - i * chunk_size).min(chunk_size);
+            let buf = vec![(i & 0xFF) as u8; len];
+            hashes.push(chunk_hash(&rid, offset, &buf));
+        }
+
+        let manifest =
+            ChunkedObjectManifest::new(rid, content_type, total_bytes, MAX_RESOURCE_CHUNK, hashes)
+                .unwrap();
+        let mut verifier = ChunkedObjectVerifier::new(manifest).unwrap();
+        for i in 0..chunk_count {
+            let offset = (i * chunk_size) as u64;
+            let len = (total_bytes as usize - i * chunk_size).min(chunk_size);
+            let buf = vec![(i & 0xFF) as u8; len];
+            verifier.push_chunk(offset, &buf).unwrap();
+        }
+        assert_eq!(verifier.finish().unwrap(), rid);
     }
 }

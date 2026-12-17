@@ -62,6 +62,8 @@ fn main() {
                 "max_bytes": 1048576
             }),
             trace: None,
+            idempotency_key: None,
+            dry_run: None,
         }),
         FrameType::Request,
     );
@@ -106,6 +108,9 @@ fn main() {
         input_schema: schema.clone(),
         output_schema: json!({ "type": "object", "properties": { "status": { "type": "integer" }, "body": { "type": "string" } } }),
         embedding: None,
+        effect: None,
+        idempotent: None,
+        estimated_cost: None,
     };
     // A RESPONSE body is `{ok: T}`.
     row(

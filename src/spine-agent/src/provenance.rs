@@ -128,8 +128,7 @@ impl Provenance {
         }
     }
 
-    // No SDK call fetches by bare content id yet.
-    #[allow(dead_code)]
+    /// Content addressed solely by its verified Layer 4 resource id (`blob:`).
     pub(crate) fn content_addressed(
         content_hash: [u8; 32],
         content_type: &str,

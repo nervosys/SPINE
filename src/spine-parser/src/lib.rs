@@ -28,11 +28,23 @@ fn body_selector() -> &'static Selector {
     BODY_SELECTOR.get_or_init(|| Selector::parse("body").unwrap())
 }
 
+/// Optional UTF-8 byte-offset span linking a parsed element or extracted field
+/// back to its exact slice in the source document (`docs/spec/04-objects.md`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceSpan {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnifiedRepresentation {
     pub title: String,
     pub elements: Vec<Element>,
     pub metadata: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spans: Option<Vec<SourceSpan>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +222,78 @@ pub fn parse_html(html: &str) -> anyhow::Result<UnifiedRepresentation> {
         title,
         elements,
         metadata: std::collections::HashMap::new(),
+        spans: None,
+    })
+}
+
+/// Like [`parse_html`], additionally populating [`UnifiedRepresentation::spans`]
+/// with source-tagged UTF-8 byte offsets locating extracted text fragments
+/// inside `html`.
+pub fn parse_html_with_spans(
+    html: &str,
+    source_id: Option<&str>,
+) -> anyhow::Result<UnifiedRepresentation> {
+    let mut ur = parse_html(html)?;
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    let sid = source_id.map(str::to_string);
+    collect_element_spans(html, &ur.elements, &mut cursor, sid.as_deref(), &mut spans);
+    ur.spans = Some(spans);
+    Ok(ur)
+}
+
+fn collect_element_spans(
+    html: &str,
+    elements: &[Element],
+    cursor: &mut usize,
+    source_id: Option<&str>,
+    out: &mut Vec<SourceSpan>,
+) {
+    for el in elements {
+        match el {
+            Element::Text(t)
+            | Element::Heading { text: t, .. }
+            | Element::Link { text: t, .. }
+            | Element::AgentLink { text: t, .. }
+            | Element::Button { text: t, .. } => {
+                if let Some(span) = locate_span(html, t, cursor, source_id) {
+                    out.push(span);
+                }
+            }
+            Element::List { items, .. } => {
+                collect_element_spans(html, items, cursor, source_id, out);
+            }
+            Element::Container { children, .. } => {
+                collect_element_spans(html, children, cursor, source_id, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn locate_span(
+    html: &str,
+    needle: &str,
+    cursor: &mut usize,
+    source_id: Option<&str>,
+) -> Option<SourceSpan> {
+    if needle.is_empty() || *cursor > html.len() {
+        return None;
+    }
+    if let Some(rel) = html[*cursor..].find(needle) {
+        let start = *cursor + rel;
+        let end = start + needle.len();
+        *cursor = end;
+        return Some(SourceSpan {
+            byte_start: start,
+            byte_end: end,
+            source_id: source_id.map(str::to_string),
+        });
+    }
+    html.find(needle).map(|start| SourceSpan {
+        byte_start: start,
+        byte_end: start + needle.len(),
+        source_id: source_id.map(str::to_string),
     })
 }
 
@@ -820,5 +904,25 @@ mod tests {
         let ur = parse_html(html).unwrap();
         assert_eq!(ur.title, "Test");
         assert!(!ur.elements.is_empty());
+    }
+
+    #[test]
+    fn test_parse_html_with_spans_tracks_exact_source_offsets() {
+        let html = "<html><body><h1>Alpha Heading</h1><p>Beta Paragraph</p></body></html>";
+        let ur = parse_html_with_spans(html, Some("spine://blob:deadbeef/")).unwrap();
+        let spans = ur.spans.as_ref().expect("spans populated");
+        assert!(spans.len() >= 2);
+        assert_eq!(
+            &html[spans[0].byte_start..spans[0].byte_end],
+            "Alpha Heading"
+        );
+        assert_eq!(
+            spans[0].source_id.as_deref(),
+            Some("spine://blob:deadbeef/")
+        );
+        assert_eq!(
+            &html[spans[1].byte_start..spans[1].byte_end],
+            "Beta Paragraph"
+        );
     }
 }

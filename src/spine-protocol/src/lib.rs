@@ -20,8 +20,8 @@ pub mod wirefmt;
 
 pub use agentic::{
     Capability, CapabilityAdvertisement, CapabilityQuery, CapabilitySelector, DecodeHints,
-    StreamCancel, StreamData, StreamEnd, StreamEndReason, StreamRole, StreamStart, StreamToken,
-    StreamUsage, ToolCall, ToolOutcome, TraceContext,
+    EffectClass, StreamCancel, StreamData, StreamEnd, StreamEndReason, StreamRole, StreamStart,
+    StreamToken, StreamUsage, ToolCall, ToolOutcome, TraceContext,
 };
 pub use body::{Reply, WireError};
 use wirefmt::reject_null;

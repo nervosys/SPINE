@@ -588,10 +588,34 @@ where
         name: &str,
         args: serde_json::Value,
     ) -> anyhow::Result<spine_protocol::ToolOutcome> {
+        self.call_tool_with_options(name, args, None, false).await
+    }
+
+    /// Query the connected origin's live [`spine_protocol::CapabilityAdvertisement`].
+    pub async fn query_capabilities(
+        &mut self,
+        selector: spine_protocol::CapabilitySelector,
+    ) -> anyhow::Result<spine_protocol::CapabilityAdvertisement> {
+        self.send_request(BrowserCommand::CapabilityQuery(
+            spine_protocol::CapabilityQuery { selector },
+        ))
+        .await
+    }
+
+    /// Invoke a tool with an optional idempotency key and dry-run preview mode.
+    pub async fn call_tool_with_options(
+        &mut self,
+        name: &str,
+        args: serde_json::Value,
+        idempotency_key: Option<String>,
+        dry_run: bool,
+    ) -> anyhow::Result<spine_protocol::ToolOutcome> {
         let call = BrowserCommand::ToolCall(spine_protocol::ToolCall {
             name: name.into(),
             args,
             trace: None,
+            idempotency_key,
+            dry_run: dry_run.then_some(true),
         });
         let reply = tokio::time::timeout(
             std::time::Duration::from_secs(30),

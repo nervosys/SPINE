@@ -122,6 +122,19 @@ impl RecordStore {
         }
     }
 
+    /// Find a fresh, non-tombstone record whose `content_hash` matches `hash`,
+    /// preferring the lexicographically smallest canonical name for determinism.
+    pub fn get_by_content_hash(&self, hash: &[u8; 32], now: u64) -> Option<&NameRecord> {
+        self.by_key
+            .values()
+            .filter(|rec| {
+                !rec.is_tombstone()
+                    && !rec.is_expired(now)
+                    && rec.content_hash.as_ref() == Some(hash)
+            })
+            .min_by(|a, b| a.name.to_string().cmp(&b.name.to_string()))
+    }
+
     /// How many records this store will hold.
     pub fn capacity(&self) -> usize {
         self.capacity

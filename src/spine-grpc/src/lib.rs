@@ -129,11 +129,7 @@ fn selector_matches(selector: &str, uri: &str) -> bool {
 
 /// Build a SPINE [`ToolCall`] from a protobuf `CallTool` request.
 pub fn request_to_tool_call(req: &CallToolRequest) -> ToolCall {
-    ToolCall {
-        name: req.name.clone(),
-        args: string_to_json(&req.args_json),
-        trace: None,
-    }
+    ToolCall::new(req.name.clone(), string_to_json(&req.args_json))
 }
 
 /// Map a SPINE [`ToolOutcome`] to a protobuf `CallTool` response. `id` is the
@@ -293,6 +289,9 @@ mod tests {
                     input_schema: json!({"type": "object"}),
                     output_schema: json!({"type": "object"}),
                     embedding: None,
+                    effect: None,
+                    idempotent: None,
+                    estimated_cost: None,
                 },
                 Capability {
                     uri: "agent.fs/read".into(),
@@ -300,6 +299,9 @@ mod tests {
                     input_schema: json!({"type": "object"}),
                     output_schema: serde_json::Value::Null,
                     embedding: None,
+                    effect: None,
+                    idempotent: None,
+                    estimated_cost: None,
                 },
             ],
         }

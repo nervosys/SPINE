@@ -38,6 +38,9 @@ fn advertisement() -> CapabilityAdvertisement {
             }),
             output_schema: json!({"type": "object", "properties": {"sum": {"type": "integer"}}}),
             embedding: None,
+            effect: None,
+            idempotent: None,
+            estimated_cost: None,
         }],
     }
 }

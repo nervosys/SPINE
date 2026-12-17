@@ -611,6 +611,130 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AgentClient<S> {
         Ok(Labelled::new(resource.data, label))
     }
 
+    /// Read a content-addressed blob directly from the connected node by its
+    /// Layer 4 resource id (`hash`), verifying `resource_id(&content_type, &data) == hash`
+    /// and returning [`Provenance::content_addressed`].
+    pub async fn read_blob(
+        &mut self,
+        hash: [u8; 32],
+        budget: Option<FetchBudget>,
+    ) -> Result<Labelled<Vec<u8>>> {
+        let mut data = Vec::new();
+        let mut expected_total = None;
+        let mut content_type = None;
+        let first_chunk = first_chunk_request(budget);
+        loop {
+            let want = if data.is_empty() {
+                first_chunk
+            } else {
+                MAX_RESOURCE_CHUNK
+            };
+            let chunk: ResourceChunk = tokio::time::timeout(
+                Duration::from_secs(30),
+                self.send_request(BrowserCommand::ReadResource {
+                    hash,
+                    offset: data.len() as u64,
+                    max_bytes: want,
+                }),
+            )
+            .await
+            .context("resource transfer timeout")??;
+            ensure!(chunk.hash == hash, "resource chunk hash mismatch");
+            ensure!(
+                chunk.offset == data.len() as u64,
+                "resource chunk offset mismatch"
+            );
+            ensure!(
+                chunk.total_bytes <= MAX_RESOURCE_BYTES as u64
+                    && chunk.data.len() <= MAX_RESOURCE_CHUNK as usize,
+                "resource exceeds transfer bounds"
+            );
+            ensure!(
+                expected_total.is_none_or(|n| n == chunk.total_bytes),
+                "resource size changed during transfer"
+            );
+            ensure!(
+                content_type
+                    .as_ref()
+                    .is_none_or(|t| t == &chunk.content_type),
+                "content type changed during transfer"
+            );
+            admit_chunk(
+                budget,
+                &chunk.content_type,
+                chunk.total_bytes,
+                (data.len() as u64).saturating_add(chunk.data.len() as u64),
+            )?;
+            expected_total = Some(chunk.total_bytes);
+            content_type = Some(chunk.content_type);
+            data.extend_from_slice(&chunk.data);
+            ensure!(
+                data.len() as u64 <= chunk.total_bytes,
+                "resource exceeds declared size"
+            );
+            ensure!(
+                chunk.complete == (data.len() as u64 == chunk.total_bytes),
+                "incorrect terminal resource chunk"
+            );
+            if chunk.complete {
+                break;
+            }
+            ensure!(!chunk.data.is_empty(), "resource transfer made no progress");
+        }
+        let content_type = content_type.unwrap_or_default();
+        check_assembled(&hash, &content_type, &data)?;
+        let label = Provenance::content_addressed(hash, &content_type, data.len() as u64);
+        Ok(Labelled::new(data, label))
+    }
+
+    /// Fetch a `spine://blob:<hex>/` URI directly by content address, verifying
+    /// its Layer 4 resource id and attaching [`Provenance::content_addressed`].
+    pub async fn fetch_blob(
+        &mut self,
+        blob_uri: &spine_name::SpineUri,
+        budget: Option<FetchBudget>,
+    ) -> Result<Labelled<Vec<u8>>> {
+        let spine_name::Authority::Blob(hash) = blob_uri.authority() else {
+            anyhow::bail!("fetch_blob requires a spine://blob:<hex>/ URI");
+        };
+        self.read_blob(*hash, budget).await
+    }
+
+    /// Budgeted representation selection over a record and its `Rel::Alternate`
+    /// links (`docs/spec/04-objects.md`): tries the primary record within
+    /// `budget` first; if that fails with [`BudgetError::OverBudget`] (or is
+    /// unavailable), tries each `Rel::Alternate` target in link order and
+    /// returns the first verified representation that fits within `budget`.
+    pub async fn fetch_best_alternate(
+        &mut self,
+        record: &NameRecord,
+        policy: FetchPolicy,
+        budget: FetchBudget,
+    ) -> Result<Labelled<Vec<u8>>> {
+        let mut last_err = match self.read_resource_within(record.clone(), budget).await {
+            Ok(labelled) => return Ok(labelled),
+            Err(err) => err,
+        };
+        for link in &record.links {
+            if link.rel != spine_name::Rel::Alternate {
+                continue;
+            }
+            let target_str = link.target.to_string();
+            let attempt = match link.target.authority() {
+                spine_name::Authority::Blob(hash) => self.read_blob(*hash, Some(budget)).await,
+                _ => {
+                    self.fetch_resource_within_with(&target_str, policy, budget)
+                        .await
+                }
+            };
+            match attempt {
+                Ok(labelled) => return Ok(labelled),
+                Err(err) => last_err = err,
+            }
+        }
+        Err(last_err)
+    }
+
     /// [`Self::fetch_resource_labelled`] within a [`FetchBudget`], with the
     /// default destination policy. See [`Self::fetch_resource_within_with_log`].
     pub async fn fetch_resource_within(

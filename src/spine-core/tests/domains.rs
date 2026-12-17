@@ -58,6 +58,10 @@ fn domains() -> Vec<(&'static str, &'static [u8])> {
             spine_protocol::resource::CHUNK_MANIFEST_DOMAIN,
         ),
         (
+            "PROVENANCE_DOMAIN",
+            spine_protocol::resource::PROVENANCE_DOMAIN,
+        ),
+        (
             "MESH_TASK_SESSION_DOMAIN",
             spine_protocol::tasks::MESH_TASK_SESSION_DOMAIN,
         ),

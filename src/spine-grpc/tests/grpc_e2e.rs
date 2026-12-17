@@ -22,6 +22,9 @@ fn agent() -> SpineAgent {
             input_schema: json!({"type": "object"}),
             output_schema: json!({"type": "object"}),
             embedding: None,
+            effect: None,
+            idempotent: None,
+            estimated_cost: None,
         }],
     };
     SpineAgent::new(ad, |call: ToolCall| {

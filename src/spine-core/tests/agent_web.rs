@@ -754,6 +754,9 @@ async fn signed_mesh_tasks_dependencies_knowledge_restart_and_authorization() {
             dependencies: vec![],
             input_from: None,
             timeout_secs: 300,
+            idempotency_key: None,
+            effect: None,
+            dry_run: None,
         };
         let second = TaskSpec {
             id: uuid::Uuid::new_v4(),
@@ -765,6 +768,9 @@ async fn signed_mesh_tasks_dependencies_knowledge_restart_and_authorization() {
                 pointer: "/sha256".into(),
             }),
             timeout_secs: 300,
+            idempotency_key: None,
+            effect: None,
+            dry_run: None,
         };
         let submit = serde_json::to_value(TaskOperation::Submit {
             spec: first.clone(),

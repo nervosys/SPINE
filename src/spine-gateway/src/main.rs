@@ -1060,6 +1060,90 @@ async fn ready(State(state): State<Arc<AppState>>) -> Json<ReadyResponse> {
     })
 }
 
+/// Request payload for `POST /v1/tools` forwarding to the live `spine-core` origin.
+#[derive(Deserialize)]
+struct ToolInvokeReq {
+    name: String,
+    #[serde(default)]
+    args: serde_json::Value,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+    /// Optional caller origin (`"model"` enables strict effect-class gating so
+    /// model-emitted tool calls cannot invoke mutating/unknown tools without
+    /// explicit `allow_mutating`).
+    #[serde(default)]
+    caller: Option<String>,
+    #[serde(default)]
+    allow_mutating: bool,
+}
+
+/// Query the live `spine-core` origin's advertised capabilities (`GET /v1/capabilities`).
+async fn list_origin_capabilities(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<spine_protocol::CapabilityAdvertisement>, (StatusCode, Json<ErrorResponse>)> {
+    let ad = names::with_origin(&state, |client| {
+        Box::pin(async move {
+            client
+                .query_capabilities(spine_protocol::CapabilitySelector::All)
+                .await
+        })
+    })
+    .await
+    .map_err(|e| names::upstream(&state, e))?;
+    Ok(Json(ad))
+}
+
+/// Invoke a tool on the live `spine-core` origin (`POST /v1/tools`), honouring
+/// idempotency keys, dry-run previews, and model-issued tool-call effect gating.
+async fn invoke_origin_tool(
+    State(state): State<Arc<AppState>>,
+    crate::bounded_json::BoundedJson(req): crate::bounded_json::BoundedJson<ToolInvokeReq>,
+) -> Result<Json<spine_protocol::ToolOutcome>, (StatusCode, Json<ErrorResponse>)> {
+    if req.caller.as_deref() == Some("model") {
+        let ad = names::with_origin(&state, |client| {
+            Box::pin(async move {
+                client
+                    .query_capabilities(spine_protocol::CapabilitySelector::All)
+                    .await
+            })
+        })
+        .await
+        .map_err(|e| names::upstream(&state, e))?;
+        let cap = ad.capabilities.iter().find(|c| c.uri == req.name);
+        let probe = spine_protocol::ToolCall {
+            name: req.name.clone(),
+            args: req.args.clone(),
+            trace: None,
+            idempotency_key: req.idempotency_key.clone(),
+            dry_run: req.dry_run.then_some(true),
+        };
+        if let Err(reason) =
+            spine_core::tools::gate_model_tool_call(&probe, cap, req.allow_mutating)
+        {
+            return Err(err(StatusCode::FORBIDDEN, reason));
+        }
+    }
+    let name = req.name;
+    let args = req.args;
+    let idempotency_key = req.idempotency_key;
+    let dry_run = req.dry_run;
+    let outcome = names::with_origin(&state, move |client| {
+        let name = name.clone();
+        let args = args.clone();
+        let idempotency_key = idempotency_key.clone();
+        Box::pin(async move {
+            client
+                .call_tool_with_options(&name, args, idempotency_key, dry_run)
+                .await
+        })
+    })
+    .await
+    .map_err(|e| names::upstream(&state, e))?;
+    Ok(Json(outcome))
+}
+
 /// Prometheus-compatible metrics endpoint
 async fn metrics(State(state): State<Arc<AppState>>) -> Response {
     let uptime = state.start_time.elapsed().as_secs();
@@ -1163,6 +1247,8 @@ fn build_router(state: Arc<AppState>, mode: auth::AuthMode) -> Router {
             post(model::chat_completions).layer(big_json()),
         )
         .route("/v1/agentic/capabilities", get(agentic_sse::capabilities))
+        .route("/v1/capabilities", get(list_origin_capabilities))
+        .route("/v1/tools", post(invoke_origin_tool).layer(big_json()))
         // Neural encoder-decoder protocols — embeddings + codec catalog.
         .route(
             "/v1/embeddings",

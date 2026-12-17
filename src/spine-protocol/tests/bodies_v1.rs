@@ -323,6 +323,8 @@ fn table() -> Vec<(&'static str, BrowserCommand, Value)> {
                 name: "spine.content/hash".into(),
                 args: json!({"text": "abc"}),
                 trace: Some(sample_trace()),
+                idempotency_key: None,
+                dry_run: None,
             }),
             json!({"hash": "ba7816bf"}),
         ),
@@ -413,11 +415,7 @@ fn variants() -> Vec<BrowserCommand> {
             offset: u64::MAX,
             max_bytes: u32::MAX,
         },
-        BrowserCommand::ToolCall(ToolCall {
-            name: "t".into(),
-            args: json!(null),
-            trace: None,
-        }),
+        BrowserCommand::ToolCall(ToolCall::new("t", json!(null))),
         BrowserCommand::CapabilityQuery(CapabilityQuery {
             selector: CapabilitySelector::Exact("spine:cap/web/scraping".into()),
         }),
@@ -647,6 +645,9 @@ fn typed_results_agree_with_the_json_shaped_ones() {
             input_schema: json!({"type": "object"}),
             output_schema: json!({"type": "object"}),
             embedding: Some(vec![0.5, -0.25]),
+            effect: None,
+            idempotent: None,
+            estimated_cost: None,
         }],
     };
     let resolutions = [
@@ -861,11 +862,7 @@ fn stream_and_agentic_bodies_roundtrip_through_the_stream_codec() {
         }),
         Message::StreamToken(StreamToken {
             seq: 3,
-            data: StreamData::ToolCall(ToolCall {
-                name: "t".into(),
-                args: json!({"a": 1}),
-                trace: None,
-            }),
+            data: StreamData::ToolCall(ToolCall::new("t", json!({"a": 1}))),
             usage: None,
         }),
         Message::StreamEnd(StreamEnd {

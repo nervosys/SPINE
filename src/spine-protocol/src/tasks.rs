@@ -90,6 +90,15 @@ pub struct TaskSpec {
     pub input_from: Option<TaskInput>,
     /// Deadline from submission, including dependency waiting time.
     pub timeout_secs: u32,
+    /// Optional idempotency key propagated to tool execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// Optional declared side-effect class for policy enforcement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<crate::EffectClass>,
+    /// Optional dry-run preview mode (validates and previews without side effects).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

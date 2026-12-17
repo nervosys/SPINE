@@ -589,6 +589,15 @@ impl Resolver for LocalResolver {
             return Ok(Resolution::new(record, Provenance::Address));
         }
 
+        // A `blob:` name resolves to any locally held, fresh, non-tombstone
+        // record binding that content-addressed resource id (Layer 4).
+        if let Authority::Blob(hash) = uri.authority() {
+            if let Some(local) = self.store.lock().unwrap().get_by_content_hash(hash, now) {
+                return Ok(Resolution::new(local.clone(), Provenance::Local));
+            }
+            return Err(NameError::NotFound(uri.to_string()));
+        }
+
         // A name whose succession log retires it, or two of whose logs conflict,
         // answers with that, whatever the cache or store holds. For a name with
         // no log the book is empty and this is one comparison.
@@ -1104,5 +1113,29 @@ mod tests {
             Err(NameError::NotFound(_))
         ));
         assert_eq!(r.published_records().unwrap(), vec![good]);
+    }
+
+    #[tokio::test]
+    async fn blob_uri_resolves_to_matching_local_record_or_not_found() {
+        let r = LocalResolver::at_time(1_010);
+        let key = SigningKey::from_bytes(&[77; 32]);
+        let rid = crate::resource_id("text/plain", b"blob payload").unwrap();
+        let mut rec = NameRecord::new(SpineUri::did(key.verifying_key().to_bytes()), 1, 1_000)
+            .unwrap()
+            .with_ttl(100)
+            .with_content_hash(rid);
+        rec.sign(&key).unwrap();
+        r.publish(rec.clone()).unwrap();
+
+        let blob_uri = SpineUri::blob(rid);
+        let res = r.resolve(&blob_uri).await.unwrap();
+        assert_eq!(res.record, rec);
+        assert_eq!(res.provenance, Provenance::Local);
+
+        let missing = SpineUri::blob([0xEE; 32]);
+        assert!(matches!(
+            r.resolve(&missing).await,
+            Err(NameError::NotFound(_))
+        ));
     }
 }

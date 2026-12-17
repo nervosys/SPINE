@@ -61,6 +61,8 @@ fn sample_tool_call() -> BrowserCommand {
             "max_bytes": 1048576
         }),
         trace: None,
+        idempotency_key: None,
+        dry_run: None,
     })
 }
 
@@ -102,6 +104,9 @@ fn sample_capability_ad() -> Reply<CapabilityAdvertisement> {
         input_schema: schema.clone(),
         output_schema: json!({ "type": "object", "properties": { "status": { "type": "integer" }, "body": { "type": "string" } } }),
         embedding: None,
+        effect: None,
+        idempotent: None,
+        estimated_cost: None,
     };
     Reply::Ok(CapabilityAdvertisement {
         agent_id: "did:spine:ed25519:7Hk9...4Qm".into(),

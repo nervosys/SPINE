@@ -125,6 +125,16 @@ pub struct DecodeHints {
 // Tool calling (MCP-shaped)
 // =============================================================================
 
+/// Declared side-effect class for a capability, tool call, or task
+/// (`docs/spec/05-interaction.md`, aligned with Layer 3 authority effect classes).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectClass {
+    Read,
+    Reversible,
+    Irreversible,
+}
+
 /// The body of the `tool_call` command. The caller correlates the reply with
 /// the frame header's request id; there is no id here.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -146,6 +156,43 @@ pub struct ToolCall {
         skip_serializing_if = "Option::is_none"
     )]
     pub trace: Option<TraceContext>,
+    /// Optional caller-supplied idempotency key (`1..=128` bytes). When set,
+    /// retries with identical `(name, idempotency_key, args)` replay the cached
+    /// outcome without re-executing side effects; reusing the key with
+    /// different arguments is refused.
+    #[serde(
+        default,
+        deserialize_with = "reject_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub idempotency_key: Option<String>,
+    /// Optional dry-run preview request. When `Some(true)`, the origin
+    /// validates the tool name and arguments and returns a deterministic
+    /// preview without performing side effects.
+    #[serde(
+        default,
+        deserialize_with = "reject_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dry_run: Option<bool>,
+}
+
+impl ToolCall {
+    /// Construct a minimal tool call with no trace, idempotency key, or dry-run flag.
+    pub fn new(name: impl Into<String>, args: serde_json::Value) -> Self {
+        Self {
+            name: name.into(),
+            args,
+            trace: None,
+            idempotency_key: None,
+            dry_run: None,
+        }
+    }
+
+    /// True when the caller requested dry-run preview mode.
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run == Some(true)
+    }
 }
 
 /// Either a structured success payload or a typed error: the Rust form of a
@@ -421,6 +468,29 @@ pub struct Capability {
         skip_serializing_if = "Option::is_none"
     )]
     pub embedding: Option<Vec<f32>>,
+    /// Optional declared side-effect class (`read`, `reversible`, `irreversible`).
+    #[serde(
+        default,
+        deserialize_with = "reject_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub effect: Option<EffectClass>,
+    /// Optional declaration of whether repeated invocations with identical inputs
+    /// are naturally idempotent.
+    #[serde(
+        default,
+        deserialize_with = "reject_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub idempotent: Option<bool>,
+    /// Optional declared unit cost estimate (informational; Layer 3 authority
+    /// enforces server-measured floors).
+    #[serde(
+        default,
+        deserialize_with = "reject_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub estimated_cost: Option<u64>,
 }
 
 // =============================================================================
@@ -536,14 +606,12 @@ mod tests {
 
     #[test]
     fn tool_call_round_trip() {
-        let call = ToolCall {
-            name: "fetch_url".into(),
-            args: json!({"url": "https://example.com"}),
-            trace: None,
-        };
+        let call = ToolCall::new("fetch_url", json!({"url": "https://example.com"}));
         round_trip(&call);
         let traced = ToolCall {
             trace: Some(trace()),
+            idempotency_key: Some("idem-1".into()),
+            dry_run: Some(true),
             ..call
         };
         round_trip(&traced);
@@ -654,11 +722,7 @@ mod tests {
         // Function-calling mid-stream.
         let tok = StreamToken {
             seq: 12,
-            data: StreamData::ToolCall(ToolCall {
-                name: "search".into(),
-                args: json!({"q": "rust async"}),
-                trace: None,
-            }),
+            data: StreamData::ToolCall(ToolCall::new("search", json!({"q": "rust async"}))),
             usage: None,
         };
         round_trip(&tok);
@@ -690,6 +754,9 @@ mod tests {
                 output_schema: json!({"type": "object",
                                      "properties": {"body": {"type": "string"}}}),
                 embedding: Some(vec![0.5; 8]),
+                effect: Some(EffectClass::Read),
+                idempotent: Some(true),
+                estimated_cost: Some(1),
             }],
         };
         round_trip(&ad);
@@ -760,11 +827,7 @@ mod tests {
         use crate::{BrowserCommand, Message, Reply, WireError};
 
         let cases: Vec<Message> = vec![
-            Message::Command(BrowserCommand::ToolCall(ToolCall {
-                name: "tool".into(),
-                args: json!(null),
-                trace: None,
-            })),
+            Message::Command(BrowserCommand::ToolCall(ToolCall::new("tool", json!(null)))),
             Message::Command(BrowserCommand::CapabilityQuery(CapabilityQuery {
                 selector: CapabilitySelector::All,
             })),

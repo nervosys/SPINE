@@ -76,6 +76,9 @@ pub struct ExtractedData {
     pub fields: HashMap<String, DataValue>,
     /// Non-fatal problems encountered during extraction.
     pub warnings: Vec<String>,
+    /// Optional per-field byte spans into the source HTML (`extract_with_spans`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_spans: Option<HashMap<String, crate::SourceSpan>>,
 }
 
 /// Errors that prevent extraction.
@@ -153,7 +156,34 @@ impl SchemaRegistry {
             schema_name: schema_name.to_string(),
             fields,
             warnings,
+            field_spans: None,
         })
+    }
+
+    /// Like [`Self::extract`], also populating [`ExtractedData::field_spans`]
+    /// with UTF-8 byte offsets of each extracted text/URL field inside `html`.
+    pub fn extract_with_spans(
+        &self,
+        html: &str,
+        schema_name: &str,
+        source_id: Option<&str>,
+    ) -> Result<ExtractedData, ExtractionError> {
+        let mut extracted = self.extract(html, schema_name)?;
+        let mut spans = HashMap::new();
+        for (name, val) in &extracted.fields {
+            let needle = match val {
+                DataValue::Text(s) | DataValue::Url(s) => Some(s.as_str()),
+                _ => None,
+            };
+            if let Some(needle) = needle {
+                let mut cursor = 0usize;
+                if let Some(span) = crate::locate_span(html, needle, &mut cursor, source_id) {
+                    spans.insert(name.clone(), span);
+                }
+            }
+        }
+        extracted.field_spans = Some(spans);
+        Ok(extracted)
     }
 }
 

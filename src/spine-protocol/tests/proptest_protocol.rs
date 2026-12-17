@@ -110,8 +110,15 @@ fn arb_trace() -> impl Strategy<Value = TraceContext> {
 }
 
 fn arb_tool_call() -> impl Strategy<Value = ToolCall> {
-    (arb_text(), arb_json(), prop::option::of(arb_trace()))
-        .prop_map(|(name, args, trace)| ToolCall { name, args, trace })
+    (arb_text(), arb_json(), prop::option::of(arb_trace())).prop_map(|(name, args, trace)| {
+        ToolCall {
+            name,
+            args,
+            trace,
+            idempotency_key: None,
+            dry_run: None,
+        }
+    })
 }
 
 fn arb_instruction() -> impl Strategy<Value = Instruction> {
@@ -169,6 +176,9 @@ fn arb_capability() -> impl Strategy<Value = Capability> {
                 input_schema,
                 output_schema,
                 embedding,
+                effect: None,
+                idempotent: None,
+                estimated_cost: None,
             },
         )
 }

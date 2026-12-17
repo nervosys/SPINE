@@ -155,6 +155,8 @@ fn bench_wire_codec(c: &mut Criterion) {
             "timeout_ms": 30000
         }),
         trace: None,
+        idempotency_key: None,
+        dry_run: None,
     });
 
     fn run<T: Serialize + DeserializeOwned>(

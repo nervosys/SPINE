@@ -360,7 +360,7 @@ type OriginFut<'a, T> =
 /// A connection is returned to the pool only after a successful call. One that
 /// failed is dropped: it may be half-closed or stopped mid-frame, and handing it
 /// to the next request would spread one failure across two.
-async fn with_origin<T, F>(state: &AppState, mut op: F) -> anyhow::Result<T>
+pub(crate) async fn with_origin<T, F>(state: &AppState, mut op: F) -> anyhow::Result<T>
 where
     F: for<'a> FnMut(&'a mut AgentClient<TcpStream>) -> OriginFut<'a, T>,
 {
@@ -392,7 +392,7 @@ where
 /// Map an origin failure to a gateway response: 502, or 403 when the gateway
 /// holds credentials and the node refused the command for lack of authority
 /// (`AppState::backend_error`).
-fn upstream(state: &AppState, e: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
+pub(crate) fn upstream(state: &AppState, e: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
     state.backend_error(&e)
 }
 

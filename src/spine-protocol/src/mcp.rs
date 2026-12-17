@@ -175,11 +175,7 @@ pub fn tool_result_to_call_result(outcome: &ToolOutcome) -> CallToolResult {
 /// Build a SPINE [`ToolCall`] from MCP `tools/call` params. The JSON-RPC id
 /// stays in the JSON-RPC layer; a SPINE call is correlated by its frame.
 pub fn call_params_to_tool_call(params: &CallToolParams) -> ToolCall {
-    ToolCall {
-        name: params.name.clone(),
-        args: params.arguments.clone(),
-        trace: None,
-    }
+    ToolCall::new(params.name.clone(), params.arguments.clone())
 }
 
 /// Build MCP `tools/call` params from a SPINE [`ToolCall`] (SPINE-as-MCP-client).
@@ -483,6 +479,9 @@ mod tests {
                 input_schema: json!({"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}),
                 output_schema: json!({"type": "object"}),
                 embedding: None,
+                effect: None,
+                idempotent: None,
+                estimated_cost: None,
             }],
         }
     }
@@ -575,11 +574,7 @@ mod tests {
     #[test]
     fn client_roundtrip_ok() {
         // SPINE-as-client: build a request, get an MCP result back, interpret it.
-        let call = ToolCall {
-            name: "t".into(),
-            args: json!({"a": 1}),
-            trace: None,
-        };
+        let call = ToolCall::new("t", json!({"a": 1}));
         let req = tool_call_to_request(&call);
         assert_eq!(req.name, "t");
         let mcp_result = CallToolResult {

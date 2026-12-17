@@ -252,6 +252,8 @@ struct BrowserState {
     /// shared by the local resolver, the mesh service and the renewal task.
     /// `None` when it is 0: no stamp is looked at.
     admission: Option<Arc<spine_name::AdmissionPolicy>>,
+    /// Bounded idempotency cache for native `tool_call` invocations (Stage 9).
+    tool_idempotency: spine_core::tools::ToolIdempotencyCache,
 }
 
 impl KnowledgeEntry {
@@ -2366,6 +2368,7 @@ async fn main() -> Result<()> {
         namespace_counters,
         authority,
         admission,
+        tool_idempotency: spine_core::tools::ToolIdempotencyCache::new(),
     });
 
     if state.authority.revocations_feed_name().is_some() {
@@ -3696,7 +3699,9 @@ async fn answer_job(
         }
         BrowserCommand::ToolCall(call) => {
             let outcome = if state.check_rate_limit(&tool_rate.id) {
-                spine_core::tools::invoke(call)
+                state
+                    .tool_idempotency
+                    .invoke(call, spine_core::tools::invoke)
             } else {
                 // Not run: no receipt for it.
                 authorized.take();
@@ -3885,6 +3890,7 @@ mod tests {
             namespace_counters: Arc::new(namespace::NamespaceCounters::default()),
             authority,
             admission: None,
+            tool_idempotency: spine_core::tools::ToolIdempotencyCache::new(),
         })
     }
 

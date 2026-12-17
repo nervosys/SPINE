@@ -301,6 +301,9 @@ pub async fn capabilities() -> Json<serde_json::Value> {
                     }
                 }),
                 embedding: None,
+                effect: Some(spine_protocol::EffectClass::Read),
+                idempotent: Some(true),
+                estimated_cost: Some(1),
             },
             Capability {
                 uri: "spine:cap/compute/hls".into(),
@@ -315,6 +318,9 @@ pub async fn capabilities() -> Json<serde_json::Value> {
                     "properties": {"result": {}}
                 }),
                 embedding: None,
+                effect: Some(spine_protocol::EffectClass::Reversible),
+                idempotent: Some(false),
+                estimated_cost: Some(5),
             },
             Capability {
                 uri: "spine:cap/llm/chat".into(),
@@ -335,6 +341,9 @@ pub async fn capabilities() -> Json<serde_json::Value> {
                     }
                 }),
                 embedding: None,
+                effect: Some(spine_protocol::EffectClass::Read),
+                idempotent: Some(false),
+                estimated_cost: Some(1),
             },
         ],
     };
@@ -451,11 +460,7 @@ mod tests {
 
     #[test]
     fn tool_call_token_uses_tool_calls_delta() {
-        let tc = spine_protocol::ToolCall {
-            name: "search".into(),
-            args: json!({"q": "rust"}),
-            trace: None,
-        };
+        let tc = spine_protocol::ToolCall::new("search", json!({"q": "rust"}));
         let tok = StreamToken {
             seq: 0,
             data: StreamData::ToolCall(tc),

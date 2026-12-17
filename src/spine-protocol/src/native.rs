@@ -551,11 +551,10 @@ mod tests {
                 offset: 0,
                 max_bytes: 10,
             },
-            BrowserCommand::ToolCall(ToolCall {
-                name: "spine.content/hash".to_string(),
-                args: json!({"text": "x", "n": 1, "f": 0.5}),
-                trace: None,
-            }),
+            BrowserCommand::ToolCall(ToolCall::new(
+                "spine.content/hash",
+                json!({"text": "x", "n": 1, "f": 0.5}),
+            )),
             BrowserCommand::CapabilityQuery(CapabilityQuery {
                 selector: CapabilitySelector::All,
             }),

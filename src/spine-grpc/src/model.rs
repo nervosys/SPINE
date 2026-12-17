@@ -32,14 +32,29 @@ pub struct ChatRequest {
     pub prompt: String,
 }
 
+/// One incremental OpenAI-compatible `tool_calls` fragment decoded from SSE.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallDelta {
+    /// Tool call index within the completion choice.
+    pub index: usize,
+    /// Tool call id (present on the first chunk for this index).
+    pub id: Option<String>,
+    /// Function/tool name (present on the first chunk for this index).
+    pub name: Option<String>,
+    /// Incremental JSON arguments fragment.
+    pub arguments_fragment: String,
+}
+
 /// One streamed increment of a completion.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatDelta {
-    /// Text fragment for this step (empty on the terminal delta).
+    /// Text fragment for this step (empty on the terminal or tool-only delta).
     pub text: String,
+    /// Incremental model-emitted tool call fragments, if any.
+    pub tool_calls: Vec<ToolCallDelta>,
     /// True only for the final delta.
     pub done: bool,
-    /// Finish reason on the terminal delta (`stop`, `length`, …).
+    /// Finish reason on the terminal delta (`stop`, `length`, `tool_calls`, …).
     pub finish_reason: Option<String>,
 }
 
@@ -48,6 +63,16 @@ impl ChatDelta {
     pub fn text(s: impl Into<String>) -> Self {
         Self {
             text: s.into(),
+            tool_calls: Vec::new(),
+            done: false,
+            finish_reason: None,
+        }
+    }
+    /// A tool-call fragment delta.
+    pub fn tool_calls(tool_calls: Vec<ToolCallDelta>) -> Self {
+        Self {
+            text: String::new(),
+            tool_calls,
             done: false,
             finish_reason: None,
         }
@@ -56,6 +81,7 @@ impl ChatDelta {
     pub fn done(reason: impl Into<String>) -> Self {
         Self {
             text: String::new(),
+            tool_calls: Vec::new(),
             done: true,
             finish_reason: Some(reason.into()),
         }
@@ -131,6 +157,26 @@ struct SseChoice {
 struct SseDelta {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<SseToolCall>,
+}
+
+#[derive(Deserialize, Default)]
+struct SseToolCall {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<SseFunctionCall>,
+}
+
+#[derive(Deserialize, Default)]
+struct SseFunctionCall {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
 }
 
 /// Incremental decoder for OpenAI-style `text/event-stream` chat output.
@@ -179,6 +225,23 @@ impl SseDecoder {
                         if !text.is_empty() {
                             out.push(ChatDelta::text(text));
                         }
+                    }
+                    if !choice.delta.tool_calls.is_empty() {
+                        let calls = choice
+                            .delta
+                            .tool_calls
+                            .into_iter()
+                            .map(|tc| ToolCallDelta {
+                                index: tc.index,
+                                id: tc.id,
+                                name: tc.function.as_ref().and_then(|f| f.name.clone()),
+                                arguments_fragment: tc
+                                    .function
+                                    .and_then(|f| f.arguments)
+                                    .unwrap_or_default(),
+                            })
+                            .collect();
+                        out.push(ChatDelta::tool_calls(calls));
                     }
                     if let Some(reason) = choice.finish_reason {
                         if !self.finished {
@@ -414,5 +477,27 @@ mod tests {
                 .collect()
                 .await;
         assert!(matches!(results[0], Err(ChatError::Transport(_))));
+    }
+
+    #[test]
+    fn sse_decoder_preserves_openai_tool_call_deltas() {
+        let mut dec = SseDecoder::new();
+        let deltas = dec.push(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"spine.content/hash\",\"arguments\":\"{\\\"text\\\":\\\"hi\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\
+             data: [DONE]\n",
+        );
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(deltas[0].tool_calls.len(), 1);
+        assert_eq!(deltas[0].tool_calls[0].id.as_deref(), Some("call_1"));
+        assert_eq!(
+            deltas[0].tool_calls[0].name.as_deref(),
+            Some("spine.content/hash")
+        );
+        assert_eq!(
+            deltas[0].tool_calls[0].arguments_fragment,
+            "{\"text\":\"hi\"}"
+        );
+        assert!(deltas[1].done);
+        assert_eq!(deltas[1].finish_reason.as_deref(), Some("tool_calls"));
     }
 }

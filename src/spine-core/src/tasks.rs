@@ -515,6 +515,8 @@ impl TaskService {
                 name: record.spec.tool.clone(),
                 args: record.spec.args,
                 trace: None,
+                idempotency_key: record.spec.idempotency_key.clone(),
+                dry_run: record.spec.dry_run,
             };
             let remaining = u64::from(record.spec.timeout_secs)
                 .saturating_sub(now().saturating_sub(record.created_at))
@@ -703,6 +705,9 @@ mod tests {
             dependencies: vec![],
             input_from: None,
             timeout_secs: 300,
+            idempotency_key: None,
+            effect: None,
+            dry_run: None,
         }
     }
     fn open_store(dir: &tempfile::TempDir, owners: u8) -> TaskService {
