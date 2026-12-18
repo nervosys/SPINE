@@ -1242,7 +1242,7 @@ cd research && cargo test -p spine-crypto
 
 ### Test results
 
-Latest recorded CI figures (Linux job, root workspace, `b31b86d`, 2026-12-07): **68 suites, 2,169 passed, 0 failed, 3 ignored.** The log records macOS, Windows, `lint`, `docs`, `msrv`, `coverage`, `research`, `research-feature-tests`, `wire-vectors`, `audit` and `deny` passing at that commit. CI excludes `spine-browser`. These are measurements at one commit, not a property of later commits, and they were not re-run for this README edit; the dated entries of the verification log in `COMPLETION_PLAN.md` give the per-commit figures. The `research/` workspace is tested by a separate CI job whose counts are not stated here. No CI job builds the Go, Python, JavaScript/WASM or fuzz code.
+Latest recorded CI figures (`0a38144`, workflow run `50363094019`, 2026-12-18): **71 suites, 2,332 passed, 0 failed, 0 ignored** on Linux and macOS (**71 suites, 2,331 passed, 0 failed, 0 ignored** on Windows, where the single Unix-only `0600` key-permission test is not compiled), **19 suites / 616 passed** in `research/` (`spine-browser` excluded), **13 suites / 628 passed** in `research-feature-tests`, and **8/8 lemmas verified** by Tamarin Prover 1.12.0 + Maude 3.4 in `formal-tamarin`, alongside green `lint`, `docs`, `msrv` (Rust 1.89.0 `--locked`), `coverage`, `wire-vectors`, `audit` (0 vulnerabilities), `deny`, `bench`, and 3-platform release-archive `build` + 19-check `smoke_candidate.py`. The dated entries of the verification log in [`COMPLETION_PLAN.md`](COMPLETION_PLAN.md) give the per-commit figures. No CI job builds the experimental Go, Python, JavaScript/WASM, `spine-browser` GUI, or fuzz code.
 
 The earlier per-crate table (1,418 tests across 32 crates, with five ignored doc fixtures) was removed on 2026-11-23: it predated the research split and the native wire v1, it was not re-measured, and its column did not sum to its total. Per-crate counts can be produced with `cargo test -p <crate>`.
 
@@ -1286,5 +1286,10 @@ SPINE is **dual-licensed**:
   products) can obtain a separate commercial license. Contact
   **opensource@nervosys.ai** — see the *Commercial Dual-License Option* section
   of [LICENSE](LICENSE).
+- **Specifications & conformance test vectors:** all protocol specifications
+  (`docs/spec/*.md`) and conformance vector files (`docs/spec/*.vectors.json`)
+  are licensed under **Creative Commons Attribution 4.0 International
+  (`CC-BY-4.0`)** — see [`docs/spec/LICENSE.md`](docs/spec/LICENSE.md) and
+  [`docs/spec/README.md`](docs/spec/README.md).
 
 Copyright © 2026 Nervosys LLC
