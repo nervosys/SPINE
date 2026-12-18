@@ -2927,11 +2927,13 @@ async fn main() -> Result<()> {
 
     #[cfg(feature = "quic")]
     anyhow::ensure!(
-        !config.tls.enabled,
-        "optional native QUIC cannot enforce the configured TLS policy"
+        !config.tls.mutual_tls,
+        "optional native QUIC does not enforce client-certificate mutual TLS"
     );
 
-    // QUIC listener on port + offset
+    // QUIC listener on port + offset. When TLS is configured (server-auth),
+    // present the configured certificate chain and key rather than discarding
+    // an ephemeral self-signed certificate.
     #[cfg(feature = "quic")]
     let quic_port = port + config.server.quic_port_offset;
     #[cfg(feature = "quic")]
@@ -2940,7 +2942,15 @@ async fn main() -> Result<()> {
             .parse()
             .context("invalid QUIC address")?;
         let quic_builder = spine_protocol::QuicEndpointBuilder::new();
-        let quic_endpoint = quic_builder.build_server(quic_addr)?;
+        let quic_endpoint = if config.tls.enabled {
+            let certs = spine_core::tls::load_certs(std::path::Path::new(&config.tls.cert_path))
+                .context("failed to load QUIC TLS certificate chain")?;
+            let key = spine_core::tls::load_private_key(std::path::Path::new(&config.tls.key_path))
+                .context("failed to load QUIC TLS private key")?;
+            quic_builder.build_server_with_cert_chain(quic_addr, certs, key)?
+        } else {
+            quic_builder.build_server(quic_addr)?
+        };
         info!("QUIC listening on {}", quic_addr);
 
         let quic_state = Arc::clone(&state);

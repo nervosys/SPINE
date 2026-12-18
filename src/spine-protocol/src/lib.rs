@@ -922,13 +922,25 @@ impl QuicEndpointBuilder {
         cert: CertificateDer<'static>,
         key: PrivateKeyDer<'static>,
     ) -> anyhow::Result<Endpoint> {
+        self.build_server_with_cert_chain(bind_addr, vec![cert], key)
+    }
+
+    /// Build a server endpoint that presents certificate chain `certs` (leaf
+    /// first) with `key`.
+    pub fn build_server_with_cert_chain(
+        &self,
+        bind_addr: SocketAddr,
+        certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> anyhow::Result<Endpoint> {
+        anyhow::ensure!(!certs.is_empty(), "QUIC server certificate chain is empty");
         // Use quinn's crypto config builder with rustls 0.23
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(
             quic_rustls::ServerConfig::builder_with_protocol_versions(&[
                 &quic_rustls::version::TLS13,
             ])
             .with_no_client_auth()
-            .with_single_cert(vec![cert], key)?,
+            .with_single_cert(certs, key)?,
         )?;
 
         let mut server_config = ServerConfig::with_crypto(Arc::new(crypto));

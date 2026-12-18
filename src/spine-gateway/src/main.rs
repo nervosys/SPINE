@@ -59,6 +59,7 @@ use tracing::instrument;
         get_html,
         execute_hls,
         ping_session,
+        delete_session_resource,
         parse_html_endpoint,
         compile_hls,
         health,
@@ -74,7 +75,8 @@ use tracing::instrument;
     ),
     components(schemas(
         CreateSessionReq, SessionInfo, NavigateReq,
-        ExecuteHlsReq, ParseHtmlReq, CompileReq,
+        ExecuteHlsReq, DeleteResourceReq, DeleteResourceResponse,
+        ParseHtmlReq, CompileReq,
         UrResponse, HtmlResponse, ProvenanceInfo,
         ExecResponse, PingResponse, ParseResponse,
         CompileResponse, HealthResponse, ReadyResponse,
@@ -254,6 +256,26 @@ struct CreateSessionReq {
 struct SessionInfo {
     session_id: Uuid,
     backend: String,
+    /// 32-byte connection `HELLO_ACK.binding` encoded as 64 lowercase hex
+    /// characters; used by offline signers to bind `delete_resource` proofs to
+    /// this session's native connection.
+    binding: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+struct DeleteResourceReq {
+    /// 32-byte Ed25519 publisher/current signing public key, 64 hex chars.
+    owner: String,
+    /// Fresh 16-byte single-use nonce, 32 hex chars.
+    nonce: String,
+    /// 64-byte strict Ed25519 signature over `(hash, session.binding, nonce)`,
+    /// 128 hex chars.
+    proof: String,
+}
+
+#[derive(Serialize, ToSchema)]
+struct DeleteResourceResponse {
+    deleted: bool,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -774,6 +796,7 @@ async fn create_session(
             return Err(err(StatusCode::BAD_GATEWAY, BACKEND_CONNECT_FAILED));
         }
     };
+    let binding = encode_hex(&client.binding());
     // The check above ran before the await, so concurrent creates can all have
     // passed it. Re-check and insert together under a lock.
     let id = Uuid::new_v4();
@@ -804,6 +827,7 @@ async fn create_session(
         Json(SessionInfo {
             session_id: id,
             backend: addr.to_string(),
+            binding,
         }),
     ))
 }
@@ -970,6 +994,93 @@ async fn ping_session(
     let mut client = session.client.lock().await;
     let ms = backend_call(&state, id, client.ping()).await?;
     Ok(Json(PingResponse { round_trip_ms: ms }))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn parse_fixed_hex<const N: usize>(raw: &str, field: &str) -> Result<[u8; N], ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != N * 2 || !trimmed.is_ascii() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("{field} must be {} hex characters", N * 2),
+        ));
+    }
+    let mut out = [0u8; N];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let pair = &trimmed[i * 2..i * 2 + 2];
+        *slot = u8::from_str_radix(pair, 16).map_err(|_| {
+            err(
+                StatusCode::BAD_REQUEST,
+                format!("{field} must be valid hex"),
+            )
+        })?;
+    }
+    Ok(out)
+}
+
+/// Delete a content-addressed resource from the origin using an offline
+/// publisher proof bound to this session's `binding`.
+#[utoipa::path(
+    delete, path = "/api/sessions/{id}/resources/{hash}",
+    tag = "names",
+    params(
+        ("id" = Uuid, Path, description = "Session UUID"),
+        ("hash" = String, Path, description = "32-byte resource hash (64 hex chars)")
+    ),
+    request_body = DeleteResourceReq,
+    responses(
+        (status = 200, description = "Deletion evaluated by origin", body = DeleteResourceResponse),
+        (status = 400, description = "Malformed hex fields", body = ErrorResponse),
+        (status = 403, description = "Invalid/replayed delete proof or authority refusal", body = ErrorResponse),
+        (status = 404, description = "Session not found", body = ErrorResponse),
+        (status = 502, description = "Origin error", body = ErrorResponse),
+    )
+)]
+async fn delete_session_resource(
+    State(state): State<Arc<AppState>>,
+    Path((id, hash_hex)): Path<(Uuid, String)>,
+    Json(req): Json<DeleteResourceReq>,
+) -> Result<Json<DeleteResourceResponse>, ApiError> {
+    let hash = parse_fixed_hex::<32>(&hash_hex, "hash")?;
+    let owner = parse_fixed_hex::<32>(&req.owner, "owner")?;
+    let nonce = parse_fixed_hex::<16>(&req.nonce, "nonce")?;
+    let proof = parse_fixed_hex::<64>(&req.proof, "proof")?;
+
+    let session = get_session(&state, id)?;
+    let mut client = session.client.lock().await;
+    match tokio::time::timeout(
+        BACKEND_CALL_TIMEOUT,
+        client.delete_resource_with_proof(hash, owner, nonce, proof),
+    )
+    .await
+    {
+        Ok(Ok(deleted)) => Ok(Json(DeleteResourceResponse { deleted })),
+        Ok(Err(e)) => {
+            if let Some(spine_protocol::native::NativeError::Remote { code, .. }) =
+                e.downcast_ref::<spine_protocol::native::NativeError>()
+            {
+                if code == "delete_refused" {
+                    return Err(err(StatusCode::FORBIDDEN, e));
+                }
+            }
+            Err(state.backend_error(&e))
+        }
+        Err(_) => {
+            state.sessions.remove(&id);
+            Err(err(
+                StatusCode::GATEWAY_TIMEOUT,
+                "backend timed out; the session was closed",
+            ))
+        }
+    }
 }
 
 /// Parse HTML to Unified Representation (stateless)
@@ -1269,6 +1380,10 @@ fn build_router(state: Arc<AppState>, mode: auth::AuthMode) -> Router {
         .route("/api/sessions/{id}/ur", get(get_ur))
         .route("/api/sessions/{id}/html", get(get_html))
         .route("/api/sessions/{id}/ping", get(ping_session))
+        .route(
+            "/api/sessions/{id}/resources/{hash}",
+            delete(delete_session_resource),
+        )
         // Compute
         .route("/api/sessions/{id}/execute", post(execute_hls))
         .route("/api/parse", post(parse_html_endpoint))
@@ -1513,6 +1628,7 @@ mod tests {
         let info = SessionInfo {
             session_id: id,
             backend: "127.0.0.1:9000".into(),
+            binding: "00".repeat(32),
         };
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains(&id.to_string()));
@@ -2154,5 +2270,54 @@ mod tests {
                 .as_u16(),
             415
         );
+    }
+
+    #[tokio::test]
+    async fn test_delete_session_resource_route_validation_and_openapi() {
+        let doc = ApiDoc::openapi();
+        let spec = serde_json::to_string(&doc).unwrap();
+        assert!(spec.contains("/api/sessions/{id}/resources/{hash}"));
+
+        let raw = [0xABu8; 32];
+        let encoded = encode_hex(&raw);
+        assert_eq!(parse_fixed_hex::<32>(&encoded, "hash").unwrap(), raw);
+        assert!(parse_fixed_hex::<32>("abcd", "hash").is_err());
+        assert!(parse_fixed_hex::<32>(&"zz".repeat(32), "hash").is_err());
+
+        let state = Arc::new(AppState::new(&SpineConfig::default()));
+        let base = serve_test_router(state).await;
+        let client = test_client();
+        let req_body = serde_json::json!({
+            "owner": "11".repeat(32),
+            "nonce": "22".repeat(16),
+            "proof": "33".repeat(64),
+        });
+
+        // Malformed hash -> 400 Bad Request
+        let bad_hash = client
+            .delete(format!(
+                "{base}/api/sessions/{}/resources/not-hex",
+                Uuid::new_v4()
+            ))
+            .bearer_auth(TEST_TOKEN)
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_hash.status().as_u16(), 400);
+
+        // Valid hex, unknown session -> 404 Not Found
+        let missing = client
+            .delete(format!(
+                "{base}/api/sessions/{}/resources/{}",
+                Uuid::new_v4(),
+                "aa".repeat(32)
+            ))
+            .bearer_auth(TEST_TOKEN)
+            .json(&req_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status().as_u16(), 404);
     }
 }
