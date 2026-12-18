@@ -14,7 +14,7 @@ license.workspace = true
 tracing = { workspace = true }
 anyhow = { workspace = true }
 log = { workspace = true }
-bytemuck = { version = "1", features = ["derive"] }
+bytemuck = { version = "1", features = ["derive"], optional = true }
 
 # wgpu for cross-platform GPU compute (Vulkan/Metal/DX12/WebGPU)
 wgpu = { version = "23", optional = true }
@@ -26,7 +26,7 @@ pollster = { version = "0.4", optional = true }
 [features]
 default = ["cpu"]
 cpu = []
-wgpu-backend = ["dep:wgpu", "dep:pollster"]
+wgpu-backend = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 # cuda = ["dep:cudarc"]
 
 [dev-dependencies]

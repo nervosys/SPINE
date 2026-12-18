@@ -40,8 +40,6 @@ uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 dashmap.workspace = true
 petgraph = "0.6"
-url = { version = "2", features = ["serde"] }
-regex = "1.10"
 futures = "0.3"
 async-trait = "0.1"
 
@@ -52,6 +50,7 @@ wasm-exec = ["dep:spine-wasm"]
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
+regex = "1.10"
 sha2 = "0.10"
 
 [[bench]]

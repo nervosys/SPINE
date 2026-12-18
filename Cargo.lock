@@ -212,15 +212,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "atomic"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89cbf775b137e9b968e67227ef7f775587cde3fd31b0d8599dbd0f598a48340"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3738,15 +3729,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
-name = "safe_arch"
-version = "0.7.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96b02de82ddbe1b636e6170c21be622223aea188ef2e139be0a5b219ec215323"
-dependencies = [
- "bytemuck",
-]
-
-[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4120,7 +4102,6 @@ dependencies = [
  "log",
  "petgraph 0.6.5",
  "rand 0.8.8",
- "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4134,7 +4115,6 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
- "url",
  "uuid",
 ]
 
@@ -4281,7 +4261,6 @@ version = "3.0.0"
 dependencies = [
  "aes-gcm",
  "hkdf",
- "log",
  "ml-kem",
  "rand 0.8.8",
  "serde",
@@ -4348,7 +4327,6 @@ name = "spine-gpu"
 version = "3.0.0"
 dependencies = [
  "anyhow",
- "bytemuck",
  "log",
  "tracing",
 ]
@@ -4403,13 +4381,7 @@ dependencies = [
 name = "spine-kernel"
 version = "3.0.0"
 dependencies = [
- "atomic",
- "bytemuck",
- "bytes",
- "crossbeam-utils",
  "libc",
- "parking_lot",
- "wide",
  "windows-sys 0.52.0",
 ]
 
@@ -4417,14 +4389,12 @@ dependencies = [
 name = "spine-knowledge"
 version = "3.0.0"
 dependencies = [
- "anyhow",
  "chrono",
  "dashmap",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "spine-neural",
- "spine-storage",
  "tokio",
  "uuid",
 ]
@@ -4572,7 +4542,6 @@ dependencies = [
  "async-trait",
  "chrono",
  "dashmap",
- "rand 0.8.8",
  "regex",
  "reqwest",
  "serde",
@@ -5453,7 +5422,6 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
- "serde_derive",
 ]
 
 [[package]]
@@ -6038,16 +6006,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
-]
-
-[[package]]
-name = "wide"
-version = "0.7.33"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ce5da8ecb62bcd8ec8b7ea19f69a51275e91299be594ea5cc6ef7819e16cd03"
-dependencies = [
- "bytemuck",
- "safe_arch",
 ]
 
 [[package]]

@@ -1,8 +1,8 @@
 # Research workspace: speculative / non-production crates, split out of the
 # root workspace (see COMPLETION_PLAN.md Stage 4).
 #
-# KEEP IN SYNC: [workspace.package], [workspace.dependencies] and [profile.*]
-# below are copies of the tables in the root Cargo.toml (the research crates
+# KEEP IN SYNC: [workspace.package], [profile.*], and the inherited entries of
+# [workspace.dependencies] below mirror the root Cargo.toml (the research crates
 # inherit from here, and profiles only apply from the workspace being built).
 # Change one, change both.
 #
@@ -71,9 +71,6 @@ anyhow = "1.0"
 thiserror = "1.0"
 log = "0.4"
 env_logger = "0.11"
-reqwest = { version = "0.12", features = ["json"] }
-wasmtime = "36"
-wat = "1"
 rand = "0.8"
 sha2 = "0.10"
 ed25519-dalek = "3"
@@ -84,15 +81,3 @@ tracing = "0.1"
 # shape as the axum 0.6/0.7 split that kept hyper 0.14 -- and h2 0.3 with it --
 # alive until the same day. One declaration cannot drift apart.
 dashmap = { version = "6", features = ["serde"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tracing-opentelemetry = "0.32"
-opentelemetry = "0.31"
-opentelemetry-otlp = { version = "0.31", features = ["grpc-tonic"] }
-opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
-prometheus = "0.14"
-lazy_static = "1.4"
-rustls = { version = "0.23", default-features = false, features = [
-    "ring",
-    "std",
-] }
-tokio-rustls = "0.26"
