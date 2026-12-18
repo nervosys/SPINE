@@ -1,6 +1,6 @@
 # Handoff
 
-Rewritten 2026-12-17 for the `3.0.0` release-candidate state of branch `completion/agent-web` at verified commit `ca4c6d2` (Stages 5 through 13 complete in-repo; external account-holder blockers remain separate). Every claim about test results and release-archive smoke checks below is backed by CI workflow run `50176685538` on pull request #49 and the dated verification log in [`COMPLETION_PLAN.md`](COMPLETION_PLAN.md). Where this file and the log disagree, the latest log entry and the source win.
+Rewritten 2026-12-17 for the `3.0.0` release-candidate state of branch `completion/agent-web` at verified commit `d0175e6` (all in-repo items across Stages 0–13 closed and verified; external account-holder blockers remain separate). Every claim about test results and release-archive smoke checks below is backed by CI workflow run `50206020435` on pull request #49, local `python scripts/release_gate.py` (exit `0`), and the dated verification log in [`COMPLETION_PLAN.md`](COMPLETION_PLAN.md). Where this file and the log disagree, the latest log entry and the source win.
 
 ## What SPINE is now
 
@@ -12,7 +12,7 @@ The project was earlier called Hyperlight, and the old `HANDOFF.md` describes wo
 
 ## How work is verified
 
-CI on pull request #49 is the verification of record. Full workspace builds on the development machine have been stopped for low memory since 2026-11-19, so local runs are limited to single crates (the plan's "Local verification is constrained"). Do not write "passes" in a document unless a CI result for that commit says so, and put the commit hash beside it.
+CI on pull request #49 plus local `python scripts/release_gate.py` (unpiped `scripts/verify.sh` on Rust 1.100.0 with >87 GB free on the build drive) are the verification of record. Do not write "passes" in a document unless a CI or local gate result for that commit says so, and put the commit hash beside it.
 
 Jobs in `.github/workflows/ci.yml`:
 
@@ -27,15 +27,16 @@ Jobs in `.github/workflows/ci.yml`:
 - `bench`: runs benchmarks and uploads the output; `scripts/bench_regression.py` checks regression thresholds locally; benchmark history is not tracked publicly (no `gh-pages` branch).
 - `release` and `version-guard`: only on a GitHub release event.
 
-Latest verified CI result (`ca4c6d2`, workflow run `50176685538`, 2026-12-17): all 16 active CI jobs passed:
-- Linux `test`: **71 suites, 2,323 passed, 0 failed, 0 ignored** (includes `#[cfg(unix)]` 0600 key-creation test).
-- macOS `test`: **71 suites, 2,323 passed, 0 failed, 0 ignored**.
-- Windows `test`: **71 suites, 2,322 passed, 0 failed, 0 ignored**.
+Latest verified CI result (`d0175e6`, workflow run `50206020435`, 2026-12-17): all 16 active CI jobs passed on the first run:
+- Linux `test`: **71 suites, 2,329 passed, 0 failed, 0 ignored** (includes `#[cfg(unix)]` 0600 key-creation test).
+- macOS `test`: **71 suites, 2,329 passed, 0 failed, 0 ignored**.
+- Windows `test`: **71 suites, 2,328 passed, 0 failed, 0 ignored** (matches local unpiped `scripts/verify.sh`: 71 suites, 2,328 passed, 0 failed, 0 ignored).
 - `research` (`spine-browser` excluded): **19 suites, 616 passed, 0 failed, 0 ignored**.
-- `research-feature-tests`: **13 suites, 626 passed, 0 failed, 0 ignored**.
-- `lint`, `wire-vectors`, `coverage`, `docs`, `audit` (0 vulnerabilities), `deny` (root + `research/`), `msrv` (Rust 1.89.0 `--locked`), `bench`, and all three `build` + 19-check `smoke_candidate.py` release-archive jobs (`spine-linux-x64`, `spine-macos-arm64`, `spine-windows-x64`) all passed.
+- `research-feature-tests`: **13 suites, 627 passed, 0 failed, 0 ignored**.
+- `lint`, `wire-vectors`, `coverage`, `docs`, `audit` (0 vulnerabilities, 0 yanked, 0 unsound, 3 documented unmaintained), `deny` (root + `research/`), `msrv` (Rust 1.89.0 `--locked`), `bench`, and all three `build` + 19-check `smoke_candidate.py` release-archive jobs (`spine-linux-x64`, `spine-macos-arm64`, `spine-windows-x64`) all passed.
+- Local `python scripts/release_gate.py` on Windows / Rust 1.100.0 passed end-to-end (all 10 gates including `verify.sh`, `test_verify.py`, `cargo audit`, `cargo deny`, `scan_secrets.py`, MSRV 1.89, `--locked --release`, `package_candidate.py`, and 19/19 `smoke_candidate.py` checks). Dynamic `cargo +nightly miri` passed across `spine-cbor` (31/31), `spine-ffi` (21/21 non-scraper/non-IOCP), `spine-stream` (6/6), `spine-transport` (9/9), and `research/spine-kernel` (18/18 after fixing `SeqLock<T>` UB). Full path-independent `cargo package --locked` passed on all 14 research-free root crates; 80 Criterion benchmarks + Stage 8 headline metrics are recorded in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`docs/benchmarks_baseline.json`](docs/benchmarks_baseline.json).
 
-Known gaps in what CI shows: no job builds the Go, Python, JavaScript/WASM, browser extension or `fuzz/` code; `spine-browser` GUI is excluded from CI; `tamarin-prover` and `cargo +nightly miri` were not executed; hardware GPU/RDMA backends remain experimental and unverified on real hardware.
+Known gaps in what CI shows: no job builds the Go (`spine-go` requires CGO + `libspine_ffi`), Python (`src/spine-python` standalone `cargo check` green), JavaScript/WASM (`src/spine-js` standalone `cargo check` green), browser extension, or `fuzz/` code; `spine-browser` GUI is excluded from CI and fails MSRV 1.89 in upstream `ab_glyph 0.2.32`; `tamarin-prover` was not installed locally; hardware GPU/RDMA backends remain experimental and unverified on real hardware.
 
 ## Repository layout
 
@@ -72,7 +73,7 @@ The native client wire is spine-wire v1 with 21 commands (single native codec). 
 
 1. Session. Specified in `docs/spec/01-session.md` with golden vectors in `docs/spec/01-session.vectors.json`. Mesh sessions run a 3-message Noise XX-style hybrid X25519 + ML-KEM-768 + Ed25519 handshake (`spine-mesh-noise-v2\0`) with identity hiding, Msg 3 key confirmation, `2^20`-frame HKDF rekeying, 11 NUL-terminated domain labels in `domains.rs`, `connect_to_key` + RFC 5705 QUIC channel binding (`EXPORTER-spine-mesh-v2`), encrypted key-pinned WebSocket RPC, O14 pin eviction, and `NativeStreamController` + `StreamResumeToken`. Native `IDENTIFY` carries RFC 5705 TLS channel binding (`EXPORTER-spine-wire-v1`). Open: `formal/tamarin/SpineKeyExchange.spthy` awaits `tamarin-prover` execution, `HELLO_ACK` signing awaits external review, live cross-network IP migration is untested, and independent external cryptographic review remains open.
 2. Names. Self-certifying `spine://` records with 7-day max lifetime, quorum resolution, persisted replica records and tombstones, signed succession logs (rotate, retire, equivocation proofs propagated over mesh), `LabelAttestation`, `StaleCache` mesh revalidation, rotated-key `delete_authorized`, outbound post-date rejection, `/v1/resources` optional `succession_log`, and 3-node lifecycle/replica-loss acceptance (`agent_web.rs`). Remote durability is explicitly not promised.
-3. Authority. `spine-authority` plus the node gate in `spine-core`. Supports `off` (default), `audit`, and `required` modes, opt-in `self_root_path`, `TaskAuth` + authority-mediated `TaskService`, server-measured `cost` and `bytes` floors, per-effect revocation staleness bounds (`read`/`reversible`/`irreversible`), Layer 2 `RevocationFeedBundle` sync, bounded durable `ReceiptStore`, and CLI subcommands (`issue-root`, `issue-self-root`, `delegate`, `revoke`, `publish-feed`, `verify-feed`, `verify-receipt`, `list-receipts`). Task/knowledge ownership remains keyed by authenticated caller key.
+3. Authority. `spine-authority` plus the node gate in `spine-core`. Supports `off` (default), `audit`, and `required` modes, opt-in `self_root_path`, `TaskAuth` + authority-mediated `TaskService`, server-measured `cost` and `bytes` floors, per-effect revocation staleness bounds (`read`/`reversible`/`irreversible`), Layer 2 `RevocationFeedBundle` sync, bounded durable `ReceiptStore`, and CLI subcommands (`issue-root`, `issue-self-root`, `delegate`, `revoke`, `publish-feed`, `verify-feed`, `verify-receipt`, `list-receipts`). In `required` mode, task and knowledge ownership and fair-share quotas are tied to `Authorized::root_principal` (`chain[0].body.aud`) so sub-delegates share tenant ownership while distinct principals stay isolated (`a9cd2d2`).
 4. Objects. Content-addressed raw-byte resources with content-type-bound hashes, `TypedObject`, `SignedProvenance`, `ChunkedObjectManifest`/`ChunkedObjectVerifier` (signed total bytes and chunk hashes for streaming beyond 8 MiB), `blob:` resolution (`read_blob`/`fetch_blob`/`fetch_best_alternate`), parser `SourceSpan`, and 27 Layer 4 conformance vectors (`docs/spec/04-objects.vectors.json`, `scripts/objects_v1.py`).
 5. Interaction. All 21 commands classified by action, effect, and node area; optional `EffectClass`, `idempotency_key`, `dry_run`, and `ToolIdempotencyCache`; `gate_model_tool_call` (no auto-execution without matching grant); SSE `tool_calls` decoding; live gateway `/v1/capabilities` and `/v1/tools` routes; gRPC (`grpc_e2e.rs`) and MCP (`mcp_e2e.rs`) end-to-end acceptance covering errors and cancellation.
 6. Discovery. Normatively specified in `docs/spec/06-discovery.md`. Kademlia-style mesh discovery with verified peer exchange, capability index, `ProviderAttestation`, `TrustPolicy::rank_with_attestations`, succession log forwarding in `FindProviders`, optional Argon2id PoW (`namespace.capability_admission_bits`, off by default) with `details.required_bits` advertisement, and `AdmissionPolicy::with_voucher_exemptions`.
@@ -91,8 +92,8 @@ HLS compiles with `spine-compiler` and runs in `spine-wasm`. The language refere
 - `[authority] mode = "off"` remains the default until independent external cryptographic review completes; with `off`, any client that can reach the native port has operator-level access to all 21 commands. Under `required`, server-measured `cost` and `bytes` floors are enforced, though ledger verification/charging still share one lock.
 - A `research` build binds a cluster listener with no authentication, loopback only by default; a non-loopback `server.host` in that build is refused unless `server.allow_unauthenticated_remote = true`. A `research` build cannot run `required`.
 - Publisher keys are free to mint, so quotas bound a key, not a party. Capability proof of work is off by default. First contact with an unconfigured seed is trust on first use.
-- Whatever else [`THREAT_MODEL.md`](THREAT_MODEL.md) and [`docs/UNSAFE_AUDIT.md`](docs/UNSAFE_AUDIT.md) list as open (`cargo +nightly miri` not run locally). [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) is the project's own internal review, not an independent audit. No FIPS, CMMC or similar claim is made anywhere.
-- Dependency advisories move under the branch: `audit` (0 vulnerabilities) and `deny` passed at `ca4c6d2`, with 3 documented unmaintained allowances (`bincode`, `chrono`, `fxhash`).
+- Whatever else [`THREAT_MODEL.md`](THREAT_MODEL.md) and [`docs/UNSAFE_AUDIT.md`](docs/UNSAFE_AUDIT.md) list as open (dynamic `cargo +nightly miri` verified across `spine-cbor`, `spine-ffi`, `spine-stream`, `spine-transport`, and `research/spine-kernel`; external `scraper` UB and Windows IOCP limitations documented in `docs/UNSAFE_AUDIT.md`). [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md) is the project's own internal review, not an independent audit. No FIPS, CMMC or similar claim is made anywhere.
+- Dependency advisories move under the branch: `audit` (0 vulnerabilities, 0 yanked, 0 unsound) and `deny` passed locally and in CI at `d0175e6`, with 3 documented unmaintained allowances (`bincode 1.3.3`, `chrono 0.4.45`, `fxhash 0.2.1`). Twelve open Dependabot PRs (`#27`–`#38`, `#53`) are triaged in [`COMPLETION_PLAN.md`](COMPLETION_PLAN.md) awaiting account-holder closure/merge decisions.
 
 ## Open decisions and actions that belong to the account holder
 
@@ -101,7 +102,7 @@ These cannot be closed from inside the repository:
 - **Revoke the crates.io publish token** pasted into a 2026-08-24 release transcript and record confirmation without copying its value. No token value is stored in this repository.
 - **Commission independent external cryptographic review** of `spine-mesh-noise-v2\0` (`HANDSHAKE-REVIEW.md`, `docs/CRYPTO_REVIEW_PACKET.md`) and run machine-checked `tamarin-prover` verification on `formal/tamarin/SpineKeyExchange.spthy`. Once closed, decide when to flip the default `[authority] mode` from `off` to `required` and whether to sign `HELLO_ACK`.
 - **Specification & test-vector licence**: decide the licence for `docs/spec/*.md` and `docs/spec/*.vectors.json`.
-- **Publish & tag authorization for `3.0.0`**: confirm release scope (Python/JS/Go/C bindings, `spine-browser` GUI, embedded, GPU/RDMA/k8s), decide the fate of the 29 historical crates on crates.io at `2.0.1`, authorize running `cargo owner --list spine-protocol`, `scripts/publish.sh`, and cutting/pushing the `v3.0.0` git tag.
+- **Publish & tag authorization for `3.0.0`**: confirm release scope (Python/JS/Go/C bindings, `spine-browser` GUI, embedded, GPU/RDMA/k8s), decide the fate of the 29 historical crates on crates.io at `2.0.1`, decide the optional `research/` crates.io publish prerequisite for the 5 optional-research root crates (`spine-agent`, `spine-core`, `spine-cli`, `spine-gateway`, `spine-web`; the other 14 root crates already pass full path-free `cargo package --locked`), close/merge the 12 triaged Dependabot PRs, and authorize running `cargo owner --list spine-protocol`, `scripts/publish.sh`, and cutting/pushing the `v3.0.0` git tag.
 - **Public `gh-pages` benchmark history** and **organization "CNSA first" scope** (TLS-only vs signed SPINE messages/names).
 - **Review provisional decisions** recorded across `docs/spec/*.md` and `CHANGELOG.md` (every one is marked provisional and reversible).
 
