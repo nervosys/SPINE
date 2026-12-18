@@ -83,14 +83,11 @@ set -uo pipefail
 # ignored count and any passed total below were measured on the earlier wire.
 # Re-measure on the next full run and update EXPECTED_SUITES_MIN, EXPECTED_IGNORED
 # and the total passed as $1 (see scripts/release_gate.py, SPINE_EXPECTED_TESTS).
-# Re-measured on the Linux CI run for c4439cb after the v1 wire: 47 suites,
-# 1,078 passed, 0 failed, 3 ignored.
-EXPECTED_SUITES_MIN=68
-# 5 -> 3: all five ignored tests are `ignore`-fenced doctests. Two (research)
-# left with the move: research/spine-cluster/src/marketplace.rs:27 and
-# research/spine-recursive/src/lib.rs:49. Three remain at the root:
-# src/spine-protocol/src/replay.rs:21 and src/spine-transport/src/websocket.rs
-# lines 25 and 31. Confirmed by the same run.
+# Re-measured on SPINE 3.0.0 (2026-12-17) across Linux, macOS, and Windows:
+# 71 suites, 0 failed, 0 ignored.
+EXPECTED_SUITES_MIN=71
+# All previously ignored doctests have been converted or removed; 0 ignored
+# across the root workspace.
 EXPECTED_IGNORED=0
 EXPECTED_TOTAL="${1:-}"
 
