@@ -14,9 +14,7 @@ be validated. Two distinct failure modes appear:
    2026" on unknown hardware and do **not** reproduce when the backing bench is re-run on
    current hardware (often off by ~2×).
 
-For the numbers that *are* current and reproducible, see the **Performance** section of
-`README.md` (transport vs real HTTP/2, agentic embedding/token throughput, and a small
-re-measured micro-benchmark table), all re-run 2026-06-08.
+For the numbers that *are* current and reproducible on SPINE `3.0.0`, see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and its machine-readable 80-benchmark Criterion baseline [`docs/benchmarks_baseline.json`](docs/benchmarks_baseline.json) (measured 2026-12-17 with `scripts/bench_regression.py`), which replace the pre-v1 transport tables below and in `README.md`.
 
 ---
 
