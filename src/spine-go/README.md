@@ -112,4 +112,4 @@ go test -v ./...
 
 ## License
 
-Apache-2.0 — Copyright (c) 2024-2026 Nervosys LLC
+AGPL-3.0-or-later — Copyright (c) 2024-2026 Nervosys LLC
