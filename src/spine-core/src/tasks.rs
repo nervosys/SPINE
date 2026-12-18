@@ -341,8 +341,17 @@ impl TaskService {
         let _lock = self.writes.lock().unwrap();
         match operation {
             TaskOperation::Capabilities => {
+                let ownership = if self
+                    .authority
+                    .as_ref()
+                    .is_some_and(|a| a.mode() == AuthorityMode::Required)
+                {
+                    "root grant principal"
+                } else {
+                    "caller signing key"
+                };
                 Ok(serde_json::json!({"protocol":"spine.tasks","version":1,
-                "tools":crate::tools::capabilities(),"ownership":"caller signing key",
+                "tools":crate::tools::capabilities(),"ownership":ownership,
                 "permissions":["task.submit","task.read","task.cancel","knowledge.read","knowledge.publish"],
                 "limits":{"tasks":MAX_TASKS,"active_tasks_per_owner":MAX_ACTIVE_TASKS_PER_OWNER,"knowledge":MAX_KNOWLEDGE,"knowledge_per_owner":MAX_KNOWLEDGE_PER_OWNER,"args_bytes":MAX_ARGS,"result_bytes":MAX_RESULT,"deadline_secs":300}}))
             }
@@ -450,7 +459,7 @@ impl TaskService {
                 .get(TASKS, &key)?
                 .context("pending task disappeared")?;
             let mut record: TaskRecord = serde_json::from_slice(&bytes)?;
-            if record.state != TaskState::Pending || !self.allowed.contains(&record.owner) {
+            if record.state != TaskState::Pending || !self.peer_permitted(&record.owner) {
                 continue;
             }
             // The deadline is wall-clock time from `created_at` (submission),
@@ -665,7 +674,20 @@ impl spine_mesh::naming_mesh::MeshApplication for TaskService {
             }
         }
 
-        match self.request(caller, op) {
+        // Under Required authority mode, tie task & knowledge ownership (and
+        // per-owner fair-share quotas) to the root grant's principal
+        // (`chain[0].body.aud`), so sub-delegated agents under the same root
+        // grant share ownership/quotas while distinct root grants remain
+        // strictly isolated.
+        let owner = if authority_mode == AuthorityMode::Required {
+            authorized_for_receipt
+                .as_ref()
+                .map_or(caller, |authorized| authorized.root_principal)
+        } else {
+            caller
+        };
+
+        match self.request(owner, op) {
             Ok(value) => {
                 if let (Some(authority), Some(authorized)) =
                     (self.authority.as_ref(), authorized_for_receipt)
@@ -1289,5 +1311,203 @@ mod tests {
             .handle(peer_pub, encode_task_request(&op, Some(&auth)).unwrap())
             .await;
         assert_eq!(replay_reply["error"]["code"], "authority_step_9");
+    }
+
+    #[tokio::test]
+    async fn required_authority_ties_task_and_knowledge_ownership_to_root_principal() {
+        use ed25519_dalek::SigningKey;
+        use spine_authority::{
+            Grant, GrantSpec, Invocation, InvocationBody, Limits, INVOCATION_VERSION,
+        };
+        use spine_mesh::naming_mesh::MeshApplication;
+        use spine_protocol::tasks::{encode_task_request, TaskAuth};
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend: Arc<dyn StorageBackend> = Arc::new(spine_storage::InMemoryBackend::new());
+        let node_key = SigningKey::from_bytes(&[10u8; 32]);
+        let node_pub = node_key.verifying_key().to_bytes();
+        let principal_a = SigningKey::from_bytes(&[11u8; 32]);
+        let principal_a_pub = principal_a.verifying_key().to_bytes();
+        let principal_b = SigningKey::from_bytes(&[12u8; 32]);
+        let principal_b_pub = principal_b.verifying_key().to_bytes();
+        let delegate_a1 = SigningKey::from_bytes(&[13u8; 32]);
+        let delegate_a2 = SigningKey::from_bytes(&[14u8; 32]);
+        let delegate_b1 = SigningKey::from_bytes(&[15u8; 32]);
+
+        let authority = Arc::new(
+            AuthorityNode::required(
+                &crate::authority_audit::AuditSettings {
+                    trusted_roots: Vec::new(),
+                    skew_secs: 0,
+                    max_invocation_age_secs: 60,
+                },
+                node_key.clone(),
+                backend.clone(),
+                crate::authority_audit::RevocationSettings {
+                    path: dir.path().to_path_buf(),
+                    reload_secs: 10,
+                    max_age_secs: 60,
+                    bounds: None,
+                    feed_name: None,
+                },
+                now(),
+            )
+            .unwrap(),
+        );
+        let service = TaskService::with_authority(backend, Vec::new(), authority).unwrap();
+
+        // Node issues separate root grants to principal_a and principal_b.
+        let t0 = now();
+        let root_a = crate::authority::AuthorityGate::issue_self_root(
+            &node_key,
+            principal_a_pub,
+            t0,
+            3600,
+            [1u8; 16],
+        )
+        .unwrap();
+        let root_b = crate::authority::AuthorityGate::issue_self_root(
+            &node_key,
+            principal_b_pub,
+            t0,
+            3600,
+            [2u8; 16],
+        )
+        .unwrap();
+
+        let make_delegated_auth = |root_grant: &Grant,
+                                   principal: &SigningKey,
+                                   delegate: &SigningKey,
+                                   op: &TaskOperation,
+                                   nonce: u8| {
+            let delegate_pub = delegate.verifying_key().to_bytes();
+            let t = now();
+            let leaf = Grant::delegate(
+                principal,
+                root_grant,
+                GrantSpec {
+                    aud: delegate_pub,
+                    role: "agent".to_string(),
+                    res: vec![crate::authority::node_tree(node_pub)],
+                    act: vec![Action::Read, Action::Invoke, Action::Publish],
+                    effect: Effect::Reversible,
+                    delegable: 0,
+                    nbf: t,
+                    exp: t + 1800,
+                    limits: Limits::default(),
+                    caveats: Vec::new(),
+                    nonce: [nonce; 16],
+                },
+            )
+            .unwrap();
+            let (req, _) = classify_task_operation(op);
+            let (op_hash, _) = task_operation_hash(op).unwrap();
+            let session = mesh_task_session_binding(&delegate_pub, &node_pub);
+            let inv = Invocation::sign(
+                delegate,
+                InvocationBody {
+                    version: INVOCATION_VERSION,
+                    invoker: delegate_pub,
+                    leaf: leaf.id().unwrap(),
+                    recipient: node_pub,
+                    res: vec![req.resource(node_pub)],
+                    act: req.action,
+                    effect: req.effect,
+                    op: op_hash,
+                    session,
+                    nonce: [nonce.wrapping_add(100); 16],
+                    time: t,
+                    exp: t + 30,
+                    cost: 0,
+                    bytes: 0,
+                },
+            )
+            .unwrap();
+            TaskAuth {
+                chain: vec![
+                    to_hex(&root_grant.encode().unwrap()),
+                    to_hex(&leaf.encode().unwrap()),
+                ],
+                invocation: to_hex(&inv.encode().unwrap()),
+            }
+        };
+
+        // delegate_a1 (delegated by principal_a) submits a task.
+        let task_spec = spec();
+        let task_id = task_spec.id;
+        let submit_op = TaskOperation::Submit { spec: task_spec };
+        let submit_auth = make_delegated_auth(&root_a, &principal_a, &delegate_a1, &submit_op, 10);
+        let submit_reply = service
+            .handle(
+                delegate_a1.verifying_key().to_bytes(),
+                encode_task_request(&submit_op, Some(&submit_auth)).unwrap(),
+            )
+            .await;
+        assert!(submit_reply.get("result").is_some(), "{submit_reply}");
+        assert_eq!(
+            submit_reply["result"]["owner"],
+            serde_json::json!(principal_a_pub.to_vec())
+        );
+
+        // Worker tick executes the task cleanly even with an empty peer allowlist.
+        service.tick().await.unwrap();
+
+        // A second sub-delegate (delegate_a2) under the SAME principal_a observes it.
+        let status_op = TaskOperation::Status { id: task_id };
+        let status_auth_a2 =
+            make_delegated_auth(&root_a, &principal_a, &delegate_a2, &status_op, 11);
+        let status_reply_a2 = service
+            .handle(
+                delegate_a2.verifying_key().to_bytes(),
+                encode_task_request(&status_op, Some(&status_auth_a2)).unwrap(),
+            )
+            .await;
+        assert_eq!(status_reply_a2["result"]["state"], "Completed");
+
+        // A delegate under principal_b is strictly isolated from principal_a's task.
+        let status_auth_b1 =
+            make_delegated_auth(&root_b, &principal_b, &delegate_b1, &status_op, 12);
+        let status_reply_b1 = service
+            .handle(
+                delegate_b1.verifying_key().to_bytes(),
+                encode_task_request(&status_op, Some(&status_auth_b1)).unwrap(),
+            )
+            .await;
+        assert!(status_reply_b1.get("error").is_some(), "{status_reply_b1}");
+
+        // Same root-principal ownership holds for immutable knowledge.
+        let put_op = TaskOperation::KnowledgePut {
+            key: "shared-principal-a".into(),
+            value: serde_json::json!({"ok": true}),
+        };
+        let put_auth = make_delegated_auth(&root_a, &principal_a, &delegate_a1, &put_op, 13);
+        let put_reply = service
+            .handle(
+                delegate_a1.verifying_key().to_bytes(),
+                encode_task_request(&put_op, Some(&put_auth)).unwrap(),
+            )
+            .await;
+        assert_eq!(put_reply["result"]["stored"], true);
+
+        let get_op = TaskOperation::KnowledgeGet {
+            key: "shared-principal-a".into(),
+        };
+        let get_auth_a2 = make_delegated_auth(&root_a, &principal_a, &delegate_a2, &get_op, 14);
+        let get_reply_a2 = service
+            .handle(
+                delegate_a2.verifying_key().to_bytes(),
+                encode_task_request(&get_op, Some(&get_auth_a2)).unwrap(),
+            )
+            .await;
+        assert_eq!(get_reply_a2["result"]["ok"], true);
+
+        let get_auth_b1 = make_delegated_auth(&root_b, &principal_b, &delegate_b1, &get_op, 15);
+        let get_reply_b1 = service
+            .handle(
+                delegate_b1.verifying_key().to_bytes(),
+                encode_task_request(&get_op, Some(&get_auth_b1)).unwrap(),
+            )
+            .await;
+        assert!(get_reply_b1.get("error").is_some(), "{get_reply_b1}");
     }
 }

@@ -731,6 +731,12 @@ pub struct Authorized {
     pub decision: Decision,
     /// What the command required.
     pub requirement: Requirement,
+    /// Public key of the trusted root grant issuer for this chain (`chain[0].body.iss`).
+    pub root_issuer: PublicKey,
+    /// Public key of the root grant's audience (`chain[0].body.aud`): the
+    /// tenant/principal to whom the root grant was issued. Sub-delegates in
+    /// `chain[1..]` share this principal for task/knowledge ownership and quota.
+    pub root_principal: PublicKey,
 }
 
 /// The node's enforcement point for layer 3.
@@ -1268,10 +1274,18 @@ impl AuthorityGate {
         ledger.charge(&decision).map_err(Refusal::from)?;
         drop(ledger);
 
+        let (root_issuer, root_principal) = chain_bytes
+            .first()
+            .and_then(|first| spine_authority::Grant::decode(first).ok())
+            .map(|grant| (grant.body.iss, grant.body.aud))
+            .ok_or_else(|| Refusal::from(RefusalCause::LedgerUnavailable))?;
+
         Ok(Authorized {
             invocation,
             decision,
             requirement,
+            root_issuer,
+            root_principal,
         })
     }
 

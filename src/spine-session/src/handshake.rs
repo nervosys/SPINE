@@ -1214,4 +1214,34 @@ mod tests {
         assert_eq!(v["msg2_sha256"], computed["msg2_sha256"]);
         assert_eq!(v["msg3_sha256"], computed["msg3_sha256"]);
     }
+
+    #[test]
+    fn counter_exhausted_refuses_seal_and_open_without_wrapping() {
+        let mut a = Session {
+            tx_key: [0x11u8; 32],
+            rx_key: [0x22u8; 32],
+            tx_counter: u64::MAX,
+            rx_counter: u64::MAX,
+            tx_epoch: 0,
+            rx_epoch: 0,
+            rekey_interval: DEFAULT_REKEY_INTERVAL,
+            handshake_hash: [0u8; 32],
+            exporter_secret: [0u8; 32],
+            peer: [0x33u8; 32],
+        };
+        assert!(matches!(
+            a.seal(b"cannot wrap"),
+            Err(HandshakeError::CounterExhausted)
+        ));
+        assert_eq!(a.tx_counter, u64::MAX);
+
+        let mut frame = Vec::with_capacity(8 + AEAD_TAG);
+        frame.extend_from_slice(&u64::MAX.to_be_bytes());
+        frame.extend_from_slice(&[0u8; AEAD_TAG]);
+        assert!(matches!(
+            a.open(&frame),
+            Err(HandshakeError::CounterExhausted)
+        ));
+        assert_eq!(a.rx_counter, u64::MAX);
+    }
 }

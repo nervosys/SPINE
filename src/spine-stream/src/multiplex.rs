@@ -582,4 +582,19 @@ mod tests {
 
         assert!(counts.get(&1).unwrap_or(&0) >= counts.get(&2).unwrap_or(&0));
     }
+
+    #[tokio::test]
+    async fn window_update_saturates_send_window_without_overflow() {
+        let (mux, _out_rx) = StreamMultiplexer::new(StreamConfig::default());
+        let handle = mux.open_stream().await.unwrap();
+        let id = handle.id();
+        mux.handle_control(StreamControl::WindowUpdate {
+            stream_id: id,
+            increment: u32::MAX,
+        })
+        .await
+        .unwrap();
+        let entry = mux.streams.get(&id).unwrap();
+        assert_eq!(entry.flow_state.send_window, u32::MAX);
+    }
 }
