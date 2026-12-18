@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "../searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-b76612a0.js"></script>
@@ -191,16 +191,10 @@
 <li>Morphology abstraction for latent-space transformations</li>
 <li>Decoy message generation</li>
 </ul>
-<p>Verified with TLC model checker (<code>ChameleonProtocol_MC.tla</code> configuration).</p>
-<h2 id="tamarin-prover--key-exchange-research-design"><a class="header" href="#tamarin-prover--key-exchange-research-design">Tamarin Prover — Key Exchange (research design)</a></h2>
-<p><strong>File</strong>: <code>formal/tamarin/SpineKeyExchange.spthy</code></p>
-<p>Models an X3DH + RLWE hybrid key exchange, which is not the deployed mesh handshake (that is ML-KEM-768 with Ed25519 in <code>spine-session</code>). The model has 10 lemmas:</p>
-<ul>
-<li>Session key secrecy</li>
-<li>Perfect forward secrecy (PFS)</li>
-<li>Key compromise impersonation (KCI) resistance</li>
-<li>Three security levels: Standard, Hardened, PostQuantum</li>
-</ul>
+<p>The model-checking configuration is <code>ChameleonProtocol_MC.tla</code>. <code>HANDOFF.md</code> records that the models under <code>formal/</code> are written and that no execution record exists for them as proofs.</p>
+<h2 id="tamarin-prover--mesh-key-exchange-spine-mesh-noise-v20"><a class="header" href="#tamarin-prover--mesh-key-exchange-spine-mesh-noise-v20">Tamarin Prover — Mesh Key Exchange (<code>spine-mesh-noise-v2\0</code>)</a></h2>
+<p><strong>File</strong>: <code>formal/tamarin/SpineKeyExchange.spthy</code> (see <code>formal/tamarin/README.md</code>)</p>
+<p>Updated in Stage 8 (<code>theory SpineNoiseXXHybridV2</code>) to model the deployed 3-message Noise XX-style hybrid X25519 + ML-KEM-768 + Ed25519 handshake (<code>spine-mesh-noise-v2\0</code>) in <code>src/spine-session/src/handshake.rs</code>, including identity hiding, Msg 3 key confirmation, and session key secrecy/forward secrecy lemmas. Note: <code>tamarin-prover</code> has not been executed locally against this updated model; machine-checked proof verification remains part of external cryptographic review (<code>docs/CRYPTO_REVIEW_PACKET.md</code>).</p>
 <h2 id="kani--bounded-model-checking"><a class="header" href="#kani--bounded-model-checking">Kani — Bounded Model Checking</a></h2>
 <p><strong>File</strong>: <code>research/spine-kernel/src/kani_harnesses.rs</code> (research crate)</p>
 <p>15 verification harnesses for unsafe Rust code:</p>

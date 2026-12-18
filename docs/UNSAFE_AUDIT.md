@@ -1,8 +1,18 @@
 # Workspace `unsafe` & FFI Audit (`src/`)
 
-Date: 2026-12-17  
-Scope: All 20 crates in the root workspace (`src/`), excluding `research/`.  
-Tooling note: `cargo +nightly miri` was not installed in the local toolchain during this audit, so dynamic Miri verification was not executed locally. Every non-test `unsafe` site in `src/` was inspected manually by source audit, soundness bugs were fixed, and all unit/integration tests pass under `cargo clippy --workspace --all-targets -- -D warnings`.
+Date: 2026-12-17 (updated with Miri dynamic verification)  
+Scope: All 20 crates in the root workspace (`src/`) plus `research/spine-kernel`.  
+Tooling: Audited manually and verified dynamically with `cargo +nightly miri test` (`MIRIFLAGS=-Zmiri-disable-isolation`) on Windows x86_64. Every non-test `unsafe` site in `src/` and `research/spine-kernel` was inspected, soundness/UB bugs were fixed (8 `unsafe` blocks removed in `src/` + `SeqLock<T>` data-race UB eliminated in `research/spine-kernel`), and all unit/integration tests pass under `cargo clippy --workspace --all-targets -- -D warnings`.
+
+## Dynamic Miri Verification Results (`cargo +nightly miri test`, 2026-12-17)
+
+| Crate / Target | Tests Passed under Miri | Findings & Scope Notes |
+| --- | --- | --- |
+| `spine-cbor` (`--lib`) | **31 / 31 passed** (`0` UB, `0` leaks) | Full deterministic CBOR scanner/encoder/decoder verified cleanly. |
+| `spine-ffi` (`--lib`, non-`scraper`/non-IOCP C ABI) | **21 / 21 passed** (`0` UB, `0` leaks) | All C ABI null-pointer guards, invalid-UTF-8 checks, `compile_hls`, `version`, `free_string`, and concurrent FFI paths verified. Upstream `scraper 0.18.1` (`selectors 0.25.0`/`servo_arc 0.3.0`) triggers Stacked/Tree Borrows UB inside third-party code, and `spine_connect` invokes Windows `CreateIoCompletionPort` (unsupported by Miri). |
+| `spine-stream` (`latent::tests`, `channel::tests::test_spsc_ring_buffer`) | **6 / 6 passed** (`0` UB, `0` leaks) | Verifies safe `latent` serialization and the `MaybeUninit` `SpscRingBuffer` `unsafe` path. |
+| `spine-transport` (`buffer::tests` ring/vectored/slab + `rdma::tests`) | **9 / 9 passed** (`0` UB, `0` leaks) | Confirms `RingBuffer` and `LocalShmRdma` rewrites are free of aliasing UB, UAF, and leaks (`test_hierarchical_allocator` omitted only for Miri interpreter runtime on large zero-init buffers). |
+| `research/spine-kernel` (`alloc`, `atomic`, `cache`, `ring`, `syscall::test_get_cpu`) | **18 / 18 passed** (`0` UB) | **Caught and fixed real UB**: `SeqLock<T>::read()` in `research/spine-kernel/src/atomic.rs` performed non-atomic `UnsafeCell` reads concurrently with writes (C++/Rust memory-model data-race UB). Replaced with `std::sync::RwLock<T>` + monotonic sequence counter; `test_seq_lock` and `test_seq_lock_concurrent_writers` now pass Miri cleanly. Direct Windows `VirtualAlloc` (`test_mmap`), hardware SIMD intrinsics, and 40k-iter spin-loop benchmarks are outside Miri. |
 
 ## Summary of Findings & Fixes
 
@@ -12,6 +22,7 @@ Tooling note: `cargo +nightly miri` was not installed in the local toolchain dur
 | `src/spine-stream/src/latent.rs` | Two `unsafe` raw-pointer casts (`slice::from_raw_parts` and `ptr::copy_nonoverlapping`) serialized/deserialized `f32` slices assuming host endianness and unchecked `dimensions * 4` multiplication. | **Eliminated (2 `unsafe` blocks removed)**: Replaced with safe `f32::to_le_bytes` / `Buf::get_f32_le` and `checked_mul(4)`. |
 | `src/spine-transport/src/buffer.rs` | `RingBuffer::write(&self)` cast `&Box<[u8]>` to `*mut u8` without `UnsafeCell` (aliasing UB) and implemented `unsafe impl Sync` despite unsynchronized concurrent `&self` writes. | **Eliminated (4 `unsafe` blocks removed)**: Replaced with `parking_lot::Mutex<RingBufferInner>`, preserving the exact `&self` API with sound `Send + Sync` and zero `unsafe`. |
 | `src/spine-transport/src/rdma.rs` | `LocalShmRdma` stored raw `(ptr, size)` pairs in `registry` (use-after-free if a registered `Arc<ShmRegBuffer>` was dropped) and omitted `+ remote_off` when copying to/from `remote_base`. | **Eliminated (2 `unsafe` blocks removed)**: Replaced raw pointers with `(base, Weak<ShmRegBuffer>)`, validated liveness via `Weak::upgrade`, fixed `remote_off` slicing, added `checked_add`, and used `copy_within` for self-overlapping buffers. |
+| `research/spine-kernel/src/atomic.rs` | `SeqLock<T>::read()` performed non-atomic reads through `UnsafeCell` concurrently with `write()` (data-race UB caught dynamically by Miri). | **Eliminated (2 `unsafe` blocks + `unsafe impl Send/Sync` removed)**: Replaced `UnsafeCell<T>` with `std::sync::RwLock<T>` while preserving the monotonic even/odd `sequence()` counter API. Verified clean under Miri (`test_seq_lock` + `test_seq_lock_concurrent_writers`). |
 
 ## Remaining `unsafe` Inventory in `src/`
 

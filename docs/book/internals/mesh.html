@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "../searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-b76612a0.js"></script>
@@ -186,11 +186,10 @@
 <p>The mesh networking layer provides:</p>
 <ul>
 <li><strong>Ed25519 signing identity</strong>: Cryptographic agent identity with fingerprinting</li>
-<li><strong>Peer-to-peer connections</strong>: Direct TCP, WebSocket and QUIC connections between agents, plaintext or with the encrypted <code>spine-session</code> handshake (ML-KEM-768 and Ed25519, AES-256-GCM frames; custom cryptography without external review)</li>
+<li><strong>Peer-to-peer connections</strong>: Direct TCP, WebSocket and QUIC transports exist in the crate, plaintext or with the encrypted <code>spine-session</code> handshake (ML-KEM-768 and Ed25519, AES-256-GCM frames; the handshake is not independently reviewed). The daemon uses only the TCP transport (<code>spine_mesh::mesh_tcp</code>)</li>
 <li><strong>Name records</strong>: Signed name records and their lookup RPC (<code>spine-name</code>, <code>naming_mesh</code>)</li>
-<li><strong>Multi-hop routing</strong>: Shortest-path message forwarding with TTL</li>
-<li><strong>Gossip protocol</strong>: Peer announcement propagation for network discovery</li>
-<li><strong>Message deduplication</strong>: Ring buffer preventing routing loops</li>
+<li><strong>Routing and gossip helpers</strong>: a route table, TTL and hop fields, and gossip generation and processing on <code>MeshNode</code>; no transport entry point calls them (see the note under Routing)</li>
+<li><strong>Message deduplication</strong>: a ring buffer type for loop suppression</li>
 </ul>
 <h2 id="core-types"><a class="header" href="#core-types">Core Types</a></h2>
 <div class="table-wrapper">
@@ -209,15 +208,22 @@
 </table>
 </div>
 <h2 id="routing"><a class="header" href="#routing">Routing</a></h2>
-<p>Messages are routed via shortest-path selection from the routing table. Routes are learned from incoming messages and gossip announcements. Stale routes are pruned periodically.</p>
+<blockquote>
+<p>Only the name-resolution and application payloads are dispatched by any transport. <code>MeshNode</code> still has the routing table, TTL and gossip helpers, but no entry point forwards envelopes or handles gossip, and <code>MeshNode::process_envelope</code> (which verified signatures only for senders already in a trust map and let unknown senders through) was removed.</p>
+</blockquote>
+<p><code>MeshNode</code> holds a routing table (<code>next_hop</code>, <code>prune_stale</code>) that can be filled from gossip announcements, but, per the note above, no transport forwards envelopes through it.</p>
 <pre><code class="language-text">Agent A → MeshNode → [hop] → MeshNode → Agent B
               ↓                   ↑
           Route Table          Route Table
 </code></pre>
 <h2 id="gossip-discovery"><a class="header" href="#gossip-discovery">Gossip Discovery</a></h2>
-<p>Nodes periodically broadcast <code>PeerAnnouncement</code> messages containing their identity, capabilities, and known peers. Announcements propagate through the network with max-hop limits, allowing new nodes to discover the full topology.</p>
+<p><code>MeshNode::generate_gossip</code> builds <code>PeerAnnouncement</code> values and <code>MeshNode::process_gossip</code> consumes them. No transport sends or receives them: the daemon finds peers through the name protocol (seeds, <code>namespace.seed_keys</code>, referrals), not through this gossip.</p>
+<h2 id="identity-pinning-and-quic"><a class="header" href="#identity-pinning-and-quic">Identity Pinning and QUIC</a></h2>
+<p>Updated 2026-11-21. A node id is the peer’s Ed25519 public key, so a hello, ack or referral that names a peer also names the key a dial to it must prove. Transports that run the mesh handshake record it (<code>NameTransport::learn_peer</code>; the first claim stands) and pass it as the expected peer, and a responder that proves another key fails the dial with <code>NameMeshError::PinMismatch</code>, which is logged and counted. A bare seed address is accepted on first contact, its key recorded and required on every later dial in this process; <code>namespace.seed_keys</code> in the configuration supplies a seed’s key from the first dial. Pins are kept in memory only. See the trust model in the <code>spine-mesh</code> README for the full table.</p>
+<p>Over QUIC, TLS 1.3 encrypts and authenticates the endpoint (certificates given to <code>trust_certificate</code>), and the mesh handshake on the first stream says which key is on the connection. That key is kept for the life of the connection and used for every later stream, so <code>Application</code> RPC works over an authenticated QUIC transport and a connection that fails the handshake is closed. The mesh session keys are not used to seal QUIC streams. The handshake is not bound to the TLS channel; the mitigations are trusting only given certificates and pinning the expected key.</p>
 <h2 id="signature-verification"><a class="header" href="#signature-verification">Signature Verification</a></h2>
-<p>Every <code>MeshEnvelope</code> is signed by the sender using Ed25519. Recipients verify the signature against the sender’s public key from the trusted key store, rejecting messages from unknown or banned peers. The signature covers the id, sender, target, timestamp and payload; <code>ttl</code> and <code>hops</code> are rewritten by forwarders and are not signed, so treat them as advisory.</p>
+<p>Updated 2026-11-21: an <code>AgentId</code> is derived from the sender’s key, <code>AgentId::from_public_key</code> = first 16 bytes of SHA-256(<code>"spine-agent-id-v1\0"</code> || public key), and <code>SigningIdentity::new</code> and <code>from_seed</code> set it. A hello, ack or <code>Application</code> envelope whose <code>from</code> is not derived from the key it carries or is signed by is dropped and counted, referrals pairing an id with a key it does not derive are not learned, and the transports’ pin tables hold only derived pairs. The id is a 128-bit routing label (2^64 collision bound); authentication is the signature and the session key. <code>SigningIdentity::from_agent_id</code> builds a non-self-certifying identity for tests, which these handlers refuse.</p>
+<p>Every <code>MeshEnvelope</code> is signed by the sender using Ed25519. A receiver does not take <code>from</code> at its word: handlers whose decision depends on who sent an envelope verify the signature against a key this node recorded for that agent id (and, on an authenticated connection, against the connection’s own key) and drop what does not verify. The variants are listed with what each handler requires in the trust model section of the <code>spine-mesh</code> README. The signature (v3) covers the domain string <code>spine-mesh-envelope-v3</code> and the deterministic CBOR (<code>spine-cbor</code>) of the array <code>[id, from, to, timestamp_secs, timestamp_nanos, payload]</code>, so the signed bytes depend on the values and not on JSON text formatting; an envelope signed under an earlier version does not verify; <code>ttl</code> and <code>hops</code> are rewritten by forwarders and are not signed, so treat them as advisory.</p>
 
                     </main>
 

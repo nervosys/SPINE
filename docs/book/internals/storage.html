@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "../searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-b76612a0.js"></script>
@@ -218,8 +218,9 @@ typed.put("key1", &amp;my_config)?;
 let config: Option&lt;MyConfig&gt; = typed.get("key1")?;
 <span class="boring">}</span></code></pre>
 <h2 id="persistentknowledge"><a class="header" href="#persistentknowledge">PersistentKnowledge</a></h2>
-<p>Adapter integrating <code>StorageBackend</code> with <code>spine-knowledge</code> (research,
-<code>research/spine-knowledge</code>; <code>spine-storage</code> itself is in the root workspace):</p>
+<p>Adapter integrating <code>StorageBackend</code> with <code>spine-knowledge</code>. It is defined in
+<code>research/spine-knowledge</code> (a research crate), not in <code>spine-storage</code>, which is in the
+root workspace and is a dependency of <code>spine-core</code> (its authority ledger uses <code>StorageBackend</code>). Its namespaces:</p>
 <ul>
 <li>Episodes stored in <code>"episodes"</code> namespace</li>
 <li>Concepts in <code>"concepts"</code> namespace</li>

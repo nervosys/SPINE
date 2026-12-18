@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "../searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-b76612a0.js"></script>
@@ -224,7 +224,7 @@
 </table>
 </div>
 <h2 id="grafana-dashboard"><a class="header" href="#grafana-dashboard">Grafana Dashboard</a></h2>
-<p>A pre-built Grafana dashboard (<code>deploy/grafana/spine-dashboard.json</code>) with 12 panels covers all SPINE metrics. Prometheus scrape config is at <code>deploy/prometheus/prometheus.yml</code>.</p>
+<p>A Grafana dashboard (<code>deploy/grafana/spine-dashboard.json</code>) has 6 panels under three rows (Overview, Command Latency, Errors): active sessions (<code>spine_sessions_active</code>), commands processed (<code>spine_commands_total</code>), active connections (<code>spine_native_connections_active</code>), command latency percentiles and command rate (<code>spine_command_latency_seconds</code>, <code>spine_commands_total</code>), and the gateway error rate (<code>spine_gateway_errors_total</code>, from the gateway’s <code>/metrics</code>). Every series it queries is one the daemon or the gateway renders; the families the daemon’s <code>/metrics</code> exports are listed in <code>docs/NATIVE_OPERATIONS.md</code>, “Metrics and readiness reference”. An earlier version also had throughput, RTT, frame-rate and congestion-control panels over <code>spine_transport_*</code> series, which the <code>spine-transport</code> crate defines but neither the daemon nor the gateway exports, so those panels were removed. The daemon’s metrics port binds loopback unless <code>server.metrics_host</code> is set, so a Prometheus on another host needs that setting (see the Prometheus config). Prometheus scrape config is at <code>deploy/prometheus/prometheus.yml</code> (daemon on port 9090, gateway on 9091).</p>
 
                     </main>
 

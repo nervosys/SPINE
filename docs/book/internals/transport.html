@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "../searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-b76612a0.js"></script>
@@ -187,8 +187,6 @@ supplies the socket pieces the native wire runs over (WebSocket bridge, QUIC
 stream) and its own <code>FrameCodec</code> (12-byte header, a different format). It is not the
 spine-wire v1 codec: that is <code>spine_protocol::frame</code> (15-byte header). The transport
 crate adds no encryption to the native path; TLS does that.</p>
-<p>Figures below were measured on earlier builds, before the native wire became
-spine-wire v1 (2026-11-21), and have not been re-measured.</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use spine_transport::{TransportPlugin, MetricsPlugin, RateLimiterPlugin};
@@ -222,7 +220,6 @@ spine-wire v1 (2026-11-21), and have not been re-measured.</p>
 <h2 id="bbr-congestion-control"><a class="header" href="#bbr-congestion-control">BBR Congestion Control</a></h2>
 <p>Bottleneck Bandwidth and RTT-based congestion control:</p>
 <ul>
-<li>Pacing decision: 335 ps</li>
 <li>Bandwidth estimation without packet loss</li>
 <li>RTT-based delivery rate measurement</li>
 </ul>

@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "../searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-b76612a0.js"></script>
@@ -202,7 +202,8 @@ closed. Frames in the handshake are read under the 64 KiB pre-<code>HELLO</code>
 </thead>
 <tbody>
 <tr><td><code>HELLO</code> (client, first)</td><td><code>versions</code> (strictly ascending, not empty), <code>max_frame</code> (1,024 to 16,777,216), <code>extensions</code> (no duplicates), <code>agent</code> (optional, at most 128 bytes)</td></tr>
-<tr><td><code>HELLO_ACK</code> (server)</td><td><code>version</code>, <code>max_frame</code>, <code>max_inflight</code> (at least 1), <code>extensions</code>, <code>agent</code> (optional)</td></tr>
+<tr><td><code>HELLO_ACK</code> (server)</td><td><code>version</code>, <code>max_frame</code>, <code>max_inflight</code> (at least 1), <code>extensions</code>, <code>agent</code> (optional), <code>binding</code> (32 random bytes, new for every connection), <code>authority</code> (<code>off</code>, <code>audit</code> or <code>required</code>), <code>time</code> (the server’s Unix seconds)</td></tr>
+<tr><td><code>IDENTIFY</code> (client, once, right after <code>HELLO_ACK</code>)</td><td><code>key</code> (32 bytes), <code>sig</code> (64 bytes), <code>channel</code> (bytes, empty)</td></tr>
 <tr><td><code>CLOSE</code></td><td><code>code</code>, <code>message</code>, <code>supported</code> (optional, for <code>unsupported_version</code>)</td></tr>
 </tbody>
 </table>
@@ -215,21 +216,30 @@ If there is none it sends <code>CLOSE</code> with <code>unsupported_version</cod
 <li><strong>Frame size.</strong> <code>max_frame</code> in the acknowledgement is the smaller of the
 client’s and the server’s limit, and applies to both directions from then on.</li>
 <li><strong>In-flight requests.</strong> <code>max_inflight</code> is the number of requests the client may
-have outstanding. The current daemon offers 1, so a client sends one <code>REQUEST</code>
-at a time; a second concurrent request is answered <code>overloaded</code>.</li>
+have outstanding. The current daemon offers 8: it runs a connection’s requests
+one at a time, in order, and answers a request beyond eight with <code>overloaded</code>.
+The SDK sends one <code>REQUEST</code> at a time.</li>
 <li><strong>Extensions.</strong> <code>extensions</code> in the acknowledgement are the offered extensions
 the server supports, in the order the client offered them; the position is the
 extension index used by <code>EXT</code> frames. The current daemon supports none, and the
 SDK offers none.</li>
 <li><strong>Client check.</strong> The client rejects an acknowledgement that selects a version
 it did not offer, raises <code>max_frame</code> above its own, names an extension it did
-not offer, or carries <code>max_inflight</code> of 0, each as <code>protocol_violation</code>.</li>
+not offer, carries <code>max_inflight</code> of 0, or lacks or mistypes <code>binding</code>,
+<code>authority</code> or <code>time</code>, each as <code>protocol_violation</code>.</li>
+<li><strong>Identity.</strong> A client may send one <code>IDENTIFY</code>: an Ed25519 key and a signature
+over the bytes of its <code>HELLO</code> and of the acknowledgement (so over <code>binding</code>).
+It must come before the first <code>REQUEST</code>, <code>STREAM_CANCEL</code> or <code>EXT</code>; a second one,
+a late one or a bad proof is <code>protocol_violation</code>. The daemon records the key
+and logs it; the identity grants nothing, and has one use: in <code>audit</code> and
+<code>required</code>, an <code>AUTH_REQUEST</code> on an identified connection must be signed by that key. See <code>docs/spec/00-wire.md</code> 6.6 for
+what the proof does not show.</li>
 <li><strong>Timeout.</strong> The daemon closes a connection that has not sent <code>HELLO</code> within
 <code>server.hello_timeout_secs</code> (default 10) with <code>CLOSE(timeout)</code>. The SDK waits
 ten seconds for <code>HELLO_ACK</code>.</li>
 </ul>
 <p>The daemon’s offer is <code>spine_protocol::native::local_config()</code>: version 1, 16 MiB
-<code>max_frame</code>, <code>max_inflight</code> 1, no extensions. The SDK’s <code>HELLO</code> is
+<code>max_frame</code>, <code>max_inflight</code> 8, no extensions. The SDK’s <code>HELLO</code> is
 <code>native::client_hello()</code>: version 1, 16 MiB <code>max_frame</code>, no extensions, and an
 <code>agent</code> string of the form <code>spine-protocol/&lt;version&gt;</code>.</p>
 <h2 id="usage"><a class="header" href="#usage">Usage</a></h2>

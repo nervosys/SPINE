@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "../searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-b76612a0.js"></script>
@@ -230,10 +230,18 @@ let mut client = AgentClient::connect_with_retry(
 <p><code>connect_tls_with_retry(addr, domain, ca_path, client_cert, max_retries)</code> does
 the same over TLS. <code>AgentClient::over(stream)</code> runs the handshake on a stream you
 already hold.</p>
+<p>A node in <code>[authority] mode = "required"</code> refuses every command that carries no grant chain. <code>AgentClient::with_credentials(credentials)</code> (<code>spine_agent::authority::Credentials</code>) sends each command as an <code>AUTH_REQUEST</code>; without credentials the methods fail with the code <code>authority_required</code>.</p>
+<p>A client is anonymous unless you ask otherwise.
+<code>AgentClient::connect_with_identity(addr, &amp;signing_key)</code> (and <code>over_with_identity</code>
+for a stream) also sends an <code>IDENTIFY</code> with an Ed25519 key right after the
+handshake. The daemon records the key and logs it; it grants nothing, so the
+answers do not change. Its one use: an <code>AUTH_REQUEST</code> on an identified
+connection must be signed by that key. <code>authority()</code>, <code>binding()</code> and <code>server_time()</code> report what
+<code>HELLO_ACK</code> said.</p>
 <h2 id="connection-lifecycle"><a class="header" href="#connection-lifecycle">Connection Lifecycle</a></h2>
 <ol>
 <li><strong>Connect</strong> — Establish the TCP/TLS/WS connection and complete <code>HELLO</code> / <code>HELLO_ACK</code></li>
-<li><strong>Use</strong> — Send commands, receive responses; the daemon answers one request at a time (<code>max_inflight = 1</code>)</li>
+<li><strong>Use</strong> — Send commands, receive responses; the daemon runs one request at a time, in order, and accepts up to eight (<code>max_inflight = 8</code>)</li>
 <li><strong>Drop</strong> — Connection closes when <code>AgentClient</code> is dropped</li>
 </ol>
 <p>The connection is stateful — the server maintains session state (the loaded page, cached UR, knowledge) per connection.</p>
@@ -252,6 +260,7 @@ already hold.</p>
 <tr><td><code>execute_hls(script)</code></td><td><code>WasmExecutionResult</code></td><td><code>execute_binary</code> (compiles locally)</td></tr>
 <tr><td><code>store_knowledge(key, value, tags)</code></td><td><code>()</code></td><td><code>store_knowledge</code></td></tr>
 <tr><td><code>query_knowledge(query, tags, limit)</code></td><td><code>Vec&lt;Value&gt;</code></td><td><code>query_knowledge</code></td></tr>
+<tr><td><code>delete_knowledge(key)</code></td><td><code>u64</code> (entries removed)</td><td><code>delete_knowledge</code></td></tr>
 <tr><td><code>get_binary_capabilities()</code></td><td><code>Vec&lt;String&gt;</code></td><td><code>get_binary_capabilities</code></td></tr>
 <tr><td><code>capabilities()</code></td><td><code>CapabilityAdvertisement</code></td><td><code>capability_query</code></td></tr>
 <tr><td><code>call_tool(name, args)</code></td><td><code>ToolOutcome</code></td><td><code>tool_call</code></td></tr>
@@ -268,10 +277,56 @@ already hold.</p>
 </table>
 </div>
 <p><code>spine_agent::resources</code> adds <code>publish_resource(record, content_type, data)</code>,
-<code>read_resource(record)</code> and <code>fetch_resource(name)</code>, which verify signed records and
+<code>delete_resource(...)</code>, <code>read_resource(record)</code> and <code>fetch_resource(name)</code>, which verify signed records and
 content hashes end to end (<code>publish_resource</code> and <code>read_resource</code> are the
 <code>publish_resource</code> and <code>read_resource</code> wire commands). The public <code>conn</code> field is
 the underlying <code>Connection&lt;S&gt;</code> for direct frame access.</p>
+<h2 id="publishing-to-a-node-that-asks-for-an-admission-stamp"><a class="header" href="#publishing-to-a-node-that-asks-for-an-admission-stamp">Publishing to a node that asks for an admission stamp</a></h2>
+<p>A node can require a proof of work in every record that advertises a capability
+(<code>namespace.capability_admission_bits</code>). The stamp is bound to your key and the
+day, not to the record, so mine it once and sign every record of the day with it.
+It is part of the signed <code>meta</code>, so attach it before you sign:</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>use spine_agent::admission::{mine_admission_stamp, with_admission_stamp};
+
+// Blocking: about 2^16 Argon2id evaluations of 19 MiB each on average.
+let record = with_admission_stamp(record, now_secs, 16)?;
+// or, from async code, on a blocking thread:
+// let record = mine_admission_stamp(record, now_secs, 16).await?;
+let mut record = record;
+record.sign(&amp;key)?;
+client.publish_name(serde_json::to_value(&amp;record)?).await?;
+<span class="boring">}</span></code></pre>
+<p>A stamp the record already carries is kept while it is current and strong
+enough. A record with no capability, and a difficulty of 0, are returned as they
+are; more than 32 is an error. A node that refuses answers <code>record_rejected</code>
+with a message beginning <code>capability admission:</code>; the node’s own price is not in
+its answer to you, so mine for the largest price among the nodes you publish to.
+<code>spine name create --admission-bits N</code> and <code>spine name renew --admission-bits N</code>
+do the same from the command line. The time of one evaluation was not measured.</p>
+<h2 id="ranking-providers-by-your-own-trust-policy"><a class="header" href="#ranking-providers-by-your-own-trust-policy">Ranking providers by your own trust policy</a></h2>
+<p><code>find_providers</code> returns the node’s answer, which the node orders by the number
+of endpoints each provider declares about itself, and cuts to <code>limit</code> in that
+order. <code>find_providers_ranked</code> orders by your policy instead:</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>use spine_agent::TrustPolicy;
+
+let policy = TrustPolicy::new()
+    .trust(friend_key, 10)
+    .distrust(bad_key)
+    .require_trusted(false)
+    .with_seed(my_random_seed); // spreads unknown providers per caller
+let providers = client.find_providers_ranked("web.search", &amp;policy, Some(5)).await?;
+<span class="boring">}</span></code></pre>
+<p>Distrusted providers are removed, trusted ones come first by weight, and the
+rest are ordered by a hash of your seed and their key, never by anything the
+provider declares. It asks the node for the full set, checks each record’s
+signature, and applies <code>limit</code> after ranking. The policy cannot tell you whom to
+trust, and without attestations or an admission cost many fresh keys still make
+many unknown providers: set <code>require_trusted(true)</code> where that matters. See
+<code>docs/spec/02-names.md</code>, “Caller trust policy”.</p>
 <h2 id="errors"><a class="header" href="#errors">Errors</a></h2>
 <p>When the daemon answers <code>{err: {code, message}}</code> the returned <code>anyhow::Error</code>
 holds <code>spine_protocol::native::NativeError::Remote { code, message, details }</code>.

@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "../searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-b76612a0.js"></script>
@@ -199,20 +199,17 @@
 <h2 id="cache-tiers"><a class="header" href="#cache-tiers">Cache Tiers</a></h2>
 <h3 id="l1--in-memory-lru"><a class="header" href="#l1--in-memory-lru">L1 — In-Memory LRU</a></h3>
 <ul>
-<li><strong>Latency</strong>: ~10 ns</li>
 <li><strong>Capacity</strong>: Configurable max entries and byte size</li>
 <li><strong>TTL</strong>: Per-entry time-to-live</li>
 <li><strong>Eviction</strong>: Least-recently-used</li>
 </ul>
 <h3 id="l2--file-backed"><a class="header" href="#l2--file-backed">L2 — File-Backed</a></h3>
 <ul>
-<li><strong>Latency</strong>: ~1 μs</li>
 <li><strong>Storage</strong>: Memory-mapped files in configurable directory</li>
 <li><strong>Key Hashing</strong>: SHA-256 for filesystem-safe keys</li>
 </ul>
 <h3 id="l3--remote-trait"><a class="header" href="#l3--remote-trait">L3 — Remote (Trait)</a></h3>
 <ul>
-<li><strong>Latency</strong>: ~1 ms</li>
 <li><strong>Interface</strong>: <code>RemoteCache</code> trait for pluggable backends (Redis, Memcached, etc.)</li>
 </ul>
 <h2 id="behavior"><a class="header" href="#behavior">Behavior</a></h2>

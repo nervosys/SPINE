@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "../searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-b76612a0.js"></script>
@@ -182,7 +182,7 @@
                     <main>
                         <h1 id="kernel-primitives"><a class="header" href="#kernel-primitives">Kernel Primitives</a></h1>
 <p><code>spine-kernel</code> provides ultra-low-level hardware primitives for maximum performance.</p>
-<p><strong>Research.</strong> The crate lives in the separate <code>research/</code> workspace (<code>research/spine-kernel</code>), not the root workspace, and nothing on the native wire uses it. The figures below were measured on earlier builds and have not been re-measured.</p>
+<p><strong>Research.</strong> The crate lives in the separate <code>research/</code> workspace (<code>research/spine-kernel</code>), not the root workspace, and nothing on the native wire uses it. Performance figures that earlier versions of this page quoted were removed: no recorded measurement backs them.</p>
 <h2 id="simd-intrinsics"><a class="header" href="#simd-intrinsics">SIMD Intrinsics</a></h2>
 <p>AVX2 (x86_64) and NEON (aarch64) accelerated operations:</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
@@ -191,29 +191,16 @@
 
 let a = vec![1.0f32; 256];
 let b = vec![2.0f32; 256];
-let dot = dot_product_avx2(&amp;a, &amp;b);  // 57 GiB/s
+let dot = dot_product_avx2(&amp;a, &amp;b);
 <span class="boring">}</span></code></pre>
-<h3 id="performance"><a class="header" href="#performance">Performance</a></h3>
-<div class="table-wrapper">
-<table>
-<thead>
-<tr><th>Operation</th><th>Throughput</th></tr>
-</thead>
-<tbody>
-<tr><td>Dot Product (256)</td><td>57 GiB/s</td></tr>
-<tr><td>MatVec (256×256)</td><td>15.5 Gelem/s</td></tr>
-<tr><td>Softmax (256)</td><td>~10 GiB/s</td></tr>
-</tbody>
-</table>
-</div>
 <h2 id="custom-allocators"><a class="header" href="#custom-allocators">Custom Allocators</a></h2>
-<h3 id="bump-allocator-505-ps-per-allocation"><a class="header" href="#bump-allocator-505-ps-per-allocation">Bump Allocator (505 ps per allocation)</a></h3>
+<h3 id="bump-allocator"><a class="header" href="#bump-allocator">Bump Allocator</a></h3>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use spine_kernel::alloc::BumpAllocator;
 
 let mut bump = BumpAllocator::new(4096);
-let ptr = bump.alloc(64);  // 505 picoseconds
+let ptr = bump.alloc(64);
 bump.reset();               // Free everything at once
 <span class="boring">}</span></code></pre>
 <h3 id="slab-allocator"><a class="header" href="#slab-allocator">Slab Allocator</a></h3>
@@ -221,7 +208,7 @@ bump.reset();               // Free everything at once
 <h3 id="arena-allocator"><a class="header" href="#arena-allocator">Arena Allocator</a></h3>
 <p>Region-based allocation with batch deallocation.</p>
 <h2 id="lock-free-atomics"><a class="header" href="#lock-free-atomics">Lock-Free Atomics</a></h2>
-<h3 id="spsc-ring-buffer-136-ns-per-op-700m-opssec"><a class="header" href="#spsc-ring-buffer-136-ns-per-op-700m-opssec">SPSC Ring Buffer (1.36 ns per op, 700M ops/sec)</a></h3>
+<h3 id="spsc-ring-buffer"><a class="header" href="#spsc-ring-buffer">SPSC Ring Buffer</a></h3>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use spine_kernel::ring::SpscRing;
@@ -230,10 +217,10 @@ let (mut tx, mut rx) = SpscRing::&lt;u64&gt;::new(1024);
 tx.push(42);
 let val = rx.pop();
 <span class="boring">}</span></code></pre>
-<h3 id="seqlock-44-ns-reads"><a class="header" href="#seqlock-44-ns-reads">SeqLock (4.4 ns reads)</a></h3>
+<h3 id="seqlock"><a class="header" href="#seqlock">SeqLock</a></h3>
 <p>Read-optimized lock for rarely-written data.</p>
 <h2 id="rdtsc-timing"><a class="header" href="#rdtsc-timing">RDTSC Timing</a></h2>
-<p>Sub-nanosecond measurement (2.6× faster than <code>Instant::now()</code>):</p>
+<p>Cycle-counter timing:</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use spine_kernel::timing::rdtsc;

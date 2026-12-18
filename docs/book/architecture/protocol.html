@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "../searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-b76612a0.js"></script>
@@ -182,9 +182,9 @@
                     <main>
                         <h1 id="protocol"><a class="header" href="#protocol">Protocol</a></h1>
 <h2 id="bodies"><a class="header" href="#bodies">Bodies</a></h2>
-<p>The body of a frame is one deterministic CBOR item (<code>docs/spec/00-wire.md</code> C.3).
+<p>The body of a frame is one deterministic CBOR item (<code>docs/spec/00-wire.md</code> section 5).
 The frame header’s request id is the only correlation id; no body carries one.</p>
-<p>A <code>REQUEST</code> body is a command from a closed set of 19. A command without
+<p>A <code>REQUEST</code> body is a command from a closed set of 21. A command without
 fields is the text of its name (<code>"get_ur"</code>); a command with fields is a
 single-entry map <code>{name: fields}</code>. A name outside the set is <code>unknown_command</code>;
 a known name with a defect (an unknown field, a wrong type, a present <code>null</code>
@@ -214,6 +214,8 @@ for an optional field, a non-deterministic encoding) is <code>invalid_request</c
 <tr><td><code>mesh_call</code></td><td><code>peer_id</code>, <code>peer_key</code> (byte string, 32 bytes), <code>payload</code></td></tr>
 <tr><td><code>tool_call</code></td><td><code>name</code>, <code>args</code>, <code>trace</code> (optional)</td></tr>
 <tr><td><code>capability_query</code></td><td><code>selector</code></td></tr>
+<tr><td><code>delete_resource</code></td><td><code>hash</code>, <code>owner</code>, <code>nonce</code> (16 bytes), <code>proof</code> (64 bytes), all byte strings</td></tr>
+<tr><td><code>delete_knowledge</code></td><td><code>key</code></td></tr>
 </tbody>
 </table>
 </div>
@@ -225,36 +227,41 @@ are byte strings, <code>capability_query</code> answers a capability advertiseme
 <p>Every body struct rejects unknown fields. Optional fields are omitted when
 absent. Byte fields are CBOR byte strings, never arrays of integers. A
 <code>serde_json::Value</code> field stays a value and is encoded as CBOR, with integer and
-float widths as in C.5.</p>
+float widths as in section 5 of <code>docs/spec/00-wire.md</code>.</p>
 <h3 id="error-codes"><a class="header" href="#error-codes">Error codes</a></h3>
 <p><code>spine_protocol::body</code> holds the constants (<code>ERR_*</code>) and <code>ALL_ERROR_CODES</code>.
-Clients branch on <code>code</code>; <code>message</code> is for people.</p>
+Clients branch on <code>code</code>; <code>message</code> is for people. The complete table with the raising function for each code is section 13 of <code>docs/spec/00-wire.md</code>.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Code</th><th>Raised when</th></tr>
 </thead>
 <tbody>
-<tr><td><code>overloaded</code></td><td>the connection already has <code>max_inflight</code> requests in flight</td></tr>
+<tr><td><code>overloaded</code></td><td>the connection already has <code>max_inflight</code> requests in flight (the daemon sends <code>max_inflight</code> 8, reads while a command runs, and refuses a ninth request at once with this code); also <code>execute_binary</code> when all four executor slots stay busy for two seconds</td></tr>
 <tr><td><code>unknown_command</code></td><td>the body names a command outside the set</td></tr>
-<tr><td><code>invalid_request</code></td><td>the body is a known command with a defect</td></tr>
+<tr><td><code>invalid_request</code></td><td>the body is a known command with a defect; also <code>read_resource</code> with <code>max_bytes</code> outside 1 to 65,536 or an <code>offset</code> past the end</td></tr>
 <tr><td><code>internal</code></td><td>the daemon failed in a way the client cannot fix</td></tr>
-<tr><td><code>rate_limit</code></td><td>the session’s or the connection’s request rate was exceeded</td></tr>
-<tr><td><code>session_capacity</code></td><td>the daemon holds its maximum number of sessions</td></tr>
-<tr><td><code>session_not_found</code>, <code>session_expired</code></td><td>the session is gone or timed out</td></tr>
-<tr><td><code>no_page_loaded</code></td><td>a page command arrived before <code>navigate</code></td></tr>
-<tr><td><code>navigation_failed</code></td><td>the page could not be loaded (see <code>outbound_*</code>)</td></tr>
-<tr><td><code>capability_denied</code></td><td>the session lacks a capability the command needs</td></tr>
-<tr><td><code>execution_failed</code></td><td>a binary failed to run</td></tr>
+<tr><td><code>rate_limit</code></td><td>the connection’s request rate for session commands, or its separate <code>tool_call</code> rate, was exceeded</td></tr>
+<tr><td><code>session_capacity</code></td><td>the daemon holds its maximum number of sessions; the connection stays open</td></tr>
+<tr><td><code>session_not_found</code></td><td><code>get_ur</code> or <code>get_raw_html</code> and the session record is gone</td></tr>
+<tr><td><code>session_expired</code></td><td><code>navigate</code> fetched a page and the session record was gone</td></tr>
+<tr><td><code>no_page_loaded</code></td><td><code>get_ur</code> or <code>get_raw_html</code> arrived before a successful <code>navigate</code>; <code>get_ur</code> reports a page that fails to parse as <code>parse_error</code></td></tr>
+<tr><td><code>capability_denied</code></td><td>an <code>execute_binary</code> program declares a capability other than <code>network</code>, <code>storage</code>, <code>memory</code> or <code>search</code>, or requests an action it did not declare (a navigation needs <code>network</code>, a search <code>search</code>, a knowledge write <code>storage</code>); nothing it asked for is carried out</td></tr>
+<tr><td><code>execution_failed</code></td><td>a binary failed to compile, instantiate or run, exceeded a host budget (instruction count, value stack, value size, elements, events, actions, fuel), or would exceed a per-session cap (256 state variables, 4 navigations per call)</td></tr>
+<tr><td><code>knowledge_entry_too_large</code></td><td>a <code>store_knowledge</code> entry (key, compact JSON of the value and tags) exceeds 64 KiB</td></tr>
+<tr><td><code>knowledge_capacity</code></td><td>a knowledge store would pass the 1,024 entries of a session or the daemon-wide 32 MiB budget, from <code>store_knowledge</code> or from a program</td></tr>
+<tr><td><code>action_unsupported</code></td><td>an <code>execute_binary</code> program requests an action the daemon does not perform; refused whole, before any action runs</td></tr>
+<tr><td><code>delete_refused</code></td><td>a <code>delete_resource</code> proof does not verify for this connection</td></tr>
 <tr><td><code>namespace_unavailable</code></td><td>no namespace or mesh is configured</td></tr>
 <tr><td><code>invalid_peer_id</code>, <code>mesh_call_failed</code></td><td>a <code>mesh_call</code> target is malformed or the call failed</td></tr>
 <tr><td><code>batch_too_large</code></td><td><code>resolve_names</code> exceeded its limit</td></tr>
 <tr><td><code>lookup_failed</code>, <code>lookup_unavailable</code></td><td>provider lookup failed or is not configured</td></tr>
 <tr><td><code>record_expired</code>, <code>malformed_record</code>, <code>record_rejected</code>, <code>publish_failed</code></td><td>a published record or resource was refused</td></tr>
-<tr><td><code>resource_not_found</code></td><td>no resource has the requested hash</td></tr>
+<tr><td><code>resource_not_found</code></td><td><code>read_resource</code>: this origin holds no blob for the hash</td></tr>
 <tr><td><code>invalid_seed</code></td><td>a crawl seed is not a valid name</td></tr>
-<tr><td><code>invalid_args</code>, <code>unsupported_tool</code>, <code>parse_error</code></td><td>a <code>tool_call</code> failed</td></tr>
-<tr><td><code>outbound_*</code></td><td>the daemon’s outbound HTTP policy refused or failed a fetch: <code>disabled</code>, <code>address_denied</code>, <code>scheme_denied</code>, <code>credentials_denied</code>, <code>fragment_denied</code>, <code>redirect_denied</code>, <code>encoding_denied</code>, <code>response_limit</code>, <code>busy</code>, <code>timeout</code>, <code>invalid_url</code>, <code>invalid_host</code>, <code>invalid_port</code>, <code>dns_failed</code>, <code>client_failed</code>, <code>request_failed</code>, <code>body_failed</code>, <code>invalid_utf8</code></td></tr>
+<tr><td><code>invalid_args</code>, <code>unsupported_tool</code>, <code>parse_error</code></td><td>a <code>tool_call</code> failed (the tool name is checked first, so an unknown tool reports <code>unsupported_tool</code> whatever its args); <code>parse_error</code> is also what <code>get_ur</code> reports for a loaded page that does not parse</td></tr>
+<tr><td><code>authority_required</code>, <code>authority_not_enabled</code>, <code>authority_step_1</code> to <code>authority_step_11</code></td><td>the <code>[authority]</code> modes of the daemon (see <a href="./security.html">Security</a>): <code>authority_required</code> answers a plain <code>REQUEST</code> in mode <code>required</code>; <code>authority_not_enabled</code> answers an <code>AUTH_REQUEST</code> in mode <code>off</code>; <code>authority_step_N</code> is the verification step that refused an <code>AUTH_REQUEST</code> in mode <code>required</code></td></tr>
+<tr><td><code>outbound_*</code></td><td>the daemon’s outbound HTTP policy refused or failed a fetch: <code>disabled</code>, <code>address_denied</code>, <code>scheme_denied</code>, <code>credentials_denied</code>, <code>fragment_denied</code>, <code>redirect_denied</code>, <code>encoding_denied</code>, <code>response_limit</code>, <code>busy</code>, <code>timeout</code>, <code>invalid_url</code>, <code>invalid_host</code>, <code>invalid_port</code>, <code>dns_failed</code>, <code>client_failed</code>, <code>request_failed</code>, <code>body_failed</code>, <code>invalid_utf8</code>, <code>url_limit</code>, <code>dns_limit</code>, <code>http_status</code> (the status is in <code>details.status</code>)</td></tr>
 </tbody>
 </table>
 </div>
@@ -271,8 +278,8 @@ frame has a fixed 15-byte header, all integers big-endian:</p>
 <li><strong>Length</strong>: bytes after this field, <code>11 + len(body)</code>, at most the negotiated
 maximum (16 MiB; 64 KiB before the handshake completes)</li>
 <li><strong>Ver</strong>: <code>1</code></li>
-<li><strong>Type</strong>: <code>HELLO</code>, <code>HELLO_ACK</code>, <code>CLOSE</code>, <code>PING</code>, <code>PONG</code>, <code>REQUEST</code>,
-<code>RESPONSE</code>, <code>STREAM_*</code> and <code>EXT</code></li>
+<li><strong>Type</strong>: <code>HELLO</code>, <code>HELLO_ACK</code>, <code>CLOSE</code>, <code>PING</code>, <code>PONG</code>, <code>IDENTIFY</code>, <code>REQUEST</code>,
+<code>RESPONSE</code>, <code>AUTH_REQUEST</code> (<code>0x12</code>), <code>RECEIPT</code> (<code>0x13</code>), <code>STREAM_*</code> and <code>EXT</code></li>
 <li><strong>Flags</strong>: bit 0 means the body is zstd compressed; other bits must be zero</li>
 <li><strong>Request id</strong>: correlates a <code>RESPONSE</code> with its <code>REQUEST</code>; a <code>PING</code> and its
 <code>PONG</code> share one</li>
@@ -283,8 +290,10 @@ server; nothing else may be sent first. The daemon closes a connection that has
 not sent <code>HELLO</code> within <code>server.hello_timeout_secs</code> (default 10 seconds) with
 <code>CLOSE(timeout)</code>. A violation ends the connection with a <code>CLOSE</code> code
 (<code>malformed_frame</code>, <code>frame_too_large</code>, <code>protocol_violation</code>, …).</p>
-<p>The current daemon runs one request per connection at a time
-(<code>max_inflight = 1</code>). A command travels as a <code>REQUEST</code>; the daemon’s reply
+<p>The daemon accepts up to eight requests per connection (<code>max_inflight = 8</code>) and
+runs them one at a time, in the order they arrived; it keeps reading while a
+command runs, so a <code>PING</code> is answered at once and a ninth request is refused
+with <code>overloaded</code>. A command travels as a <code>REQUEST</code>; the daemon’s reply
 travels as the <code>RESPONSE</code> with the same request id. <code>Ping</code> and <code>Pong</code> are the
 <code>PING</code> and <code>PONG</code> frames, whose body is an unsigned integer token.</p>
 <h2 id="compression"><a class="header" href="#compression">Compression</a></h2>

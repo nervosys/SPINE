@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "../searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-b76612a0.js"></script>
@@ -201,8 +201,12 @@
     10,  // max results
 ).await?;
 <span class="boring">}</span></code></pre>
-<p>The knowledge base is per session on the daemon. There is no delete command in
-the core set; entries go when the session expires.</p>
+<h3 id="delete"><a class="header" href="#delete">Delete</a></h3>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>let removed = client.delete_knowledge("rust-homepage").await?;
+<span class="boring">}</span></code></pre>
+<p><code>delete_knowledge</code> removes the entries of one key in this connection’s session and returns how many it removed. The knowledge base is per session on the daemon; remaining entries go when the session expires. A session holds at most 1,024 entries of at most 64 KiB each; a store past a limit is refused with <code>knowledge_capacity</code> or <code>knowledge_entry_too_large</code>.</p>
 <h2 id="memory-subsystems-research"><a class="header" href="#memory-subsystems-research">Memory Subsystems (research)</a></h2>
 <p>The following live in <code>research/spine-knowledge</code> and are not reachable through the SDK or the wire.</p>
 <div class="table-wrapper">

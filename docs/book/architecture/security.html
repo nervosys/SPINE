@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "../searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-b76612a0.js"></script>
@@ -194,14 +194,30 @@ frames (64 KiB before <code>HELLO</code>, 16 MiB after), strictly deterministic 
 that reject malformed input, and closed command and error sets.</p>
 <p>The daemon applies an outbound fetch policy to <code>navigate</code> (the <code>outbound_*</code>
 error codes), a per-IP connection limit, and a <code>HELLO</code> timeout.</p>
+<h2 id="authority-layer-3"><a class="header" href="#authority-layer-3">Authority (layer 3)</a></h2>
+<p>The daemon’s <code>[authority] mode</code> is <code>off</code> (the default), <code>audit</code> or <code>required</code>.
+With <code>off</code>, any client that can connect has operator-level access to all 21
+commands. <code>audit</code> checks an <code>AUTH_REQUEST</code> and logs and counts the verdict but
+runs the command whatever the verdict. <code>required</code> refuses a command that carries
+no accepted grant chain (enforcing server-measured <code>cost</code> and <code>bytes</code> floors,
+per-effect-class revocation staleness bounds, and authority-mediated mesh tasks),
+and the node refuses to start in <code>required</code> when it cannot honour it (see
+<a href="../getting-started/configuration.html#authority">Configuration</a>). <code>[authority] mode = "off"</code>
+remains the default until independent external cryptographic review completes;
+<code>HELLO_ACK</code> is unsigned, and <code>IDENTIFY</code> is bound to the outer TLS 1.3 or QUIC
+transport via RFC 5705 exporter <code>EXPORTER-spine-wire-v1</code> only when TLS/QUIC is
+enabled. The mesh name protocol and the metrics listener are not mediated. The
+gateway can hold credentials of its own, opt-in (<code>SPINE_GATEWAY_AUTH_CHAIN</code>,
+<code>SPINE_GATEWAY_AUTH_KEY</code>, <code>SPINE_GATEWAY_AUTH_NODE_KEY</code>; see
+<a href="../gateway/rest.html">REST Endpoints</a>).</p>
 <h2 id="mesh-path"><a class="header" href="#mesh-path">Mesh Path</a></h2>
-<p>Node-to-node mesh traffic is a different protocol. <code>spine-session</code> performs a
-signed ephemeral ML-KEM-768 exchange with Ed25519 identity signatures and
-derives AES-256-GCM session keys, giving forward secrecy per connection. Mesh
-envelopes and name records are independently signed with Ed25519, so authorship
-can be checked without trusting the transport. The session handshake is custom
-cryptography that has not had external cryptographic review. Details and limits
-are in the <code>spine-session</code> crate documentation and <code>THREAT_MODEL.md</code>.</p>
+<p>Node-to-node mesh traffic uses <code>spine-session</code> (<code>spine-mesh-noise-v2\0</code>), a
+3-message Noise XX-style hybrid X25519 + ML-KEM-768 + Ed25519 handshake with
+identity hiding, canonical strict Ed25519 verification, Msg 3 key confirmation,
+automatic HKDF rekeying every <code>2^20</code> frames, and RFC 5705 QUIC channel binding
+(<code>EXPORTER-spine-mesh-v2</code>). Mesh envelopes and name records are independently
+signed with Ed25519. The session handshake awaits independent external
+cryptographic review (<code>HANDSHAKE-REVIEW.md</code>, <code>docs/CRYPTO_REVIEW_PACKET.md</code>).</p>
 <h2 id="research-not-deployed"><a class="header" href="#research-not-deployed">Research (not deployed)</a></h2>
 <p>The following exist only in the separate <code>research/</code> workspace and are not in the
 native wire or the mesh handshake: the Chameleon latent-space key and latent

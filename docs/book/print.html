@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-b76612a0.js"></script>
@@ -184,7 +184,7 @@
 <p>SPINE provides an agentic web stack:</p>
 <ul>
 <li><strong>Headless semantic browsing</strong> — Navigate web pages and extract structured Unified Representations instead of raw HTML</li>
-<li><strong>Native wire</strong> — spine-wire v1: length-prefixed binary frames, deterministic CBOR bodies, a <code>HELLO</code>/<code>HELLO_ACK</code> handshake and a closed set of 19 commands (see <a href="#protocol">Protocol</a>)</li>
+<li><strong>Native wire</strong> — spine-wire v1: length-prefixed binary frames, deterministic CBOR bodies, a <code>HELLO</code>/<code>HELLO_ACK</code> handshake and a closed set of 21 commands (see <a href="#protocol">Protocol</a>)</li>
 <li><strong>Confidentiality</strong> — On the native client wire, confidentiality and authentication come from TLS (optionally mutual TLS) and nothing else. The mesh path between nodes is a different protocol with its own ML-KEM-768 and Ed25519 handshake (<code>spine-session</code>)</li>
 <li><strong>Naming and mesh</strong> — <code>spine://</code> self-certifying names, signed name records, and an Ed25519-signed agent mesh</li>
 <li><strong>HLS scripting</strong> — Domain-specific language compiled to WebAssembly for server-side execution</li>
@@ -230,9 +230,8 @@ async fn main() -&gt; anyhow::Result&lt;()&gt; {
 <h1 id="installation"><a class="header" href="#installation">Installation</a></h1>
 <h2 id="prerequisites"><a class="header" href="#prerequisites">Prerequisites</a></h2>
 <ul>
-<li><strong>Rust 1.89+</strong> (install via <a href="https://rustup.rs/">rustup</a>)</li>
-<li><strong>OpenSSL</strong> (for TLS features)</li>
-<li><strong>pkg-config</strong> (Linux/macOS)</li>
+<li><strong>Rust 1.89+</strong> (install via <a href="https://rustup.rs/">rustup</a>); CI’s <code>msrv</code> job checks 1.89.0</li>
+<li><strong>protoc</strong>, the protobuf compiler (CI installs it before building)</li>
 </ul>
 <h2 id="from-source"><a class="header" href="#from-source">From Source</a></h2>
 <pre><code class="language-bash">git clone https://github.com/nervosys/SPINE.git
@@ -283,7 +282,7 @@ cargo run -p spine-cli -- deploy
 # Or directly
 cargo run -p spine-core
 </code></pre>
-<p>The server listens on <code>127.0.0.1:8080</code> by default.</p>
+<p>The server listens on <code>127.0.0.1:8080</code> by default. With the default <code>[authority] mode = "off"</code> any client that can reach that port has full control of the node, which is why the default bind is loopback.</p>
 <h2 id="2-connect-an-agent"><a class="header" href="#2-connect-an-agent">2. Connect an Agent</a></h2>
 <p>Create a new project:</p>
 <pre><code class="language-bash">cargo run -p spine-cli -- init my-agent
@@ -311,8 +310,8 @@ async fn main() -&gt; anyhow::Result&lt;()&gt; {
     println!("Elements: {}", ur.elements.len());
 
     // Execute HLS script
-    let result = client.execute_hls("let x = 42 * 2; x").await?;
-    println!("Computed: {:?}", result);
+    let result = client.execute_hls("let x = 42 * 2\nreturn x").await?;
+    println!("Computed: {}", result.value);
 
     // Measure latency
     let ms = client.ping().await?;
@@ -357,30 +356,120 @@ ca_path = "certs/ca.pem"
 mutual_tls = false
 
 [cluster]            # used only when built with the `research` feature
-port_offset = 100
-region = "us-east"
-skills = ["search", "analysis"]
+port_offset = 1000
+region = "us-west"
+skills = ["research", "synthesis", "scraping"]
 
 [logging]
 format = "pretty"   # "json" or "pretty"
 level = "info"      # trace, debug, info, warn, error
+
+[namespace]          # off by default
+enabled = false
+port = 9440
+seeds = []           # "host:port" or "spine://host:HOST:PORT/"
+dns_seeds = []
+advertise = []
+key_path = "spine-node.key"
+records_path = "spine-names.sqlite"
+
+[authority]          # see "Authority" below; "off" is the default
+mode = "off"
 </code></pre>
+<p>With <code>namespace.records_path</code> set, a node keeps across a restart the names it published, the succession logs it learned, and (since 2026-12-08) the records other nodes announced to it, revocation tombstones included, in the same file. At start each stored replica is checked again as an incoming announcement would be (signature, succession log, expiry, size, capacity); a row that fails is dropped and counted in <code>spine_namespace_replica_rows_dropped_total</code>, never trusted because it was on disk. A tombstone is kept until it lapses (7 days after it was published), and at most half of the store’s capacity may be tombstones: more are refused and counted in <code>spine_namespace_tombstones_refused_total</code>. If the file cannot be written the record stays in memory only and <code>spine_namespace_replica_store_failures_total</code> rises. This is local durability only: no other node acknowledges storing a record, so a publish answer still reports <code>durable: false</code>. Without <code>records_path</code> all of this is memory only and a restart forgets it, revocations included.</p>
 <h2 id="environment-variables"><a class="header" href="#environment-variables">Environment Variables</a></h2>
 <p>Common settings can be overridden with environment variables:</p>
-<pre><code class="language-bash">export SPINE_HOST=0.0.0.0
+<pre><code class="language-bash"># 0.0.0.0 is not loopback: the daemon refuses it unless mutual TLS is on
+# (SPINE_TLS_MTLS=true with TLS and a client CA) or
+# server.allow_unauthenticated_remote is set. Use 127.0.0.1 for a local node.
+export SPINE_HOST=0.0.0.0
 export SPINE_PORT=9000
 export SPINE_TLS=true
 export SPINE_TLS_MTLS=true
 export SPINE_LOG_LEVEL=debug
 </code></pre>
-<p>Others include <code>SPINE_METRICS_PORT</code>, <code>SPINE_MAX_SESSIONS</code>, <code>SPINE_TLS_CERT</code>, <code>SPINE_TLS_KEY</code>, <code>SPINE_TLS_CA</code>, <code>SPINE_HELLO_TIMEOUT</code>, <code>SPINE_IDLE_TIMEOUT</code>, <code>SPINE_SHUTDOWN_TIMEOUT</code> and <code>SPINE_CONFIG_PATH</code> (an alternative config file path). See <code>src/spine-core/src/config.rs</code> for the full list.</p>
+<p>Others include <code>SPINE_METRICS_PORT</code>, <code>SPINE_MAX_SESSIONS</code>, <code>SPINE_TLS_CERT</code>, <code>SPINE_TLS_KEY</code>, <code>SPINE_TLS_CA</code>, <code>SPINE_TLS_CRL</code>, <code>SPINE_TLS_AUTO_GENERATE</code>, <code>SPINE_LOG_FORMAT</code>, <code>SPINE_REGION</code>, <code>SPINE_HELLO_TIMEOUT</code>, <code>SPINE_IDLE_TIMEOUT</code>, <code>SPINE_SHUTDOWN_TIMEOUT</code>, <code>SPINE_SEEDS</code> and <code>SPINE_ADVERTISE</code> (comma- or whitespace-separated lists; setting <code>SPINE_SEEDS</code> to a non-empty list also enables the namespace) and <code>SPINE_CONFIG_PATH</code> (an alternative config file path; it must exist and parse). <code>PORT</code> is read before <code>SPINE_PORT</code>. See <code>src/spine-core/src/config.rs</code> for the full list.</p>
+<h2 id="capability-admission-cost-optional"><a class="header" href="#capability-admission-cost-optional">Capability admission cost (optional)</a></h2>
+<p>Minting a name costs one key generation, so nothing makes advertising a
+capability cost anything. A node can ask for a price: a proof of work in the
+record, bound to the publisher’s key and the day.</p>
+<pre><code class="language-toml">[namespace]
+capability_admission_bits = 12   # 0 (the default) asks nothing
+</code></pre>
+<p>The environment variable is <code>SPINE_CAPABILITY_ADMISSION_BITS</code> (an integer from
+0 to 32; an unreadable value stops the daemon rather than being ignored).</p>
+<ul>
+<li><strong>Off, the default.</strong> No stamp is looked at. Records with or without one, even
+a malformed one, are accepted exactly as before.</li>
+<li><strong>On.</strong> A record that advertises at least one capability is refused unless its
+<code>meta["spine.pow"]</code> is a stamp for this publisher key, in the current day, the
+one before or the one after, with at least that many leading zero bits of an
+Argon2id hash. A record with no capability is never asked for a stamp. A
+refusal reaches the client as <code>record_rejected</code> with a message starting
+<code>capability admission:</code>. The check is made on the native <code>publish_name</code> and
+<code>publish_resource</code>, on mesh announcements and on the node’s own mesh
+publication, and a held record that would not pass now is not announced
+onward. The daemon logs one line at start that states the requirement.</li>
+<li><strong>Unstamped records already held</strong> are not purged when you turn it on. They
+stay in the local store and are not offered to the mesh (a warning is logged)
+until owner renewal (<code>renew_owned_records</code>) re-stamps them. A renewed record
+gets a current stamp mined for it at renewal; if that fails nothing is
+published and an error is logged.</li>
+<li><strong>What it costs.</strong> A publisher mines about <code>2^bits</code> Argon2id evaluations of
+19 MiB each, once per key per day, however many records it publishes. The time
+of one evaluation was not measured, so no seconds figure is given here:
+12 bits is about 4,100 evaluations and 20 bits about a million. A node checks
+one evaluation per new stamp, at most two at a time, on a blocking thread; a
+stamp it has already checked is remembered (4,096 entries). When both slots
+stay busy a record is refused as <code>busy</code> and tried again at the next
+maintenance pass.</li>
+<li><strong>What it does not do.</strong> The price is per node: an open node still stores
+unstamped records, and nothing makes nodes agree on a price, so a publisher
+needs the largest one among those it publishes to. It makes minting many
+publishers dearer, not impossible, and says nothing about honesty.</li>
+</ul>
+<p><code>/metrics</code> reports <code>spine_capability_admission_verified_total</code>,
+<code>spine_capability_admission_refused_total{reason}</code> (<code>missing</code>, <code>malformed</code>,
+<code>epoch</code>, <code>insufficient_work</code>, <code>busy</code>, <code>error</code>),
+<code>spine_capability_admission_evaluations_total</code> and
+<code>spine_capability_admission_cache_hits_total</code>. The format is in
+<code>docs/spec/02-names.md</code>, “Capability admission cost”.</p>
 <h2 id="exposing-the-daemon"><a class="header" href="#exposing-the-daemon">Exposing the Daemon</a></h2>
-<p>The native server has no per-client authorization: any connected client can
-publish names and resources and call tools. A non-loopback <code>server.host</code> is
-refused at startup unless <code>tls.mutual_tls</code> is on or
-<code>server.allow_unauthenticated_remote</code> is set, which states that the network
-itself is trusted. TLS is the only source of confidentiality and
-authentication on the native wire.</p>
+<p>With the default <code>[authority] mode = "off"</code> the native server has no
+per-client authorization: any connected client can publish names and
+resources and call tools. A non-loopback <code>server.host</code> is refused at startup
+unless <code>tls.mutual_tls</code> is on or <code>server.allow_unauthenticated_remote</code> is set,
+which states that the network itself is trusted. In a build with the
+<code>research</code> feature the cluster listener binds the same host with no
+authentication, and mutual TLS does not cover it, so there a non-loopback host
+is refused unless <code>server.allow_unauthenticated_remote = true</code>. TLS is the
+only source of confidentiality and authentication on the native wire. The
+metrics listener (<code>metrics_port</code>) binds <code>server.metrics_host</code>, which is
+loopback unless set, and has no authentication of its own: a <code>metrics_host</code>
+that is not loopback is refused unless <code>server.allow_unauthenticated_remote</code>
+is set.</p>
+<h2 id="authority"><a class="header" href="#authority">Authority</a></h2>
+<p><code>[authority] mode</code> is <code>off</code> (the default), <code>audit</code> or <code>required</code>.</p>
+<ul>
+<li><code>off</code>: no grant is asked for; an <code>AUTH_REQUEST</code> is answered
+<code>authority_not_enabled</code>.</li>
+<li><code>audit</code>: an <code>AUTH_REQUEST</code> is checked by the authority gate and the verdict
+is logged and counted, but the command runs whatever the verdict. It
+enforces nothing.</li>
+<li><code>required</code>: a plain request is answered <code>authority_required</code>, and an
+<code>AUTH_REQUEST</code> runs only if the gate authorises it. The node refuses to start
+in this mode in a <code>research</code> build, with <code>namespace.tasks_enabled = true</code>,
+with an empty <code>namespace.key_path</code> or <code>namespace.records_path</code>, or with an
+empty <code>authority.revocations_path</code>. It also needs the node key file to exist
+(create it with <code>spine authority keygen</code>) and the revocation source to be
+readable at start.</li>
+</ul>
+<p><code>required</code> should not yet be relied on; the reasons are in
+<code>docs/NATIVE_OPERATIONS.md</code>, “Authority mode required”. An unknown key in
+<code>[authority]</code> is refused. The gateway can hold credentials of its own, opt-in,
+through <code>SPINE_GATEWAY_AUTH_CHAIN</code>, <code>SPINE_GATEWAY_AUTH_KEY</code> and
+<code>SPINE_GATEWAY_AUTH_NODE_KEY</code> (all three or none); see
+<a href="#rest-api">REST Endpoints</a>.</p>
 <h2 id="loading-config-in-code"><a class="header" href="#loading-config-in-code">Loading Config in Code</a></h2>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
@@ -402,6 +491,12 @@ println!("Listening on {}:{}", config.server.host, config.server.port);
 <tr><td><code>server.idle_timeout_secs</code></td><td><code>300</code></td></tr>
 <tr><td><code>server.hello_timeout_secs</code></td><td><code>10</code></td></tr>
 <tr><td><code>server.allow_unauthenticated_remote</code></td><td><code>false</code></td></tr>
+<tr><td><code>server.max_connections</code></td><td><code>256</code></td></tr>
+<tr><td><code>server.metrics_port</code></td><td><code>9090</code></td></tr>
+<tr><td><code>server.metrics_host</code></td><td>unset (loopback)</td></tr>
+<tr><td><code>namespace.enabled</code></td><td><code>false</code></td></tr>
+<tr><td><code>namespace.port</code></td><td><code>9440</code></td></tr>
+<tr><td><code>authority.mode</code></td><td><code>off</code></td></tr>
 <tr><td><code>tls.enabled</code></td><td><code>false</code></td></tr>
 <tr><td><code>logging.format</code></td><td><code>pretty</code></td></tr>
 <tr><td><code>logging.level</code></td><td><code>info</code></td></tr>
@@ -410,7 +505,7 @@ println!("Listening on {}:{}", config.server.host, config.server.port);
 </div>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="architecture-overview"><a class="header" href="#architecture-overview">Architecture Overview</a></h1>
-<p>SPINE is a headless semantic browser and agent web stack. The root Cargo workspace has 18 crates, each with a focused responsibility; experimental crates live in a separate <code>research/</code> workspace (see <a href="#crate-map">Crate Map</a>).</p>
+<p>SPINE is a headless semantic browser and agent web stack. The root Cargo workspace has 20 crates, each with a focused responsibility; experimental crates live in a separate <code>research/</code> workspace (see <a href="#crate-map">Crate Map</a>).</p>
 <h2 id="design-principles"><a class="header" href="#design-principles">Design Principles</a></h2>
 <ol>
 <li><strong>Semantic-first</strong> — All content is parsed into Unified Representations, not raw HTML</li>
@@ -461,9 +556,9 @@ resistance on the native wire. See <a href="#security">Security</a>.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="crate-map"><a class="header" href="#crate-map">Crate Map</a></h1>
 <p>The repository has two Cargo workspaces. The root workspace (<code>src/*</code>) holds the
-18 crates that make up the stack. The <code>research/</code> workspace holds experimental
+20 crates that make up the stack. The <code>research/</code> workspace holds experimental
 crates that are not built with the root workspace and are not on the native wire.</p>
-<h2 id="root-workspace-18-crates"><a class="header" href="#root-workspace-18-crates">Root Workspace (18 crates)</a></h2>
+<h2 id="root-workspace-20-crates"><a class="header" href="#root-workspace-20-crates">Root Workspace (20 crates)</a></h2>
 <h3 id="interfaces"><a class="header" href="#interfaces">Interfaces</a></h3>
 <div class="table-wrapper">
 <table>
@@ -471,7 +566,7 @@ crates that are not built with the root workspace and are not on the native wire
 <tr><th>Crate</th><th>Type</th><th>Description</th></tr>
 </thead>
 <tbody>
-<tr><td><code>spine-cli</code></td><td>Binary</td><td>CLI tool (<code>spine</code> command): mcp, task, name, init, connect, query, deploy, benchmark, status, cert</td></tr>
+<tr><td><code>spine-cli</code></td><td>Binary</td><td>CLI tool (<code>spine</code> command): mcp, task, name, init, connect, query, deploy, benchmark, status, cert, authority</td></tr>
 <tr><td><code>spine-gateway</code></td><td>Binary</td><td>OpenAPI REST gateway with Swagger UI</td></tr>
 <tr><td><code>spine-grpc</code></td><td>Library</td><td>gRPC/protobuf bridge exposing tool calls, capabilities and streaming</td></tr>
 <tr><td><code>spine-web</code></td><td>Library</td><td>Umbrella facade; re-exports the component crates behind Cargo features</td></tr>
@@ -498,10 +593,12 @@ crates that are not built with the root workspace and are not on the native wire
 <tbody>
 <tr><td><code>spine-core</code></td><td>Binary+Lib</td><td>The daemon: sessions, command dispatch, configuration, outbound fetch policy</td></tr>
 <tr><td><code>spine-protocol</code></td><td>Library</td><td>spine-wire v1: frames, deterministic CBOR, <code>HELLO</code>/<code>HELLO_ACK</code>, <code>Connection</code>, command and error types</td></tr>
+<tr><td><code>spine-cbor</code></td><td>Library</td><td>Deterministic CBOR (RFC 8949 section 4.2): <code>to_vec</code>, <code>from_slice</code>, <code>check_deterministic</code>; re-exported as <code>spine_protocol::cbor</code></td></tr>
 <tr><td><code>spine-parser</code></td><td>Library</td><td>Semantic HTML to Unified Representation parser, structured extraction</td></tr>
 <tr><td><code>spine-compiler</code></td><td>Library</td><td>HLS (SPINE Scripting) to SpineBinary compiler</td></tr>
 <tr><td><code>spine-wasm</code></td><td>Library</td><td>WebAssembly runtime (wasmtime) for HLS execution</td></tr>
 <tr><td><code>spine-name</code></td><td>Library</td><td><code>spine://</code> URIs, self-certifying names, signed name records, DHT keyspace, resolver</td></tr>
+<tr><td><code>spine-authority</code></td><td>Library</td><td>Capability grants (layer 3, part one): signed grants, delegation chains with attenuation, the eleven-step verification; pure, no I/O, no clock; used by the <code>authority</code> module of <code>spine-core</code>, which the daemon calls for an <code>AUTH_REQUEST</code> in <code>[authority]</code> modes <code>audit</code> and <code>required</code></td></tr>
 <tr><td><code>spine-mesh</code></td><td>Library</td><td>Agent mesh: Ed25519 identities, signed envelopes, name-record RPC, TCP/WebSocket/QUIC transports</td></tr>
 <tr><td><code>spine-session</code></td><td>Library</td><td>Authenticated, forward-secret mesh session handshake (ML-KEM-768, Ed25519, AES-256-GCM). Custom cryptography without external review</td></tr>
 </tbody>
@@ -522,6 +619,7 @@ crates that are not built with the root workspace and are not on the native wire
 </table>
 </div>
 <h3 id="bindings"><a class="header" href="#bindings">Bindings</a></h3>
+<p>Only <code>spine-ffi</code> is one of the 20 workspace members. <code>spine-go</code>, <code>spine-python</code> and <code>spine-js</code> are not: the root <code>Cargo.toml</code> excludes the last two, and <code>spine-go</code> is a Go module.</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -565,16 +663,19 @@ no <code>research</code> feature.</p>
                                                      +-- spine-transport
 
 spine-core -- spine-protocol, spine-parser, spine-wasm, spine-name,
-              spine-mesh, spine-storage, spine-transport, spine-agent
+              spine-mesh, spine-storage, spine-transport, spine-agent,
+              spine-authority
 
 spine-mesh -- spine-session, spine-name, spine-transport, spine-protocol
+
+spine-authority -- spine-name, spine-cbor   (the daemon calls it through spine-core's authority module)
 </code></pre>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="protocol"><a class="header" href="#protocol">Protocol</a></h1>
 <h2 id="bodies"><a class="header" href="#bodies">Bodies</a></h2>
-<p>The body of a frame is one deterministic CBOR item (<code>docs/spec/00-wire.md</code> C.3).
+<p>The body of a frame is one deterministic CBOR item (<code>docs/spec/00-wire.md</code> section 5).
 The frame header’s request id is the only correlation id; no body carries one.</p>
-<p>A <code>REQUEST</code> body is a command from a closed set of 19. A command without
+<p>A <code>REQUEST</code> body is a command from a closed set of 21. A command without
 fields is the text of its name (<code>"get_ur"</code>); a command with fields is a
 single-entry map <code>{name: fields}</code>. A name outside the set is <code>unknown_command</code>;
 a known name with a defect (an unknown field, a wrong type, a present <code>null</code>
@@ -604,6 +705,8 @@ for an optional field, a non-deterministic encoding) is <code>invalid_request</c
 <tr><td><code>mesh_call</code></td><td><code>peer_id</code>, <code>peer_key</code> (byte string, 32 bytes), <code>payload</code></td></tr>
 <tr><td><code>tool_call</code></td><td><code>name</code>, <code>args</code>, <code>trace</code> (optional)</td></tr>
 <tr><td><code>capability_query</code></td><td><code>selector</code></td></tr>
+<tr><td><code>delete_resource</code></td><td><code>hash</code>, <code>owner</code>, <code>nonce</code> (16 bytes), <code>proof</code> (64 bytes), all byte strings</td></tr>
+<tr><td><code>delete_knowledge</code></td><td><code>key</code></td></tr>
 </tbody>
 </table>
 </div>
@@ -615,36 +718,41 @@ are byte strings, <code>capability_query</code> answers a capability advertiseme
 <p>Every body struct rejects unknown fields. Optional fields are omitted when
 absent. Byte fields are CBOR byte strings, never arrays of integers. A
 <code>serde_json::Value</code> field stays a value and is encoded as CBOR, with integer and
-float widths as in C.5.</p>
+float widths as in section 5 of <code>docs/spec/00-wire.md</code>.</p>
 <h3 id="error-codes"><a class="header" href="#error-codes">Error codes</a></h3>
 <p><code>spine_protocol::body</code> holds the constants (<code>ERR_*</code>) and <code>ALL_ERROR_CODES</code>.
-Clients branch on <code>code</code>; <code>message</code> is for people.</p>
+Clients branch on <code>code</code>; <code>message</code> is for people. The complete table with the raising function for each code is section 13 of <code>docs/spec/00-wire.md</code>.</p>
 <div class="table-wrapper">
 <table>
 <thead>
 <tr><th>Code</th><th>Raised when</th></tr>
 </thead>
 <tbody>
-<tr><td><code>overloaded</code></td><td>the connection already has <code>max_inflight</code> requests in flight</td></tr>
+<tr><td><code>overloaded</code></td><td>the connection already has <code>max_inflight</code> requests in flight (the daemon sends <code>max_inflight</code> 8, reads while a command runs, and refuses a ninth request at once with this code); also <code>execute_binary</code> when all four executor slots stay busy for two seconds</td></tr>
 <tr><td><code>unknown_command</code></td><td>the body names a command outside the set</td></tr>
-<tr><td><code>invalid_request</code></td><td>the body is a known command with a defect</td></tr>
+<tr><td><code>invalid_request</code></td><td>the body is a known command with a defect; also <code>read_resource</code> with <code>max_bytes</code> outside 1 to 65,536 or an <code>offset</code> past the end</td></tr>
 <tr><td><code>internal</code></td><td>the daemon failed in a way the client cannot fix</td></tr>
-<tr><td><code>rate_limit</code></td><td>the session’s or the connection’s request rate was exceeded</td></tr>
-<tr><td><code>session_capacity</code></td><td>the daemon holds its maximum number of sessions</td></tr>
-<tr><td><code>session_not_found</code>, <code>session_expired</code></td><td>the session is gone or timed out</td></tr>
-<tr><td><code>no_page_loaded</code></td><td>a page command arrived before <code>navigate</code></td></tr>
-<tr><td><code>navigation_failed</code></td><td>the page could not be loaded (see <code>outbound_*</code>)</td></tr>
-<tr><td><code>capability_denied</code></td><td>the session lacks a capability the command needs</td></tr>
-<tr><td><code>execution_failed</code></td><td>a binary failed to run</td></tr>
+<tr><td><code>rate_limit</code></td><td>the connection’s request rate for session commands, or its separate <code>tool_call</code> rate, was exceeded</td></tr>
+<tr><td><code>session_capacity</code></td><td>the daemon holds its maximum number of sessions; the connection stays open</td></tr>
+<tr><td><code>session_not_found</code></td><td><code>get_ur</code> or <code>get_raw_html</code> and the session record is gone</td></tr>
+<tr><td><code>session_expired</code></td><td><code>navigate</code> fetched a page and the session record was gone</td></tr>
+<tr><td><code>no_page_loaded</code></td><td><code>get_ur</code> or <code>get_raw_html</code> arrived before a successful <code>navigate</code>; <code>get_ur</code> reports a page that fails to parse as <code>parse_error</code></td></tr>
+<tr><td><code>capability_denied</code></td><td>an <code>execute_binary</code> program declares a capability other than <code>network</code>, <code>storage</code>, <code>memory</code> or <code>search</code>, or requests an action it did not declare (a navigation needs <code>network</code>, a search <code>search</code>, a knowledge write <code>storage</code>); nothing it asked for is carried out</td></tr>
+<tr><td><code>execution_failed</code></td><td>a binary failed to compile, instantiate or run, exceeded a host budget (instruction count, value stack, value size, elements, events, actions, fuel), or would exceed a per-session cap (256 state variables, 4 navigations per call)</td></tr>
+<tr><td><code>knowledge_entry_too_large</code></td><td>a <code>store_knowledge</code> entry (key, compact JSON of the value and tags) exceeds 64 KiB</td></tr>
+<tr><td><code>knowledge_capacity</code></td><td>a knowledge store would pass the 1,024 entries of a session or the daemon-wide 32 MiB budget, from <code>store_knowledge</code> or from a program</td></tr>
+<tr><td><code>action_unsupported</code></td><td>an <code>execute_binary</code> program requests an action the daemon does not perform; refused whole, before any action runs</td></tr>
+<tr><td><code>delete_refused</code></td><td>a <code>delete_resource</code> proof does not verify for this connection</td></tr>
 <tr><td><code>namespace_unavailable</code></td><td>no namespace or mesh is configured</td></tr>
 <tr><td><code>invalid_peer_id</code>, <code>mesh_call_failed</code></td><td>a <code>mesh_call</code> target is malformed or the call failed</td></tr>
 <tr><td><code>batch_too_large</code></td><td><code>resolve_names</code> exceeded its limit</td></tr>
 <tr><td><code>lookup_failed</code>, <code>lookup_unavailable</code></td><td>provider lookup failed or is not configured</td></tr>
 <tr><td><code>record_expired</code>, <code>malformed_record</code>, <code>record_rejected</code>, <code>publish_failed</code></td><td>a published record or resource was refused</td></tr>
-<tr><td><code>resource_not_found</code></td><td>no resource has the requested hash</td></tr>
+<tr><td><code>resource_not_found</code></td><td><code>read_resource</code>: this origin holds no blob for the hash</td></tr>
 <tr><td><code>invalid_seed</code></td><td>a crawl seed is not a valid name</td></tr>
-<tr><td><code>invalid_args</code>, <code>unsupported_tool</code>, <code>parse_error</code></td><td>a <code>tool_call</code> failed</td></tr>
-<tr><td><code>outbound_*</code></td><td>the daemon’s outbound HTTP policy refused or failed a fetch: <code>disabled</code>, <code>address_denied</code>, <code>scheme_denied</code>, <code>credentials_denied</code>, <code>fragment_denied</code>, <code>redirect_denied</code>, <code>encoding_denied</code>, <code>response_limit</code>, <code>busy</code>, <code>timeout</code>, <code>invalid_url</code>, <code>invalid_host</code>, <code>invalid_port</code>, <code>dns_failed</code>, <code>client_failed</code>, <code>request_failed</code>, <code>body_failed</code>, <code>invalid_utf8</code></td></tr>
+<tr><td><code>invalid_args</code>, <code>unsupported_tool</code>, <code>parse_error</code></td><td>a <code>tool_call</code> failed (the tool name is checked first, so an unknown tool reports <code>unsupported_tool</code> whatever its args); <code>parse_error</code> is also what <code>get_ur</code> reports for a loaded page that does not parse</td></tr>
+<tr><td><code>authority_required</code>, <code>authority_not_enabled</code>, <code>authority_step_1</code> to <code>authority_step_11</code></td><td>the <code>[authority]</code> modes of the daemon (see <a href="#security">Security</a>): <code>authority_required</code> answers a plain <code>REQUEST</code> in mode <code>required</code>; <code>authority_not_enabled</code> answers an <code>AUTH_REQUEST</code> in mode <code>off</code>; <code>authority_step_N</code> is the verification step that refused an <code>AUTH_REQUEST</code> in mode <code>required</code></td></tr>
+<tr><td><code>outbound_*</code></td><td>the daemon’s outbound HTTP policy refused or failed a fetch: <code>disabled</code>, <code>address_denied</code>, <code>scheme_denied</code>, <code>credentials_denied</code>, <code>fragment_denied</code>, <code>redirect_denied</code>, <code>encoding_denied</code>, <code>response_limit</code>, <code>busy</code>, <code>timeout</code>, <code>invalid_url</code>, <code>invalid_host</code>, <code>invalid_port</code>, <code>dns_failed</code>, <code>client_failed</code>, <code>request_failed</code>, <code>body_failed</code>, <code>invalid_utf8</code>, <code>url_limit</code>, <code>dns_limit</code>, <code>http_status</code> (the status is in <code>details.status</code>)</td></tr>
 </tbody>
 </table>
 </div>
@@ -661,8 +769,8 @@ frame has a fixed 15-byte header, all integers big-endian:</p>
 <li><strong>Length</strong>: bytes after this field, <code>11 + len(body)</code>, at most the negotiated
 maximum (16 MiB; 64 KiB before the handshake completes)</li>
 <li><strong>Ver</strong>: <code>1</code></li>
-<li><strong>Type</strong>: <code>HELLO</code>, <code>HELLO_ACK</code>, <code>CLOSE</code>, <code>PING</code>, <code>PONG</code>, <code>REQUEST</code>,
-<code>RESPONSE</code>, <code>STREAM_*</code> and <code>EXT</code></li>
+<li><strong>Type</strong>: <code>HELLO</code>, <code>HELLO_ACK</code>, <code>CLOSE</code>, <code>PING</code>, <code>PONG</code>, <code>IDENTIFY</code>, <code>REQUEST</code>,
+<code>RESPONSE</code>, <code>AUTH_REQUEST</code> (<code>0x12</code>), <code>RECEIPT</code> (<code>0x13</code>), <code>STREAM_*</code> and <code>EXT</code></li>
 <li><strong>Flags</strong>: bit 0 means the body is zstd compressed; other bits must be zero</li>
 <li><strong>Request id</strong>: correlates a <code>RESPONSE</code> with its <code>REQUEST</code>; a <code>PING</code> and its
 <code>PONG</code> share one</li>
@@ -673,8 +781,10 @@ server; nothing else may be sent first. The daemon closes a connection that has
 not sent <code>HELLO</code> within <code>server.hello_timeout_secs</code> (default 10 seconds) with
 <code>CLOSE(timeout)</code>. A violation ends the connection with a <code>CLOSE</code> code
 (<code>malformed_frame</code>, <code>frame_too_large</code>, <code>protocol_violation</code>, …).</p>
-<p>The current daemon runs one request per connection at a time
-(<code>max_inflight = 1</code>). A command travels as a <code>REQUEST</code>; the daemon’s reply
+<p>The daemon accepts up to eight requests per connection (<code>max_inflight = 8</code>) and
+runs them one at a time, in the order they arrived; it keeps reading while a
+command runs, so a <code>PING</code> is answered at once and a ninth request is refused
+with <code>overloaded</code>. A command travels as a <code>REQUEST</code>; the daemon’s reply
 travels as the <code>RESPONSE</code> with the same request id. <code>Ping</code> and <code>Pong</code> are the
 <code>PING</code> and <code>PONG</code> frames, whose body is an unsigned integer token.</p>
 <h2 id="compression"><a class="header" href="#compression">Compression</a></h2>
@@ -713,14 +823,30 @@ frames (64 KiB before <code>HELLO</code>, 16 MiB after), strictly deterministic 
 that reject malformed input, and closed command and error sets.</p>
 <p>The daemon applies an outbound fetch policy to <code>navigate</code> (the <code>outbound_*</code>
 error codes), a per-IP connection limit, and a <code>HELLO</code> timeout.</p>
+<h2 id="authority-layer-3"><a class="header" href="#authority-layer-3">Authority (layer 3)</a></h2>
+<p>The daemon’s <code>[authority] mode</code> is <code>off</code> (the default), <code>audit</code> or <code>required</code>.
+With <code>off</code>, any client that can connect has operator-level access to all 21
+commands. <code>audit</code> checks an <code>AUTH_REQUEST</code> and logs and counts the verdict but
+runs the command whatever the verdict. <code>required</code> refuses a command that carries
+no accepted grant chain (enforcing server-measured <code>cost</code> and <code>bytes</code> floors,
+per-effect-class revocation staleness bounds, and authority-mediated mesh tasks),
+and the node refuses to start in <code>required</code> when it cannot honour it (see
+<a href="#authority">Configuration</a>). <code>[authority] mode = "off"</code>
+remains the default until independent external cryptographic review completes;
+<code>HELLO_ACK</code> is unsigned, and <code>IDENTIFY</code> is bound to the outer TLS 1.3 or QUIC
+transport via RFC 5705 exporter <code>EXPORTER-spine-wire-v1</code> only when TLS/QUIC is
+enabled. The mesh name protocol and the metrics listener are not mediated. The
+gateway can hold credentials of its own, opt-in (<code>SPINE_GATEWAY_AUTH_CHAIN</code>,
+<code>SPINE_GATEWAY_AUTH_KEY</code>, <code>SPINE_GATEWAY_AUTH_NODE_KEY</code>; see
+<a href="#rest-api">REST Endpoints</a>).</p>
 <h2 id="mesh-path"><a class="header" href="#mesh-path">Mesh Path</a></h2>
-<p>Node-to-node mesh traffic is a different protocol. <code>spine-session</code> performs a
-signed ephemeral ML-KEM-768 exchange with Ed25519 identity signatures and
-derives AES-256-GCM session keys, giving forward secrecy per connection. Mesh
-envelopes and name records are independently signed with Ed25519, so authorship
-can be checked without trusting the transport. The session handshake is custom
-cryptography that has not had external cryptographic review. Details and limits
-are in the <code>spine-session</code> crate documentation and <code>THREAT_MODEL.md</code>.</p>
+<p>Node-to-node mesh traffic uses <code>spine-session</code> (<code>spine-mesh-noise-v2\0</code>), a
+3-message Noise XX-style hybrid X25519 + ML-KEM-768 + Ed25519 handshake with
+identity hiding, canonical strict Ed25519 verification, Msg 3 key confirmation,
+automatic HKDF rekeying every <code>2^20</code> frames, and RFC 5705 QUIC channel binding
+(<code>EXPORTER-spine-mesh-v2</code>). Mesh envelopes and name records are independently
+signed with Ed25519. The session handshake awaits independent external
+cryptographic review (<code>HANDSHAKE-REVIEW.md</code>, <code>docs/CRYPTO_REVIEW_PACKET.md</code>).</p>
 <h2 id="research-not-deployed"><a class="header" href="#research-not-deployed">Research (not deployed)</a></h2>
 <p>The following exist only in the separate <code>research/</code> workspace and are not in the
 native wire or the mesh handshake: the Chameleon latent-space key and latent
@@ -780,10 +906,18 @@ let mut client = AgentClient::connect_with_retry(
 <p><code>connect_tls_with_retry(addr, domain, ca_path, client_cert, max_retries)</code> does
 the same over TLS. <code>AgentClient::over(stream)</code> runs the handshake on a stream you
 already hold.</p>
+<p>A node in <code>[authority] mode = "required"</code> refuses every command that carries no grant chain. <code>AgentClient::with_credentials(credentials)</code> (<code>spine_agent::authority::Credentials</code>) sends each command as an <code>AUTH_REQUEST</code>; without credentials the methods fail with the code <code>authority_required</code>.</p>
+<p>A client is anonymous unless you ask otherwise.
+<code>AgentClient::connect_with_identity(addr, &amp;signing_key)</code> (and <code>over_with_identity</code>
+for a stream) also sends an <code>IDENTIFY</code> with an Ed25519 key right after the
+handshake. The daemon records the key and logs it; it grants nothing, so the
+answers do not change. Its one use: an <code>AUTH_REQUEST</code> on an identified
+connection must be signed by that key. <code>authority()</code>, <code>binding()</code> and <code>server_time()</code> report what
+<code>HELLO_ACK</code> said.</p>
 <h2 id="connection-lifecycle"><a class="header" href="#connection-lifecycle">Connection Lifecycle</a></h2>
 <ol>
 <li><strong>Connect</strong> — Establish the TCP/TLS/WS connection and complete <code>HELLO</code> / <code>HELLO_ACK</code></li>
-<li><strong>Use</strong> — Send commands, receive responses; the daemon answers one request at a time (<code>max_inflight = 1</code>)</li>
+<li><strong>Use</strong> — Send commands, receive responses; the daemon runs one request at a time, in order, and accepts up to eight (<code>max_inflight = 8</code>)</li>
 <li><strong>Drop</strong> — Connection closes when <code>AgentClient</code> is dropped</li>
 </ol>
 <p>The connection is stateful — the server maintains session state (the loaded page, cached UR, knowledge) per connection.</p>
@@ -802,6 +936,7 @@ already hold.</p>
 <tr><td><code>execute_hls(script)</code></td><td><code>WasmExecutionResult</code></td><td><code>execute_binary</code> (compiles locally)</td></tr>
 <tr><td><code>store_knowledge(key, value, tags)</code></td><td><code>()</code></td><td><code>store_knowledge</code></td></tr>
 <tr><td><code>query_knowledge(query, tags, limit)</code></td><td><code>Vec&lt;Value&gt;</code></td><td><code>query_knowledge</code></td></tr>
+<tr><td><code>delete_knowledge(key)</code></td><td><code>u64</code> (entries removed)</td><td><code>delete_knowledge</code></td></tr>
 <tr><td><code>get_binary_capabilities()</code></td><td><code>Vec&lt;String&gt;</code></td><td><code>get_binary_capabilities</code></td></tr>
 <tr><td><code>capabilities()</code></td><td><code>CapabilityAdvertisement</code></td><td><code>capability_query</code></td></tr>
 <tr><td><code>call_tool(name, args)</code></td><td><code>ToolOutcome</code></td><td><code>tool_call</code></td></tr>
@@ -818,10 +953,56 @@ already hold.</p>
 </table>
 </div>
 <p><code>spine_agent::resources</code> adds <code>publish_resource(record, content_type, data)</code>,
-<code>read_resource(record)</code> and <code>fetch_resource(name)</code>, which verify signed records and
+<code>delete_resource(...)</code>, <code>read_resource(record)</code> and <code>fetch_resource(name)</code>, which verify signed records and
 content hashes end to end (<code>publish_resource</code> and <code>read_resource</code> are the
 <code>publish_resource</code> and <code>read_resource</code> wire commands). The public <code>conn</code> field is
 the underlying <code>Connection&lt;S&gt;</code> for direct frame access.</p>
+<h2 id="publishing-to-a-node-that-asks-for-an-admission-stamp"><a class="header" href="#publishing-to-a-node-that-asks-for-an-admission-stamp">Publishing to a node that asks for an admission stamp</a></h2>
+<p>A node can require a proof of work in every record that advertises a capability
+(<code>namespace.capability_admission_bits</code>). The stamp is bound to your key and the
+day, not to the record, so mine it once and sign every record of the day with it.
+It is part of the signed <code>meta</code>, so attach it before you sign:</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>use spine_agent::admission::{mine_admission_stamp, with_admission_stamp};
+
+// Blocking: about 2^16 Argon2id evaluations of 19 MiB each on average.
+let record = with_admission_stamp(record, now_secs, 16)?;
+// or, from async code, on a blocking thread:
+// let record = mine_admission_stamp(record, now_secs, 16).await?;
+let mut record = record;
+record.sign(&amp;key)?;
+client.publish_name(serde_json::to_value(&amp;record)?).await?;
+<span class="boring">}</span></code></pre>
+<p>A stamp the record already carries is kept while it is current and strong
+enough. A record with no capability, and a difficulty of 0, are returned as they
+are; more than 32 is an error. A node that refuses answers <code>record_rejected</code>
+with a message beginning <code>capability admission:</code>; the node’s own price is not in
+its answer to you, so mine for the largest price among the nodes you publish to.
+<code>spine name create --admission-bits N</code> and <code>spine name renew --admission-bits N</code>
+do the same from the command line. The time of one evaluation was not measured.</p>
+<h2 id="ranking-providers-by-your-own-trust-policy"><a class="header" href="#ranking-providers-by-your-own-trust-policy">Ranking providers by your own trust policy</a></h2>
+<p><code>find_providers</code> returns the node’s answer, which the node orders by the number
+of endpoints each provider declares about itself, and cuts to <code>limit</code> in that
+order. <code>find_providers_ranked</code> orders by your policy instead:</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>use spine_agent::TrustPolicy;
+
+let policy = TrustPolicy::new()
+    .trust(friend_key, 10)
+    .distrust(bad_key)
+    .require_trusted(false)
+    .with_seed(my_random_seed); // spreads unknown providers per caller
+let providers = client.find_providers_ranked("web.search", &amp;policy, Some(5)).await?;
+<span class="boring">}</span></code></pre>
+<p>Distrusted providers are removed, trusted ones come first by weight, and the
+rest are ordered by a hash of your seed and their key, never by anything the
+provider declares. It asks the node for the full set, checks each record’s
+signature, and applies <code>limit</code> after ranking. The policy cannot tell you whom to
+trust, and without attestations or an admission cost many fresh keys still make
+many unknown providers: set <code>require_trusted(true)</code> where that matters. See
+<code>docs/spec/02-names.md</code>, “Caller trust policy”.</p>
 <h2 id="errors"><a class="header" href="#errors">Errors</a></h2>
 <p>When the daemon answers <code>{err: {code, message}}</code> the returned <code>anyhow::Error</code>
 holds <code>spine_protocol::native::NativeError::Remote { code, message, details }</code>.
@@ -902,49 +1083,407 @@ for element in &amp;ur.elements {
 <p>Both <code>get_ur</code> and <code>get_raw_html</code> need a loaded page. Without a prior
 <code>navigate</code> the daemon answers <code>no_page_loaded</code>; see
 <a href="#errors">Connecting</a> for how to read the code.</p>
+<h2 id="labelled-content"><a class="header" href="#labelled-content">Labelled content</a></h2>
+<p>Content from the network is data, not instructions. Each of these methods has
+a <code>_labelled</code> form that returns the content with a label saying where it came
+from and what this client checked. The plain methods are unchanged.</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>// A page: unsigned third-party content from the URL passed to `navigate`.
+client.navigate("https://example.com/").await?;
+let page = client.get_raw_html_labelled().await?;
+println!("{}", page.provenance());
+// UNSIGNED third-party content from https://example.com/, 1,234 bytes, ~309 tokens
+
+// Its parsed form: derived from the page, by spine.html/parse.
+let ur = client.get_ur_labelled().await?;
+
+// A named resource: signed, and verified by this client against the record.
+let doc = client.fetch_resource_labelled("spine://did:.../doc").await?;
+assert!(doc.provenance().is_signed());
+
+// For a model: the content in a data fence, label on the opening line.
+if let Ok(text) = doc.into_text() {
+    prompt.push_str(&amp;text.fenced());
+}
+<span class="boring">}</span></code></pre>
+<p><code>get_raw_html_labelled</code> and <code>get_ur_labelled</code> need the URL, which the client
+records from its own successful <code>navigate</code>; on a connection that has not
+navigated they return an error. The label is computed by the client and is not
+carried on the wire or signed in its own right, so it is not evidence for a
+third party. <code>approx_tokens</code> is <code>ceil(bytes / 4)</code> for text and independent of
+any model’s tokenizer: use it to size things, never for billing or limits. The
+fence is a convention that marks data; it does not stop a model following
+instructions written inside it. See <code>docs/spec/04-objects.md</code>, “Content
+provenance label (client-computed)”.</p>
+<h2 id="fetch-at-a-budget"><a class="header" href="#fetch-at-a-budget">Fetch at a budget</a></h2>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>use spine_agent::{FetchBudget, ResourceError};
+
+let budget = FetchBudget { max_bytes: Some(64 * 1024), max_tokens: Some(8_000) };
+match client.fetch_resource_within("spine://did:.../doc", budget).await {
+    Ok(doc) =&gt; { /* the whole verified object, with its label */ }
+    Err(e) =&gt; match e.downcast_ref::&lt;ResourceError&gt;() {
+        Some(ResourceError::OverBudget { bytes, budget_bytes, .. }) =&gt; { /* too big */ }
+        _ =&gt; { /* any other failure */ }
+    },
+}
+<span class="boring">}</span></code></pre>
+<p><code>read_resource_within</code> and the <code>_with</code> and <code>_with_log</code> forms take the same
+budget. <code>max_tokens</code> applies to text only (<code>ceil(bytes / 4)</code>, so it is a byte
+bound of four times the tokens) and is ignored for other content. A budgeted
+fetch never truncates: it returns the whole verified object, labelled, or an
+error, because a prefix cannot be verified against the resource id. The signed
+record declares no size, so the bound is checked against the total the origin
+claims in its first chunk, and again against the bytes received. See
+<code>docs/spec/04-objects.md</code>, “Fetch at a budget”.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="hls-scripting"><a class="header" href="#hls-scripting">HLS Scripting</a></h1>
 <p>HLS (SPINE Scripting) is a domain-specific language for server-side execution.</p>
 <h2 id="execute-via-agent"><a class="header" href="#execute-via-agent">Execute via Agent</a></h2>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
-</span>let result = client.execute_hls("let x = 42 * 2; x").await?;
+</span>let result = client.execute_hls("state n = 42 * 2\nelement Root {\n  text n\n}").await?;
 println!("Result: {:?}", result);
 <span class="boring">}</span></code></pre>
 <h2 id="language-features"><a class="header" href="#language-features">Language Features</a></h2>
+<p>Statements follow one another with nothing between them: there is no <code>;</code>. A
+program is refused if anything is left after the last statement that parses.
+A string literal ends at the next <code>"</code> and has no escape syntax. A variable is
+global or local to one function call; see “Scope” below.</p>
 <h3 id="variables"><a class="header" href="#variables">Variables</a></h3>
-<pre><code>let x = 42;
-let name = "SPINE";
-let flag = true;
+<pre><code>let x = 42
+let name = "SPINE"
+let flag = true
+state count = 0
+</code></pre>
+<h3 id="scope"><a class="header" href="#scope">Scope</a></h3>
+<ul>
+<li><code>state NAME = ...</code> and any <code>let</code> at the top level of the program are global.
+Top-level code has no frame: every variable there is global.</li>
+<li>Inside a function body (<code>render</code> too), the function’s parameters, every
+<code>let NAME</code> and every <code>for</code> variable are local to that one call. They are
+created fresh by each call and are gone when it returns, so a recursive call
+does not overwrite the parameters of the call that made it.</li>
+<li>Inside a function, <code>NAME = EXPR</code> and a read of <code>NAME</code> mean the local if the
+function declares a local of that name (a parameter, a <code>let</code> anywhere in the
+body, or a <code>for</code> variable), and the global otherwise. The scope is the whole
+function body, not a block, so a local shadows a global of the same name from
+the first statement to the last.</li>
+<li>A local read before it is assigned is null, as an unset global is. The type
+checker agrees with this: at the start of a function every local it declares
+(parameters, <code>let</code> and <code>for</code> variables, wherever in the body) is declared as
+unknown (<code>any</code>) until its <code>let</code> is checked, so a read before a later <code>let</code>
+is typed as the local, not as a global of the same name.</li>
+<li>There are no closures: a function defined inside another sees only its own
+locals and the globals, not the locals of the function around it. The type
+checker agrees: a nested function is checked against the globals (and its own
+parameters and locals), so a read of a local of the enclosing function is an
+<code>Undefined variable</code> error, exactly as a read of a name declared nowhere is in
+a top-level function, and a global of the same name is typed as the global.</li>
+</ul>
+<pre><code>let total = 0
+fn add(total) {      // `total` here is the parameter, not the global
+    total = total + 1
+    return total
+}
+let r = add(5)       // 6; the global `total` is still 0
 </code></pre>
 <h3 id="expressions"><a class="header" href="#expressions">Expressions</a></h3>
-<pre><code>let sum = 1 + 2 * 3;     // 7
-let eq = 10 == 10;        // true
-let neg = -5;
+<pre><code>let sum = 1 + 2 * 3      // 7
+let eq = 10 == 10        // true
+let neg = -5
+let rest = 7 % 3         // 1
 </code></pre>
-<h3 id="conditionals"><a class="header" href="#conditionals">Conditionals</a></h3>
-<pre><code>let grade = if score &gt;= 90 { "A" } else if score &gt;= 80 { "B" } else { "C" };
-</code></pre>
-<h3 id="loops"><a class="header" href="#loops">Loops</a></h3>
-<pre><code>let sum = 0;
-let i = 1;
-while i &lt;= 100 {
-    sum = sum + i;
-    i = i + 1;
+<p><code>/</code> and <code>%</code> give null for a zero divisor.</p>
+<p>A name may start with a keyword (<code>letter</code>, <code>iffy</code>, <code>returned</code>, <code>format</code>,
+<code>trueish</code>, <code>false_count</code>): a keyword is a whole word, so <code>true</code> and <code>false</code> are
+booleans only when no letter, digit or <code>_</code> follows them.</p>
+<h4 id="conditional-expression"><a class="header" href="#conditional-expression">Conditional expression</a></h4>
+<p><code>COND ? A : B</code> is <code>A</code> when <code>COND</code> is true and <code>B</code> otherwise. It has the lowest
+precedence, so <code>a || b ? x : y</code> is <code>(a || b) ? x : y</code>, and it is
+right-associative: <code>a ? 1 : b ? 2 : 3</code> is <code>a ? 1 : (b ? 2 : 3)</code>. A ternary may
+be the middle branch of another (<code>a ? b ? 1 : 2 : 3</code>). Whitespace and newlines
+are allowed around <code>?</code> and <code>:</code>. Put it in parentheses to use it as an operand
+(<code>s + (i % 2 ? 1 : 10)</code>).</p>
+<pre><code>let size = n &gt; 1 ? "big" : "small"
+let o = {label: on ? "on" : "off", n: 1}   // the `:` of a pair and of a ternary
+element Root {
+    attribute class on ? "active" : "idle"
+}
+fn sign(n) {
+    return n &lt; 0 ? "negative" : n == 0 ? "zero" : "positive"
 }
 </code></pre>
+<ul>
+<li>Only the chosen branch is evaluated: the code is <code>cond; JumpIfNot(else); A;  Jump(end); else: B</code>, as for <code>if</code>. A call or a recursive call in the other
+branch does not run.</li>
+<li>The condition is true by the same rule as <code>if</code> and <code>while</code>: not <code>false</code>,
+<code>null</code>, <code>0</code> or <code>""</code>. A constant condition (<code>true ? 1 : 2</code>, <code>0 ? 1 : 2</code>) is
+folded at compile time and the other branch is dropped.</li>
+<li>The type is the common type of the two branches when they agree, and unknown
+(<code>any</code>) when they differ. Every part is type-checked.</li>
+<li>Each ternary adds a nesting level to the parser’s limit while its branches
+are parsed, so a chain of more than 16 is a parse error; each adds up to
+three basic blocks to the program’s block budget.</li>
+<li>There is no <code>if ... else ...</code> expression: <code>if</code> is a statement, and the
+ternary is the conditional expression.</li>
+</ul>
+<p><code>+</code> joins two strings and adds two numbers. A string with a number is a type
+error: convert the number with <code>str(x)</code>.</p>
+<pre><code>state label = "items: " + str(3)    // items: 3
+</code></pre>
+<p><code>++</code> joins any two values as text: each side is converted as <code>str</code> converts it
+(a string as it is, a number without <code>.0</code> when whole, <code>true</code>, <code>false</code>, <code>null</code>,
+JSON for a list or an object), so <code>"n=" ++ 1</code> is <code>"n=1"</code> and <code>1 ++ 2</code> is
+<code>"12"</code>. It has the precedence and left associativity of <code>+</code> and <code>-</code>, its type
+is <code>string</code>, and two string literals are joined at compile time. There is no
+unary plus, so <code>a ++ b</code> is always the join. The same limit applies as for <code>+</code>:
+a result over 64 KiB stops the run with <code>MAX_VALUE_BYTES</code>.</p>
+<pre><code>state label = "items: " ++ 3        // items: 3
+</code></pre>
+<p>A join that would pass the host’s string size limit (64 KiB) stops the run
+with a <code>MAX_VALUE_BYTES</code> error, so doubling a string in a loop ends in that
+error rather than in memory.</p>
+<h3 id="lists-objects-and-access"><a class="header" href="#lists-objects-and-access">Lists, objects and access</a></h3>
+<pre><code>let user = {
+    name: "Ada",
+    "home town": "London",
+    langs: ["en", "fr"],
+}
+let rows = [{title: "a", n: 1}, {title: "b", n: 2}]
+let first = rows[0].title    // "a"
+let fr = user.langs[1]       // "fr"
+let city = user["home town"] // "London"
+let c = "héllo"[1]           // "é"
+let missing = user.age       // null
+</code></pre>
+<p>A key is an identifier or a string literal, and a trailing comma is allowed.
+There are no comments inside a literal. Grammar (expression position only):</p>
+<pre><code>object  = "{" [ pair { "," pair } [ "," ] ] "}"
+pair    = ( identifier | string ) ":" expr
+access  = primary { "." identifier | "[" expr "]" }
+</code></pre>
+<ul>
+<li><code>[a, b, ...]</code> is a list of any expressions, not only constants; it is the
+<code>list</code> built-in.</li>
+<li>An object literal is the <code>object</code> built-in. A repeated key keeps the last
+value. A literal has at most 256 pairs (a longer one is a parse error), and
+both kinds count against the nesting limit.</li>
+<li>The host takes at most 32 arguments in one built-in call, which is not a
+limit on a literal: a list of more than 32 items is built in chunks of 32,
+in source order, and a literal of more than 16 pairs in chunks of 16, and
+each chunk after the first is joined to the rest by a compiler-internal
+built-in (<code>$concat</code> for two lists, <code>$merge</code> for two objects, the later
+object’s keys winning, so a key repeated in a later chunk still keeps the
+last value). The joined value is still one host value of at most 64 KiB
+(<code>MAX_VALUE_BYTES</code>). A name that starts with <code>$</code> is not an identifier, so a
+program cannot call either; a call to <code>concat</code> is any other name, which
+gives null.</li>
+<li><code>a.b</code> and <code>a[i]</code> are the <code>get</code> built-in: <code>a.b</code> is <code>get(a, "b")</code>. An object
+with a string key gives the value; a list with a non-negative whole number
+in range gives the item; a string with such a number gives the one-character
+string (by Unicode scalar value, not byte). A missing key, a fractional,
+negative or out-of-range index, or any other combination gives null; an
+access never stops the run.</li>
+<li>An access applies to any primary: <code>a.b.c</code>, <code>a[0].name</code>, <code>f(x).y</code>,
+<code>{a: 1}.a</code>, <code>[1, 2][0]</code>, <code>(a + b).c</code>. A <code>.</code> or <code>[</code> must follow with no space
+or newline before it, so <code>x</code> on one line and <code>[1]</code> on the next are not
+joined, and <code>1.5</code> is a number. A property name starts with a letter or <code>_</code>.
+A chain has at most 16 links.</li>
+<li>Values are immutable. Assignment to a property or an index (<code>a.b = 1</code>,
+<code>a[0] = 1</code>) is a parse error: build a new object instead.</li>
+<li>An object literal type-checks as an object, and an access as an unknown
+(<code>any</code>) type; every value and index expression is checked.</li>
+<li>A block’s <code>{</code> is never an object: an object literal starts only where an
+expression starts, and <code>if x { .. }</code>, <code>while c { .. }</code>, <code>for i in [1, 2] { .. }</code>
+and <code>fn f() { .. }</code> put the block after a complete expression.</li>
+</ul>
+<h3 id="conditionals"><a class="header" href="#conditionals">Conditionals</a></h3>
+<pre><code>state score = 85
+state grade = "C"
+if score &gt;= 90 {
+    grade = "A"
+} else {
+    grade = "B"
+}
+</code></pre>
+<p><code>if</code> is a statement. <code>else</code> is followed by a block or by <code>else if</code>:</p>
+<pre><code>if score &gt;= 90 {
+    grade = "A"
+} else if score &gt;= 80 {
+    grade = "B"
+} else {
+    grade = "C"
+}
+</code></pre>
+<p><code>else if C { .. }</code> is the same program as <code>else { if C { .. } }</code>. A chain may
+have up to 64 <code>else if</code> links; a longer one is a parse error. The links do not
+count against the parser’s nesting limit (16), which still bounds blocks nested
+inside one another.</p>
+<h3 id="loops"><a class="header" href="#loops">Loops</a></h3>
+<pre><code>let sum = 0
+let i = 1
+while i &lt;= 100 {
+    sum = sum + i
+    i = i + 1
+}
+</code></pre>
+<p><code>for item in [1, 2, 3] { ... }</code> is unrolled by the compiler and needs a list
+literal; a <code>for</code> over anything else is a compile error.</p>
+<p>Unrolling copies the body once per item with every read of the loop variable
+replaced by that item (a literal) or by a read of a hidden variable holding it
+(see the last point). The loop variable is therefore a fixed value in each
+copy, not a variable:</p>
+<ul>
+<li>The replacement reaches into <code>if</code> and <code>else</code>, <code>while</code>, nested <code>for</code>, and
+element bodies and attributes, and into every expression position. An inner
+<code>for</code> over the same name declares a new variable: inside it the name is the
+inner one, and an outer item is not put in its place (the inner list itself
+is still replaced).</li>
+<li>It does not enter a nested <code>fn</code>: there are no closures, so a function
+defined inside the loop sees the global of that name (or null), not the item.</li>
+<li>Assigning the loop variable (<code>i = i + 1</code>) or declaring it again with <code>let</code>
+inside the loop is a compile error, since it could only write to nothing and
+later reads would still see the item. Use another variable.</li>
+<li>An item that is a number, string or boolean literal is copied into each read.
+Any other item (a call, a variable, an operator, a list or an object) is
+evaluated once per round, when the round begins, into a hidden variable named
+<code>$for0</code>, <code>$for1</code>, … (a name a program cannot write; one per <code>for</code>, numbered
+in compile order), and each read of <code>x</code> reads that variable. So
+<code>for x in [f(), g()] { ... }</code> calls <code>f</code> in the first round and <code>g</code> in the
+second, once each however many times <code>x</code> is read (even none), a later item is
+evaluated after the earlier round has run, and what the body assigns later
+does not change <code>x</code> (<code>for x in [n] { n = n + 1 ... }</code> keeps <code>x</code> at the old
+<code>n</code>). The hidden variable is local inside a function, so a recursive call has
+its own, and global at the top level.</li>
+</ul>
 <h3 id="functions"><a class="header" href="#functions">Functions</a></h3>
 <pre><code>fn factorial(n) {
-    if n &lt;= 1 { 1 } else { n * factorial(n - 1) }
+    if n &lt;= 1 {
+        return 1
+    }
+    return n * factorial(n - 1)
 }
-let result = factorial(10);
+let result = factorial(10)
 </code></pre>
+<p>A call leaves one value, the <code>return</code> value (null if there is none); a call
+used as a statement drops it. A function can be named as an event handler by
+an element; see “Events”.</p>
+<h3 id="program-result"><a class="header" href="#program-result">Program result</a></h3>
+<p>A <code>return EXPR</code> at the top level (outside every function, in an <code>if</code> or a
+<code>while</code> too) ends the top-level code, and its value is the result of the
+program. A program that ends without one, or with a bare <code>return</code>, has the
+result null. The result is the <code>value</code> field of the execution result
+(<code>WasmExecutionResult</code>) and the <code>value</code> key of the daemon’s <code>execute_binary</code>
+reply; it is null by default, and a reader that does not know the key ignores
+it. A function’s <code>return</code> is unchanged: its value goes to the caller, not to
+the program, unless the top level returns it (<code>return f()</code>). Any type is
+accepted, and the value is counted against the same size limits as any other
+value (<code>MAX_VALUE_BYTES</code>, 64 KiB).</p>
+<pre><code>let total = 1 + 2
+return {sum: total, ok: true}      // the result: {"sum": 3, "ok": true}
+</code></pre>
+<p>A top-level <code>return</code> does not skip <code>render</code>: the exported <code>render</code> still runs
+once after the top level ends, as it does when the top level ends without a
+<code>return</code>. The result is taken when the top level returns, before <code>render</code> runs,
+so <code>render</code>, and any value it returns, cannot change it.</p>
+<h3 id="built-ins"><a class="header" href="#built-ins">Built-ins</a></h3>
+<p>A call to any other name is a host built-in. Each takes its arguments in call
+order and leaves one result; a wrong number of arguments gives null.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Call</th><th>Result</th></tr>
+</thead>
+<tbody>
+<tr><td><code>len(x)</code></td><td>characters of a string, items of a list, keys of an object; null for anything else</td></tr>
+<tr><td><code>str(x)</code></td><td>a string unchanged; a number as text without <code>.0</code> when whole; <code>true</code>, <code>false</code>, <code>null</code>; JSON for a list or object</td></tr>
+<tr><td><code>num(x)</code></td><td>a number unchanged; a string that parses as a number; null otherwise</td></tr>
+<tr><td><code>list(a, b, ...)</code></td><td>the list of its arguments</td></tr>
+<tr><td><code>object(k1, v1, ...)</code></td><td>the object of its pairs; null for an odd count or a key that is not a string</td></tr>
+<tr><td><code>get(c, k)</code></td><td><code>c[k]</code>: the value of a string key in an object, the item at a whole-number index of a list, the character at an index of a string; null otherwise (<code>a.b</code> and <code>a[i]</code> compile to it)</td></tr>
+<tr><td><code>print(x)</code></td><td>null; logs <code>x</code> at debug level</td></tr>
+<tr><td><code>emit(name, payload)</code></td><td>null; emits an event (the payload is optional)</td></tr>
+<tr><td><code>reason(query)</code></td><td>null; asks for a reasoning step</td></tr>
+<tr><td><code>remember(key, value)</code></td><td>null; stores knowledge tagged <code>hls</code></td></tr>
+<tr><td><code>query_memory(query)</code></td><td>null; queries stored knowledge (limit 5)</td></tr>
+</tbody>
+</table>
+</div>
+<p>Any other name gives null.</p>
+<h3 id="rendering"><a class="header" href="#rendering">Rendering</a></h3>
+<p>The backend runs the function exported as <code>render</code> once, after the top level
+ends (after a top-level <code>return</code> too; see “Program result”). A <code>text</code> inside an <code>element</code> is a child of that element; a <code>text</code>
+outside every element has no parent.</p>
+<h3 id="events"><a class="header" href="#events">Events</a></h3>
+<p>An element names the function that handles one of its events with an <code>on</code>
+line, on its own line in the element body (only there: a variable or function
+called <code>on</code>, <code>once</code> or <code>online</code> anywhere else is unaffected):</p>
+<pre><code>state count = 0
+fn bump(ev) {
+    count = count + ev.amount
+}
+fn render() {
+    element Button {
+        on click bump
+        text "Add"
+    }
+}
+</code></pre>
+<p><code>on EVENT HANDLER</code>: <code>EVENT</code> is an identifier (<code>click</code>, <code>submit</code>, …) and
+<code>HANDLER</code> is the name of a function defined at the top level (not nested in a
+block or another function) that takes zero or one parameter. The definition may
+come after the element. An unknown handler, a nested function, or a handler
+with two or more parameters is a compile error naming the handler. The
+parameter, if any, is the event payload; it has no type unless annotated. Two
+<code>on</code> lines for the same event on one element: the later one wins. <code>render</code>
+cannot be a handler (<code>'render' cannot be an event handler</code>, naming the event):
+the backend runs it after the handler anyway.</p>
+<p>What it compiles to:</p>
+<ul>
+<li>an attribute on the element, key <code>on:EVENT</code> and value the handler’s name, a
+plain string like any <code>attribute</code> (so a result element carries
+<code>on:click</code> = <code>bump</code>);</li>
+<li>the handler’s body is always emitted, called or not (it is in
+<code>exported_functions</code> under its own name, like every function), and the
+compiler adds an entry for dispatch under <code>on:NAME</code> (<code>on:bump</code>): a small
+trampoline that takes the payload as its one argument, drops it first if the
+handler takes none, calls the handler and pops the handler’s return value, so
+the value stack is balanced when <code>render</code> starts. The backend only ever calls an
+<code>on:NAME</code> entry, so a handler’s parameter count never reaches it and no
+other function or instruction index can be dispatched. The names carry a
+colon, which no function name can.</li>
+</ul>
+<p>Dispatch is in the backend only:
+<code>WasmRuntime::execute_event(&amp;binary, handler, payload)</code>. It runs</p>
+<ol>
+<li>the top level, exactly as <code>execute</code> does (a top-level <code>return</code> ends it;
+its value is still the program result);</li>
+<li>the handler once, with <code>payload</code> (a JSON value) as its argument, also after
+a top-level <code>return</code>; its return value is discarded;</li>
+<li><code>render</code> once, if exported.</li>
+</ol>
+<p><code>handler</code> is the name an element’s <code>on:EVENT</code> attribute carries. A name that
+has no <code>on:NAME</code> export, or is <code>render</code>, is an error (<code>unknown event handler  'x'</code>) returned before anything runs, as is a name that is not an identifier of
+at most 256 bytes (so none with <code>:</code>, a space or a control character), and an
+<code>on:NAME</code> export that is not the trampoline of the function called <code>NAME</code>. A
+payload over <code>MAX_VALUE_BYTES</code> or nested deeper than <code>MAX_VALUE_DEPTH</code> is
+refused up front. <code>execute</code> itself runs no handler. Every budget (fuel,
+deadline, call depth, live bytes) covers the whole run: fuel and the deadline
+are one allowance for the top level, the handler and <code>render</code> together.</p>
+<p>Limits. Nothing persists between runs: a handler’s changes to globals are seen
+by <code>render</code> in that same run and are gone afterwards, as the program is
+started from the top each time. There is no daemon command, no wire change and
+no gateway route for dispatch; only the backend API exists. A handler cannot
+be given a payload by a program, only by the host that calls <code>execute_event</code>.</p>
 <h2 id="offline-compilation"><a class="header" href="#offline-compilation">Offline Compilation</a></h2>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use spine_agent::Compiler;
 
-match Compiler::compile("let x = 1 + 2; x") {
+match Compiler::compile("let x = 1 + 2") {
     Ok(binary) =&gt; {
         println!("Instructions: {}", binary.instructions.len());
         println!("Exports: {:?}", binary.exported_functions.keys());
@@ -961,7 +1500,7 @@ match Compiler::compile("let x = 1 + 2; x") {
 <tbody>
 <tr><td><code>instructions</code></td><td><code>Vec&lt;Instruction&gt;</code></td><td>Compiled bytecode</td></tr>
 <tr><td><code>data</code></td><td><code>Vec&lt;u8&gt;</code></td><td>Static data section</td></tr>
-<tr><td><code>render_start</code></td><td><code>usize</code></td><td>Entry point for rendering</td></tr>
+<tr><td><code>render_start</code></td><td><code>usize</code></td><td>Not read by the backend; it runs the export named <code>render</code></td></tr>
 <tr><td><code>exported_functions</code></td><td><code>BTreeMap&lt;String, usize&gt;</code></td><td>Named function entries</td></tr>
 <tr><td><code>capabilities</code></td><td><code>Vec&lt;String&gt;</code></td><td>Required runtime capabilities</td></tr>
 </tbody>
@@ -989,8 +1528,12 @@ match Compiler::compile("let x = 1 + 2; x") {
     10,  // max results
 ).await?;
 <span class="boring">}</span></code></pre>
-<p>The knowledge base is per session on the daemon. There is no delete command in
-the core set; entries go when the session expires.</p>
+<h3 id="delete"><a class="header" href="#delete">Delete</a></h3>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>let removed = client.delete_knowledge("rust-homepage").await?;
+<span class="boring">}</span></code></pre>
+<p><code>delete_knowledge</code> removes the entries of one key in this connection’s session and returns how many it removed. The knowledge base is per session on the daemon; remaining entries go when the session expires. A session holds at most 1,024 entries of at most 64 KiB each; a store past a limit is refused with <code>knowledge_capacity</code> or <code>knowledge_entry_too_large</code>.</p>
 <h2 id="memory-subsystems-research"><a class="header" href="#memory-subsystems-research">Memory Subsystems (research)</a></h2>
 <p>The following live in <code>research/spine-knowledge</code> and are not reachable through the SDK or the wire.</p>
 <div class="table-wrapper">
@@ -1010,7 +1553,7 @@ the core set; entries go when the session expires.</p>
 <p>In <code>research/spine-knowledge</code>, knowledge entries use Conflict-free Replicated Data Types for eventual consistency across distributed nodes. No coordination protocol needed — concurrent writes automatically merge.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="cli-commands"><a class="header" href="#cli-commands">CLI Commands</a></h1>
-<p>The <code>spine</code> CLI provides project management, interactive connections, and operations. The default server address is <code>127.0.0.1:8080</code>. <code>--verbose</code> is a global flag.</p>
+<p>The <code>spine</code> CLI provides project management, interactive connections, and operations. The default server address is <code>127.0.0.1:8080</code>. <code>--verbose</code> is a global flag. So are <code>--auth-chain</code>, <code>--auth-key</code> and <code>--auth-node-key</code> (or the environment variables <code>SPINE_CHAIN</code>, <code>SPINE_KEY</code>, <code>SPINE_NODE_KEY</code>): with all three, every command that connects to a node is sent as an <code>AUTH_REQUEST</code>, which a node in <code>[authority] mode = "required"</code> needs (see <a href="#spine-authority-action"><code>spine authority</code></a>).</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -1027,6 +1570,7 @@ the core set; entries go when the session expires.</p>
 <tr><td><code>spine benchmark</code></td><td>Performance benchmarks</td></tr>
 <tr><td><code>spine status</code></td><td>Check server health</td></tr>
 <tr><td><code>spine cert</code></td><td>Development certificates</td></tr>
+<tr><td><code>spine authority</code></td><td>Issue, delegate, inspect and revoke grants</td></tr>
 </tbody>
 </table>
 </div>
@@ -1037,7 +1581,7 @@ statistics and search commands they used no longer exist.</p>
 <pre><code class="language-bash">spine init my-agent
 spine init my-agent --name my-agent --tls    # With TLS configuration
 </code></pre>
-<p><code>--examples</code> (on by default) includes example agent code.</p>
+<p><code>--examples</code> (on by default) includes example agent code. With <code>--tls</code> the generated <code>spine.toml</code> enables TLS and mutual TLS and keeps <code>server.host = "127.0.0.1"</code>: it does not bind a remote address. To accept remote clients, change the host yourself (see <code>spine deploy</code>).</p>
 <h2 id="spine-connect-addr"><a class="header" href="#spine-connect-addr"><code>spine connect [addr]</code></a></h2>
 <p>Interactive REPL connected to a SPINE server:</p>
 <pre><code class="language-bash">spine connect 127.0.0.1:8080
@@ -1070,7 +1614,8 @@ subcommand, not a positional argument:</p>
 spine query store my-key '{"a": 1}' -t tag1,tag2
 spine query knowledge "programming languages" -t language -l 10
 spine query html https://example.com
-spine query exec "let x = 42; x"
+spine query delete-knowledge my-key
+spine query exec program.hls
 spine query ping -n 5
 </code></pre>
 <div class="table-wrapper">
@@ -1083,6 +1628,7 @@ spine query ping -n 5
 <tr><td><code>store &lt;key&gt; &lt;json&gt;</code></td><td><code>-t</code> tags (comma-separated), <code>-a</code></td></tr>
 <tr><td><code>knowledge &lt;query&gt;</code></td><td><code>-t</code> tags, <code>-l</code> limit (default 10), <code>-a</code></td></tr>
 <tr><td><code>html &lt;url&gt;</code></td><td><code>-a</code></td></tr>
+<tr><td><code>delete-knowledge &lt;key&gt;</code></td><td><code>-a</code></td></tr>
 <tr><td><code>exec &lt;script or file&gt;</code></td><td><code>-a</code></td></tr>
 <tr><td><code>ping</code></td><td><code>-a</code>, <code>-n</code> count (default 5)</td></tr>
 </tbody>
@@ -1093,6 +1639,14 @@ spine query ping -n 5
 <pre><code class="language-bash">spine deploy
 spine deploy -c custom.toml -p 9000 --host 0.0.0.0
 </code></pre>
+<p><code>--host 0.0.0.0</code> binds every interface. A host that is not loopback is refused
+at startup unless the configuration enables mutual TLS (<code>tls.mutual_tls = true</code>,
+with TLS and a client CA) or sets <code>server.allow_unauthenticated_remote = true</code>,
+which states that the network itself is trusted. Leave <code>--host</code> off, or use
+<code>127.0.0.1</code>, for a node that only this machine reaches. A daemon built with the
+<code>research</code> feature also refuses a non-loopback host unless
+<code>server.allow_unauthenticated_remote = true</code>, because mutual TLS does not
+cover its unauthenticated cluster listener.</p>
 <h2 id="spine-benchmark-addr"><a class="header" href="#spine-benchmark-addr"><code>spine benchmark [addr]</code></a></h2>
 <p>Performance benchmarks:</p>
 <pre><code class="language-bash">spine benchmark 127.0.0.1:8080 -n 100
@@ -1107,9 +1661,78 @@ spine benchmark 127.0.0.1:8080 -c 10 -n 50
 spine cert info certs/ca.crt   # Show a PEM certificate
 </code></pre>
 <h2 id="spine-name---addr-addr-action"><a class="header" href="#spine-name---addr-addr-action"><code>spine name --addr &lt;addr&gt; &lt;action&gt;</code></a></h2>
-<p>Actions: <code>status</code>, <code>create</code>, <code>resolve &lt;name&gt;</code>, <code>providers &lt;capability&gt;</code>,
-<code>publish &lt;record&gt;</code>, <code>renew &lt;record&gt;</code>, <code>upload &lt;record&gt; &lt;resource&gt;</code> and
-<code>fetch &lt;name&gt; --output &lt;file&gt;</code>. Run <code>spine name --help</code> for each action’s options.</p>
+<p>Actions: <code>status</code>, <code>create</code>, <code>revoke &lt;record&gt;</code>, <code>rotate</code>, <code>retire</code>,
+<code>verify &lt;log&gt;</code>, <code>resolve &lt;name&gt;</code>, <code>providers &lt;capability&gt;</code>,
+<code>publish &lt;record&gt;</code>, <code>renew &lt;record&gt;</code>, <code>upload &lt;record&gt; &lt;resource&gt;</code>,
+<code>delete-resource &lt;record&gt; --key &lt;key&gt;</code> and <code>fetch &lt;name&gt; --output &lt;file&gt;</code>. Run <code>spine name --help</code> for each action’s
+options.</p>
+<p>A record’s <code>--ttl</code> is at most 604800 seconds (7 days); <code>create</code> and <code>renew</code>
+refuse more, and every node refuses a record with a longer lifetime or one
+dated more than five minutes ahead of its clock.</p>
+<p><code>create</code> and <code>renew</code> take <code>--admission-bits N</code> (default 0): mine a proof-of-work
+admission stamp of N leading zero bits into the record before it is signed, for
+a node that requires one for capability records
+(<code>namespace.capability_admission_bits</code>). Mining takes about 2^N Argon2id
+evaluations of 19 MiB each and is bounded at 2^(N+4); only a record that
+advertises a capability is stamped, and <code>renew</code> keeps a stamp that is still
+current and strong enough.</p>
+<p><code>revoke &lt;record&gt; --key &lt;key&gt; --output &lt;file&gt;</code> signs a tombstone for the name in
+<code>&lt;record&gt;</code>: a record one sequence number higher, with no endpoints or content and
+a 7-day lifetime, which supersedes every lower-sequence record for the name. Like
+<code>create</code>, it only writes the file; send it with <code>publish &lt;file&gt;</code>. A name with a
+tombstone resolves as revoked, not as missing. The tombstone lapses after at most
+7 days, after which the name is unknown again unless re-published with a higher
+sequence, so keep re-signing it if the name must stay withdrawn.</p>
+<h3 id="changing-a-names-key"><a class="header" href="#changing-a-names-key">Changing a name’s key</a></h3>
+<p>A name is its first key (the inception key) for ever; a succession log says
+which key signs its records now. <code>rotate</code>, <code>retire</code> and <code>verify</code> work offline
+on files, like <code>create</code> and <code>revoke</code>.</p>
+<pre><code class="language-bash"># First rotation: owner.key signs; k1.key becomes current; k2.key is committed
+# to for the next rotation. k1.key and k2.key are created if they do not exist.
+spine name rotate --key owner.key --reveal-key k1.key --next-key k2.key \
+    --output log1.json
+
+# Records of the name are now signed by the current key, with the log.
+spine name create --key k1.key --log log1.json --output record.json \
+    --endpoint 127.0.0.1:8080
+spine name publish record.json --log log1.json
+
+# A later rotation reveals the key committed to before and commits to a new one.
+spine name rotate --log log1.json --key k1.key --reveal-key k2.key \
+    --next-key k3.key --output log2.json
+
+# Check a log, and a record against it.
+spine name verify log2.json --record record.json
+
+# Retire the name for good: no key signs for it afterwards.
+spine name retire --log log2.json --key k2.key --reveal-key k3.key \
+    --output retired.json
+</code></pre>
+<ul>
+<li><code>rotate</code> writes a new log file and never changes the old one. Keep the
+<code>--next-key</code> file: without it the name can be neither rotated again nor
+retired. The key files are written before the log.</li>
+<li><code>--log &lt;file&gt;</code> on <code>create</code>, <code>renew</code> and <code>revoke</code> signs as the log’s current
+key (<code>--key</code> must be that key) for the name of the log; the record carries
+the log position it was signed at. <code>publish --log</code> sends the log with the
+record. Without <code>--log</code> these commands behave as they always did.</li>
+<li><code>retire</code> with no <code>--log</code> retires a name that never rotated, with its own
+key. With a log it needs <code>--reveal-key</code>, the key the last entry committed to.</li>
+<li>A node that holds the log refuses every record signed by an older key, and
+refuses everything for a retired name. A node that has seen two different
+logs for one name treats the name as compromised and refuses all of it.</li>
+<li><code>upload &lt;record&gt; &lt;resource&gt; --log &lt;file&gt;</code> publishes a rotated name’s
+resource: the record is checked against the log and the log is sent with it.
+<code>fetch &lt;name&gt; --output &lt;file&gt; --log &lt;file&gt;</code> does the same for a read. The
+daemon’s answer to a resolve carries no log, so <code>fetch</code> without <code>--log</code>
+refuses a rotated name’s record (“needs its succession log”) instead of
+trusting it; and <code>upload</code> without <code>--log</code> refuses a record that carries a
+succession claim. A name that never rotated needs no <code>--log</code>. The same
+refusal applies to the gateway’s resource routes, which hold no log.</li>
+<li>A node renews a rotated name of its own (<code>renew_owned_records</code>) only when
+its one key is the name’s current key; otherwise it skips the name and logs a
+warning. See <code>docs/spec/02-names.md</code> section 10.11.</li>
+</ul>
 <h2 id="spine-task---addr-addr---peer-id---peer-key-hex-action"><a class="header" href="#spine-task---addr-addr---peer-id---peer-key-hex-action"><code>spine task --addr &lt;addr&gt; --peer &lt;id&gt; --peer-key &lt;hex&gt; &lt;action&gt;</code></a></h2>
 <p>Sends a <code>mesh_call</code> through the daemon to a pinned peer (a 64-hex-character
 Ed25519 key). Actions: <code>capabilities</code>, <code>submit &lt;spec file&gt;</code>, <code>status &lt;id&gt;</code>,
@@ -1117,13 +1740,25 @@ Ed25519 key). Actions: <code>capabilities</code>, <code>submit &lt;spec file&gt;
 <h2 id="spine-mcp"><a class="header" href="#spine-mcp"><code>spine mcp</code></a></h2>
 <p>Serves the core’s read-only tools over MCP stdio, connecting to the daemon with
 <code>--addr</code>, and <code>--tls</code>, <code>--ca</code>, <code>--domain</code>, <code>--client-cert</code>, <code>--client-key</code> for TLS.</p>
+<h2 id="spine-authority-action"><a class="header" href="#spine-authority-action"><code>spine authority &lt;action&gt;</code></a></h2>
+<p>Layer-3 authority tooling, run where the keys are. Actions: <code>keygen --out  &lt;file&gt; [--public-out &lt;file&gt;]</code>, <code>pubkey --signing-key &lt;key&gt;</code>, <code>issue-root  --node-key-file &lt;file&gt; --out &lt;chain&gt;</code> (with grant options such as <code>--to</code>,
+<code>--areas</code>, <code>--actions</code>, <code>--effect</code>, <code>--calls</code>, <code>--ttl-secs</code>), <code>delegate  --chain-file &lt;chain&gt; --signing-key &lt;key&gt; --out &lt;chain&gt;</code>, <code>inspect &lt;chain&gt;</code>,
+<code>revoke --signing-key &lt;key&gt; --chain-file &lt;chain&gt; --out &lt;file&gt;</code> and
+<code>reset-floor --config &lt;spine.toml&gt; --yes-the-node-is-stopped</code>. Run <code>spine  authority --help</code> for every option. The modes of the node and what <code>required</code>
+demands at start are described in
+<a href="#authority">Configuration</a> and in
+<code>docs/NATIVE_OPERATIONS.md</code>.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="rest-api"><a class="header" href="#rest-api">REST API</a></h1>
 <p>The SPINE Gateway exposes a RESTful API with auto-generated OpenAPI documentation.</p>
 <h2 id="starting-the-gateway"><a class="header" href="#starting-the-gateway">Starting the Gateway</a></h2>
 <pre><code class="language-bash">cargo run -p spine-gateway
 </code></pre>
-<p>Swagger UI available at <code>http://localhost:9091/swagger-ui/</code></p>
+<p>The gateway reads the same configuration as the daemon (<code>spine.toml</code>, <code>SPINE_CONFIG_PATH</code>, environment overrides) for the backend <code>server.host</code> and <code>server.port</code>, and listens on <code>server.metrics_port + 1</code> (9091 by default). Swagger UI is at <code>http://localhost:9091/swagger-ui/</code>.</p>
+<p>It refuses to start unless <code>SPINE_GATEWAY_BEARER_TOKEN</code> is set or <code>SPINE_GATEWAY_ALLOW_UNAUTH=1</code> is (a development override); every route then needs the bearer token.</p>
+<h3 id="credentials-for-a-node-in-mode-required"><a class="header" href="#credentials-for-a-node-in-mode-required">Credentials for a node in mode <code>required</code></a></h3>
+<p>By default the gateway attaches no authority credentials, so a node in <code>[authority] mode = "required"</code> refuses everything it sends. The gateway can hold credentials of its own, opt-in (decision P67 of <code>docs/spec/03-authority.md</code>): set all three of <code>SPINE_GATEWAY_AUTH_CHAIN</code> (a chain file), <code>SPINE_GATEWAY_AUTH_KEY</code> (the key file of the chain’s last audience; a path, not the key) and <code>SPINE_GATEWAY_AUTH_NODE_KEY</code> (the node’s public key, as 64 hex characters or a file), or none. With only some set the gateway does not start. With all three set it signs every command it sends to the backend, and refuses a node whose mode is not <code>required</code>. The bearer token is still the only thing that authenticates an HTTP caller, so whoever holds it can do everything the gateway’s chain grants; per-caller authority is not implemented. Issue the chain narrow and short-lived. The gateway reads the chain’s validity window at start (the tightest across its grants): it refuses to start on an expired chain, warns when the chain expires within 24 hours or is not valid yet, and reports the expiry as <code>credentials_expires_at</code> (Unix seconds) in <code>GET /health</code>. After that time the node’s refusals are answered 403 and the gateway has to be restarted with a fresh chain. While credentials are set a session may name only the configured backend address.</p>
+<p><code>POST /api/sessions</code> with a <code>backend_addr</code> other than the configured one is refused unless <code>SPINE_GATEWAY_ALLOW_BACKEND_OVERRIDE=1</code>.</p>
 <h2 id="endpoints"><a class="header" href="#endpoints">Endpoints</a></h2>
 <h3 id="sessions"><a class="header" href="#sessions">Sessions</a></h3>
 <h4 id="post-apisessions--create-session"><a class="header" href="#post-apisessions--create-session"><code>POST /api/sessions</code> — Create session</a></h4>
@@ -1152,14 +1787,14 @@ Ed25519 key). Actions: <code>capabilities</code>, <code>submit &lt;spec file&gt;
 <p>Response: <code>{ "round_trip_ms": 2 }</code></p>
 <h3 id="compute"><a class="header" href="#compute">Compute</a></h3>
 <h4 id="post-apisessionsidexecute--execute-hls"><a class="header" href="#post-apisessionsidexecute--execute-hls"><code>POST /api/sessions/{id}/execute</code> — Execute HLS</a></h4>
-<pre><code class="language-json">{ "script": "let x = 42 * 2; x" }
+<pre><code class="language-json">{ "script": "let x = 42 * 2\nreturn x" }
 </code></pre>
-<p>Response: <code>{ "result": 84 }</code></p>
+<p>Response: <code>{ "result": { ... } }</code>, where the object is the serialised execution result: <code>elements</code>, <code>events</code>, <code>latent_streams</code>, <code>actions</code>, <code>stats</code> and <code>value</code>. <code>value</code> is the program’s top-level <code>return</code> (here <code>84</code>), or <code>null</code>. The HLS grammar is in <a href="#hls-scripting">HLS Scripting</a>.</p>
 <h4 id="post-apiparse--parse-html-stateless"><a class="header" href="#post-apiparse--parse-html-stateless"><code>POST /api/parse</code> — Parse HTML (stateless)</a></h4>
 <pre><code class="language-json">{ "html": "&lt;html&gt;&lt;head&gt;&lt;title&gt;Test&lt;/title&gt;&lt;/head&gt;&lt;body&gt;Hello&lt;/body&gt;&lt;/html&gt;" }
 </code></pre>
 <h4 id="post-apicompile--compile-hls-stateless"><a class="header" href="#post-apicompile--compile-hls-stateless"><code>POST /api/compile</code> — Compile HLS (stateless)</a></h4>
-<pre><code class="language-json">{ "source": "let x = 1 + 2; x" }
+<pre><code class="language-json">{ "source": "let x = 1 + 2\nreturn x" }
 </code></pre>
 <p>Response:</p>
 <pre><code class="language-json">{
@@ -1179,7 +1814,7 @@ Ed25519 key). Actions: <code>capabilities</code>, <code>submit &lt;spec file&gt;
 <tbody>
 <tr><td><code>POST /v1/chat/completions</code></td><td>OpenAI-compatible chat completions, streamed as SSE</td></tr>
 <tr><td><code>GET /v1/agentic/capabilities</code></td><td>Capability discovery</td></tr>
-<tr><td><code>POST /v1/embeddings</code>, <code>GET /v1/agentic/codecs</code></td><td>Embeddings and codec catalog (the codec catalog comes from <code>spine-protocol-research</code>)</td></tr>
+<tr><td><code>POST /v1/embeddings</code>, <code>GET /v1/agentic/codecs</code></td><td>Answer <code>503</code> unless the gateway is built with the <code>research</code> feature (the codecs live in <code>spine-protocol-research</code>)</td></tr>
 <tr><td><code>GET</code>/<code>POST /v1/names/resolve</code></td><td>Resolve one name or a batch</td></tr>
 <tr><td><code>GET /v1/names/providers</code></td><td>Find providers of a capability</td></tr>
 <tr><td><code>POST /v1/names/publish</code></td><td>Publish a signed name record</td></tr>
@@ -1189,19 +1824,31 @@ Ed25519 key). Actions: <code>capabilities</code>, <code>submit &lt;spec file&gt;
 </tbody>
 </table>
 </div>
+<p>A resource upload is refused with <code>400</code> when the record’s <code>ttl_secs</code> exceeds
+604800 (7 days) or its <code>published_at</code> is more than 300 seconds ahead of the
+gateway’s clock; name publication is refused the same way by the origin. A resolve
+answer carries the name’s succession log (<code>log</code>), which a client verifies from the
+name’s key. A retired or revoked name is <code>410</code> and a name with two conflicting
+logs is <code>409</code>, each with the evidence (<code>x-spine-outcome</code>, <code>logs</code>, and for a
+revoked name the tombstone in <code>record</code>); none is reported as invalid or missing.
+A resource download verifies the log the same way, so a rotated name’s resource is
+served; an upload still refuses a rotated name’s record, because it carries no log.</p>
 <p>The gateway reaches a daemon over the native wire (spine-wire v1) through
 <code>spine-agent</code>; the REST side is plain HTTP unless you terminate TLS in front of it.</p>
 <h3 id="operations"><a class="header" href="#operations">Operations</a></h3>
 <h4 id="get-health"><a class="header" href="#get-health"><code>GET /health</code></a></h4>
 <pre><code class="language-json">{ "status": "ok", "uptime_secs": 3600, "active_sessions": 12 }
 </code></pre>
+<p><code>credentials_expires_at</code> is added when the gateway holds authority credentials.</p>
 <h4 id="get-ready"><a class="header" href="#get-ready"><code>GET /ready</code></a></h4>
 <pre><code class="language-json">{ "ready": true, "available_slots": 988 }
 </code></pre>
+<h4 id="get-metrics"><a class="header" href="#get-metrics"><code>GET /metrics</code></a></h4>
+<p>Prometheus text with <code>spine_gateway_uptime_seconds</code>, <code>spine_gateway_active_sessions</code>, <code>spine_gateway_requests_total</code>, <code>spine_gateway_errors_total</code> and <code>spine_gateway_idle_origin_connections</code>.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="kernel-primitives"><a class="header" href="#kernel-primitives">Kernel Primitives</a></h1>
 <p><code>spine-kernel</code> provides ultra-low-level hardware primitives for maximum performance.</p>
-<p><strong>Research.</strong> The crate lives in the separate <code>research/</code> workspace (<code>research/spine-kernel</code>), not the root workspace, and nothing on the native wire uses it. The figures below were measured on earlier builds and have not been re-measured.</p>
+<p><strong>Research.</strong> The crate lives in the separate <code>research/</code> workspace (<code>research/spine-kernel</code>), not the root workspace, and nothing on the native wire uses it. Performance figures that earlier versions of this page quoted were removed: no recorded measurement backs them.</p>
 <h2 id="simd-intrinsics"><a class="header" href="#simd-intrinsics">SIMD Intrinsics</a></h2>
 <p>AVX2 (x86_64) and NEON (aarch64) accelerated operations:</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
@@ -1210,29 +1857,16 @@ Ed25519 key). Actions: <code>capabilities</code>, <code>submit &lt;spec file&gt;
 
 let a = vec![1.0f32; 256];
 let b = vec![2.0f32; 256];
-let dot = dot_product_avx2(&amp;a, &amp;b);  // 57 GiB/s
+let dot = dot_product_avx2(&amp;a, &amp;b);
 <span class="boring">}</span></code></pre>
-<h3 id="performance"><a class="header" href="#performance">Performance</a></h3>
-<div class="table-wrapper">
-<table>
-<thead>
-<tr><th>Operation</th><th>Throughput</th></tr>
-</thead>
-<tbody>
-<tr><td>Dot Product (256)</td><td>57 GiB/s</td></tr>
-<tr><td>MatVec (256×256)</td><td>15.5 Gelem/s</td></tr>
-<tr><td>Softmax (256)</td><td>~10 GiB/s</td></tr>
-</tbody>
-</table>
-</div>
 <h2 id="custom-allocators"><a class="header" href="#custom-allocators">Custom Allocators</a></h2>
-<h3 id="bump-allocator-505-ps-per-allocation"><a class="header" href="#bump-allocator-505-ps-per-allocation">Bump Allocator (505 ps per allocation)</a></h3>
+<h3 id="bump-allocator"><a class="header" href="#bump-allocator">Bump Allocator</a></h3>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use spine_kernel::alloc::BumpAllocator;
 
 let mut bump = BumpAllocator::new(4096);
-let ptr = bump.alloc(64);  // 505 picoseconds
+let ptr = bump.alloc(64);
 bump.reset();               // Free everything at once
 <span class="boring">}</span></code></pre>
 <h3 id="slab-allocator"><a class="header" href="#slab-allocator">Slab Allocator</a></h3>
@@ -1240,7 +1874,7 @@ bump.reset();               // Free everything at once
 <h3 id="arena-allocator"><a class="header" href="#arena-allocator">Arena Allocator</a></h3>
 <p>Region-based allocation with batch deallocation.</p>
 <h2 id="lock-free-atomics"><a class="header" href="#lock-free-atomics">Lock-Free Atomics</a></h2>
-<h3 id="spsc-ring-buffer-136-ns-per-op-700m-opssec"><a class="header" href="#spsc-ring-buffer-136-ns-per-op-700m-opssec">SPSC Ring Buffer (1.36 ns per op, 700M ops/sec)</a></h3>
+<h3 id="spsc-ring-buffer"><a class="header" href="#spsc-ring-buffer">SPSC Ring Buffer</a></h3>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use spine_kernel::ring::SpscRing;
@@ -1249,10 +1883,10 @@ let (mut tx, mut rx) = SpscRing::&lt;u64&gt;::new(1024);
 tx.push(42);
 let val = rx.pop();
 <span class="boring">}</span></code></pre>
-<h3 id="seqlock-44-ns-reads"><a class="header" href="#seqlock-44-ns-reads">SeqLock (4.4 ns reads)</a></h3>
+<h3 id="seqlock"><a class="header" href="#seqlock">SeqLock</a></h3>
 <p>Read-optimized lock for rarely-written data.</p>
 <h2 id="rdtsc-timing"><a class="header" href="#rdtsc-timing">RDTSC Timing</a></h2>
-<p>Sub-nanosecond measurement (2.6× faster than <code>Instant::now()</code>):</p>
+<p>Cycle-counter timing:</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use spine_kernel::timing::rdtsc;
@@ -1269,8 +1903,6 @@ supplies the socket pieces the native wire runs over (WebSocket bridge, QUIC
 stream) and its own <code>FrameCodec</code> (12-byte header, a different format). It is not the
 spine-wire v1 codec: that is <code>spine_protocol::frame</code> (15-byte header). The transport
 crate adds no encryption to the native path; TLS does that.</p>
-<p>Figures below were measured on earlier builds, before the native wire became
-spine-wire v1 (2026-11-21), and have not been re-measured.</p>
 <pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
 </span><span class="boring">fn main() {
 </span>use spine_transport::{TransportPlugin, MetricsPlugin, RateLimiterPlugin};
@@ -1304,7 +1936,6 @@ spine-wire v1 (2026-11-21), and have not been re-measured.</p>
 <h2 id="bbr-congestion-control"><a class="header" href="#bbr-congestion-control">BBR Congestion Control</a></h2>
 <p>Bottleneck Bandwidth and RTT-based congestion control:</p>
 <ul>
-<li>Pacing decision: 335 ps</li>
 <li>Bandwidth estimation without packet loss</li>
 <li>RTT-based delivery rate measurement</li>
 </ul>
@@ -1329,7 +1960,7 @@ let stream = WebSocketClientStream::new(bridge);
 <p><code>spine-stream</code> provides reactive streaming with multiplexing and flow control.</p>
 <p>It is a library with its own message types; it is not the native wire’s streaming.
 spine-wire v1 reserves frame types <code>STREAM_START</code>, <code>STREAM_TOKEN</code>, <code>STREAM_END</code> and
-<code>STREAM_CANCEL</code> (0x20 to 0x23), but no command streams yet: every one of the 19
+<code>STREAM_CANCEL</code> (0x20 to 0x23), but no command streams yet: every one of the 21
 commands is a single <code>REQUEST</code> and a single <code>RESPONSE</code>. Its <code>LatentVector</code> and
 <code>LatentBatch</code> stream items carry embeddings as data and are not an encryption or
 encoding layer.</p>
@@ -1491,8 +2122,9 @@ typed.put("key1", &amp;my_config)?;
 let config: Option&lt;MyConfig&gt; = typed.get("key1")?;
 <span class="boring">}</span></code></pre>
 <h2 id="persistentknowledge"><a class="header" href="#persistentknowledge">PersistentKnowledge</a></h2>
-<p>Adapter integrating <code>StorageBackend</code> with <code>spine-knowledge</code> (research,
-<code>research/spine-knowledge</code>; <code>spine-storage</code> itself is in the root workspace):</p>
+<p>Adapter integrating <code>StorageBackend</code> with <code>spine-knowledge</code>. It is defined in
+<code>research/spine-knowledge</code> (a research crate), not in <code>spine-storage</code>, which is in the
+root workspace and is a dependency of <code>spine-core</code> (its authority ledger uses <code>StorageBackend</code>). Its namespaces:</p>
 <ul>
 <li>Episodes stored in <code>"episodes"</code> namespace</li>
 <li>Concepts in <code>"concepts"</code> namespace</li>
@@ -1519,20 +2151,17 @@ let config: Option&lt;MyConfig&gt; = typed.get("key1")?;
 <h2 id="cache-tiers"><a class="header" href="#cache-tiers">Cache Tiers</a></h2>
 <h3 id="l1--in-memory-lru"><a class="header" href="#l1--in-memory-lru">L1 — In-Memory LRU</a></h3>
 <ul>
-<li><strong>Latency</strong>: ~10 ns</li>
 <li><strong>Capacity</strong>: Configurable max entries and byte size</li>
 <li><strong>TTL</strong>: Per-entry time-to-live</li>
 <li><strong>Eviction</strong>: Least-recently-used</li>
 </ul>
 <h3 id="l2--file-backed"><a class="header" href="#l2--file-backed">L2 — File-Backed</a></h3>
 <ul>
-<li><strong>Latency</strong>: ~1 μs</li>
 <li><strong>Storage</strong>: Memory-mapped files in configurable directory</li>
 <li><strong>Key Hashing</strong>: SHA-256 for filesystem-safe keys</li>
 </ul>
 <h3 id="l3--remote-trait"><a class="header" href="#l3--remote-trait">L3 — Remote (Trait)</a></h3>
 <ul>
-<li><strong>Latency</strong>: ~1 ms</li>
 <li><strong>Interface</strong>: <code>RemoteCache</code> trait for pluggable backends (Redis, Memcached, etc.)</li>
 </ul>
 <h2 id="behavior"><a class="header" href="#behavior">Behavior</a></h2>
@@ -1600,16 +2229,10 @@ spec:
 <li>Morphology abstraction for latent-space transformations</li>
 <li>Decoy message generation</li>
 </ul>
-<p>Verified with TLC model checker (<code>ChameleonProtocol_MC.tla</code> configuration).</p>
-<h2 id="tamarin-prover--key-exchange-research-design"><a class="header" href="#tamarin-prover--key-exchange-research-design">Tamarin Prover — Key Exchange (research design)</a></h2>
-<p><strong>File</strong>: <code>formal/tamarin/SpineKeyExchange.spthy</code></p>
-<p>Models an X3DH + RLWE hybrid key exchange, which is not the deployed mesh handshake (that is ML-KEM-768 with Ed25519 in <code>spine-session</code>). The model has 10 lemmas:</p>
-<ul>
-<li>Session key secrecy</li>
-<li>Perfect forward secrecy (PFS)</li>
-<li>Key compromise impersonation (KCI) resistance</li>
-<li>Three security levels: Standard, Hardened, PostQuantum</li>
-</ul>
+<p>The model-checking configuration is <code>ChameleonProtocol_MC.tla</code>. <code>HANDOFF.md</code> records that the models under <code>formal/</code> are written and that no execution record exists for them as proofs.</p>
+<h2 id="tamarin-prover--mesh-key-exchange-spine-mesh-noise-v20"><a class="header" href="#tamarin-prover--mesh-key-exchange-spine-mesh-noise-v20">Tamarin Prover — Mesh Key Exchange (<code>spine-mesh-noise-v2\0</code>)</a></h2>
+<p><strong>File</strong>: <code>formal/tamarin/SpineKeyExchange.spthy</code> (see <code>formal/tamarin/README.md</code>)</p>
+<p>Updated in Stage 8 (<code>theory SpineNoiseXXHybridV2</code>) to model the deployed 3-message Noise XX-style hybrid X25519 + ML-KEM-768 + Ed25519 handshake (<code>spine-mesh-noise-v2\0</code>) in <code>src/spine-session/src/handshake.rs</code>, including identity hiding, Msg 3 key confirmation, and session key secrecy/forward secrecy lemmas. Note: <code>tamarin-prover</code> has not been executed locally against this updated model; machine-checked proof verification remains part of external cryptographic review (<code>docs/CRYPTO_REVIEW_PACKET.md</code>).</p>
 <h2 id="kani--bounded-model-checking"><a class="header" href="#kani--bounded-model-checking">Kani — Bounded Model Checking</a></h2>
 <p><strong>File</strong>: <code>research/spine-kernel/src/kani_harnesses.rs</code> (research crate)</p>
 <p>15 verification harnesses for unsafe Rust code:</p>
@@ -1801,7 +2424,8 @@ closed. Frames in the handshake are read under the 64 KiB pre-<code>HELLO</code>
 </thead>
 <tbody>
 <tr><td><code>HELLO</code> (client, first)</td><td><code>versions</code> (strictly ascending, not empty), <code>max_frame</code> (1,024 to 16,777,216), <code>extensions</code> (no duplicates), <code>agent</code> (optional, at most 128 bytes)</td></tr>
-<tr><td><code>HELLO_ACK</code> (server)</td><td><code>version</code>, <code>max_frame</code>, <code>max_inflight</code> (at least 1), <code>extensions</code>, <code>agent</code> (optional)</td></tr>
+<tr><td><code>HELLO_ACK</code> (server)</td><td><code>version</code>, <code>max_frame</code>, <code>max_inflight</code> (at least 1), <code>extensions</code>, <code>agent</code> (optional), <code>binding</code> (32 random bytes, new for every connection), <code>authority</code> (<code>off</code>, <code>audit</code> or <code>required</code>), <code>time</code> (the server’s Unix seconds)</td></tr>
+<tr><td><code>IDENTIFY</code> (client, once, right after <code>HELLO_ACK</code>)</td><td><code>key</code> (32 bytes), <code>sig</code> (64 bytes), <code>channel</code> (bytes, empty)</td></tr>
 <tr><td><code>CLOSE</code></td><td><code>code</code>, <code>message</code>, <code>supported</code> (optional, for <code>unsupported_version</code>)</td></tr>
 </tbody>
 </table>
@@ -1814,21 +2438,30 @@ If there is none it sends <code>CLOSE</code> with <code>unsupported_version</cod
 <li><strong>Frame size.</strong> <code>max_frame</code> in the acknowledgement is the smaller of the
 client’s and the server’s limit, and applies to both directions from then on.</li>
 <li><strong>In-flight requests.</strong> <code>max_inflight</code> is the number of requests the client may
-have outstanding. The current daemon offers 1, so a client sends one <code>REQUEST</code>
-at a time; a second concurrent request is answered <code>overloaded</code>.</li>
+have outstanding. The current daemon offers 8: it runs a connection’s requests
+one at a time, in order, and answers a request beyond eight with <code>overloaded</code>.
+The SDK sends one <code>REQUEST</code> at a time.</li>
 <li><strong>Extensions.</strong> <code>extensions</code> in the acknowledgement are the offered extensions
 the server supports, in the order the client offered them; the position is the
 extension index used by <code>EXT</code> frames. The current daemon supports none, and the
 SDK offers none.</li>
 <li><strong>Client check.</strong> The client rejects an acknowledgement that selects a version
 it did not offer, raises <code>max_frame</code> above its own, names an extension it did
-not offer, or carries <code>max_inflight</code> of 0, each as <code>protocol_violation</code>.</li>
+not offer, carries <code>max_inflight</code> of 0, or lacks or mistypes <code>binding</code>,
+<code>authority</code> or <code>time</code>, each as <code>protocol_violation</code>.</li>
+<li><strong>Identity.</strong> A client may send one <code>IDENTIFY</code>: an Ed25519 key and a signature
+over the bytes of its <code>HELLO</code> and of the acknowledgement (so over <code>binding</code>).
+It must come before the first <code>REQUEST</code>, <code>STREAM_CANCEL</code> or <code>EXT</code>; a second one,
+a late one or a bad proof is <code>protocol_violation</code>. The daemon records the key
+and logs it; the identity grants nothing, and has one use: in <code>audit</code> and
+<code>required</code>, an <code>AUTH_REQUEST</code> on an identified connection must be signed by that key. See <code>docs/spec/00-wire.md</code> 6.6 for
+what the proof does not show.</li>
 <li><strong>Timeout.</strong> The daemon closes a connection that has not sent <code>HELLO</code> within
 <code>server.hello_timeout_secs</code> (default 10) with <code>CLOSE(timeout)</code>. The SDK waits
 ten seconds for <code>HELLO_ACK</code>.</li>
 </ul>
 <p>The daemon’s offer is <code>spine_protocol::native::local_config()</code>: version 1, 16 MiB
-<code>max_frame</code>, <code>max_inflight</code> 1, no extensions. The SDK’s <code>HELLO</code> is
+<code>max_frame</code>, <code>max_inflight</code> 8, no extensions. The SDK’s <code>HELLO</code> is
 <code>native::client_hello()</code>: version 1, 16 MiB <code>max_frame</code>, no extensions, and an
 <code>agent</code> string of the form <code>spine-protocol/&lt;version&gt;</code>.</p>
 <h2 id="usage-2"><a class="header" href="#usage-2">Usage</a></h2>
@@ -1851,11 +2484,10 @@ exchange.</p>
 <p>The mesh networking layer provides:</p>
 <ul>
 <li><strong>Ed25519 signing identity</strong>: Cryptographic agent identity with fingerprinting</li>
-<li><strong>Peer-to-peer connections</strong>: Direct TCP, WebSocket and QUIC connections between agents, plaintext or with the encrypted <code>spine-session</code> handshake (ML-KEM-768 and Ed25519, AES-256-GCM frames; custom cryptography without external review)</li>
+<li><strong>Peer-to-peer connections</strong>: Direct TCP, WebSocket and QUIC transports exist in the crate, plaintext or with the encrypted <code>spine-session</code> handshake (ML-KEM-768 and Ed25519, AES-256-GCM frames; the handshake is not independently reviewed). The daemon uses only the TCP transport (<code>spine_mesh::mesh_tcp</code>)</li>
 <li><strong>Name records</strong>: Signed name records and their lookup RPC (<code>spine-name</code>, <code>naming_mesh</code>)</li>
-<li><strong>Multi-hop routing</strong>: Shortest-path message forwarding with TTL</li>
-<li><strong>Gossip protocol</strong>: Peer announcement propagation for network discovery</li>
-<li><strong>Message deduplication</strong>: Ring buffer preventing routing loops</li>
+<li><strong>Routing and gossip helpers</strong>: a route table, TTL and hop fields, and gossip generation and processing on <code>MeshNode</code>; no transport entry point calls them (see the note under Routing)</li>
+<li><strong>Message deduplication</strong>: a ring buffer type for loop suppression</li>
 </ul>
 <h2 id="core-types-3"><a class="header" href="#core-types-3">Core Types</a></h2>
 <div class="table-wrapper">
@@ -1874,15 +2506,22 @@ exchange.</p>
 </table>
 </div>
 <h2 id="routing"><a class="header" href="#routing">Routing</a></h2>
-<p>Messages are routed via shortest-path selection from the routing table. Routes are learned from incoming messages and gossip announcements. Stale routes are pruned periodically.</p>
+<blockquote>
+<p>Only the name-resolution and application payloads are dispatched by any transport. <code>MeshNode</code> still has the routing table, TTL and gossip helpers, but no entry point forwards envelopes or handles gossip, and <code>MeshNode::process_envelope</code> (which verified signatures only for senders already in a trust map and let unknown senders through) was removed.</p>
+</blockquote>
+<p><code>MeshNode</code> holds a routing table (<code>next_hop</code>, <code>prune_stale</code>) that can be filled from gossip announcements, but, per the note above, no transport forwards envelopes through it.</p>
 <pre><code class="language-text">Agent A → MeshNode → [hop] → MeshNode → Agent B
               ↓                   ↑
           Route Table          Route Table
 </code></pre>
 <h2 id="gossip-discovery"><a class="header" href="#gossip-discovery">Gossip Discovery</a></h2>
-<p>Nodes periodically broadcast <code>PeerAnnouncement</code> messages containing their identity, capabilities, and known peers. Announcements propagate through the network with max-hop limits, allowing new nodes to discover the full topology.</p>
+<p><code>MeshNode::generate_gossip</code> builds <code>PeerAnnouncement</code> values and <code>MeshNode::process_gossip</code> consumes them. No transport sends or receives them: the daemon finds peers through the name protocol (seeds, <code>namespace.seed_keys</code>, referrals), not through this gossip.</p>
+<h2 id="identity-pinning-and-quic"><a class="header" href="#identity-pinning-and-quic">Identity Pinning and QUIC</a></h2>
+<p>Updated 2026-11-21. A node id is the peer’s Ed25519 public key, so a hello, ack or referral that names a peer also names the key a dial to it must prove. Transports that run the mesh handshake record it (<code>NameTransport::learn_peer</code>; the first claim stands) and pass it as the expected peer, and a responder that proves another key fails the dial with <code>NameMeshError::PinMismatch</code>, which is logged and counted. A bare seed address is accepted on first contact, its key recorded and required on every later dial in this process; <code>namespace.seed_keys</code> in the configuration supplies a seed’s key from the first dial. Pins are kept in memory only. See the trust model in the <code>spine-mesh</code> README for the full table.</p>
+<p>Over QUIC, TLS 1.3 encrypts and authenticates the endpoint (certificates given to <code>trust_certificate</code>), and the mesh handshake on the first stream says which key is on the connection. That key is kept for the life of the connection and used for every later stream, so <code>Application</code> RPC works over an authenticated QUIC transport and a connection that fails the handshake is closed. The mesh session keys are not used to seal QUIC streams. The handshake is not bound to the TLS channel; the mitigations are trusting only given certificates and pinning the expected key.</p>
 <h2 id="signature-verification"><a class="header" href="#signature-verification">Signature Verification</a></h2>
-<p>Every <code>MeshEnvelope</code> is signed by the sender using Ed25519. Recipients verify the signature against the sender’s public key from the trusted key store, rejecting messages from unknown or banned peers. The signature covers the id, sender, target, timestamp and payload; <code>ttl</code> and <code>hops</code> are rewritten by forwarders and are not signed, so treat them as advisory.</p>
+<p>Updated 2026-11-21: an <code>AgentId</code> is derived from the sender’s key, <code>AgentId::from_public_key</code> = first 16 bytes of SHA-256(<code>"spine-agent-id-v1\0"</code> || public key), and <code>SigningIdentity::new</code> and <code>from_seed</code> set it. A hello, ack or <code>Application</code> envelope whose <code>from</code> is not derived from the key it carries or is signed by is dropped and counted, referrals pairing an id with a key it does not derive are not learned, and the transports’ pin tables hold only derived pairs. The id is a 128-bit routing label (2^64 collision bound); authentication is the signature and the session key. <code>SigningIdentity::from_agent_id</code> builds a non-self-certifying identity for tests, which these handlers refuse.</p>
+<p>Every <code>MeshEnvelope</code> is signed by the sender using Ed25519. A receiver does not take <code>from</code> at its word: handlers whose decision depends on who sent an envelope verify the signature against a key this node recorded for that agent id (and, on an authenticated connection, against the connection’s own key) and drop what does not verify. The variants are listed with what each handler requires in the trust model section of the <code>spine-mesh</code> README. The signature (v3) covers the domain string <code>spine-mesh-envelope-v3</code> and the deterministic CBOR (<code>spine-cbor</code>) of the array <code>[id, from, to, timestamp_secs, timestamp_nanos, payload]</code>, so the signed bytes depend on the values and not on JSON text formatting; an envelope signed under an earlier version does not verify; <code>ttl</code> and <code>hops</code> are rewritten by forwarders and are not signed, so treat them as advisory.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="observability--debugging"><a class="header" href="#observability--debugging">Observability &amp; Debugging</a></h1>
 <p>SPINE provides observability tools for monitoring, debugging, and analyzing agent behavior.</p>
@@ -1928,7 +2567,7 @@ exchange.</p>
 </table>
 </div>
 <h2 id="grafana-dashboard"><a class="header" href="#grafana-dashboard">Grafana Dashboard</a></h2>
-<p>A pre-built Grafana dashboard (<code>deploy/grafana/spine-dashboard.json</code>) with 12 panels covers all SPINE metrics. Prometheus scrape config is at <code>deploy/prometheus/prometheus.yml</code>.</p>
+<p>A Grafana dashboard (<code>deploy/grafana/spine-dashboard.json</code>) has 6 panels under three rows (Overview, Command Latency, Errors): active sessions (<code>spine_sessions_active</code>), commands processed (<code>spine_commands_total</code>), active connections (<code>spine_native_connections_active</code>), command latency percentiles and command rate (<code>spine_command_latency_seconds</code>, <code>spine_commands_total</code>), and the gateway error rate (<code>spine_gateway_errors_total</code>, from the gateway’s <code>/metrics</code>). Every series it queries is one the daemon or the gateway renders; the families the daemon’s <code>/metrics</code> exports are listed in <code>docs/NATIVE_OPERATIONS.md</code>, “Metrics and readiness reference”. An earlier version also had throughput, RTT, frame-rate and congestion-control panels over <code>spine_transport_*</code> series, which the <code>spine-transport</code> crate defines but neither the daemon nor the gateway exports, so those panels were removed. The daemon’s metrics port binds loopback unless <code>server.metrics_host</code> is set, so a Prometheus on another host needs that setting (see the Prometheus config). Prometheus scrape config is at <code>deploy/prometheus/prometheus.yml</code> (daemon on port 9090, gateway on 9091).</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="development-setup"><a class="header" href="#development-setup">Development Setup</a></h1>
 <h2 id="prerequisites-1"><a class="header" href="#prerequisites-1">Prerequisites</a></h2>
@@ -1988,6 +2627,7 @@ cd docs &amp;&amp; mdbook serve
 # Rust API docs
 cargo doc --workspace --no-deps --open
 </code></pre>
+<p>CI’s <code>docs</code> job runs <code>cargo doc --workspace --no-deps</code> only; no CI job builds this mdBook, and <code>docs/book/</code> holds a previously built copy that is not regenerated by editing <code>docs/src/</code>.</p>
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="testing"><a class="header" href="#testing">Testing</a></h1>
 <p>Counts of tests and suites change often and are not recorded here. Earlier

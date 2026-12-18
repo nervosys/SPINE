@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "../searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-b76612a0.js"></script>
@@ -181,7 +181,7 @@
                 <div id="mdbook-content" class="content">
                     <main>
                         <h1 id="cli-commands"><a class="header" href="#cli-commands">CLI Commands</a></h1>
-<p>The <code>spine</code> CLI provides project management, interactive connections, and operations. The default server address is <code>127.0.0.1:8080</code>. <code>--verbose</code> is a global flag.</p>
+<p>The <code>spine</code> CLI provides project management, interactive connections, and operations. The default server address is <code>127.0.0.1:8080</code>. <code>--verbose</code> is a global flag. So are <code>--auth-chain</code>, <code>--auth-key</code> and <code>--auth-node-key</code> (or the environment variables <code>SPINE_CHAIN</code>, <code>SPINE_KEY</code>, <code>SPINE_NODE_KEY</code>): with all three, every command that connects to a node is sent as an <code>AUTH_REQUEST</code>, which a node in <code>[authority] mode = "required"</code> needs (see <a href="#spine-authority-action"><code>spine authority</code></a>).</p>
 <div class="table-wrapper">
 <table>
 <thead>
@@ -198,6 +198,7 @@
 <tr><td><code>spine benchmark</code></td><td>Performance benchmarks</td></tr>
 <tr><td><code>spine status</code></td><td>Check server health</td></tr>
 <tr><td><code>spine cert</code></td><td>Development certificates</td></tr>
+<tr><td><code>spine authority</code></td><td>Issue, delegate, inspect and revoke grants</td></tr>
 </tbody>
 </table>
 </div>
@@ -208,7 +209,7 @@ statistics and search commands they used no longer exist.</p>
 <pre><code class="language-bash">spine init my-agent
 spine init my-agent --name my-agent --tls    # With TLS configuration
 </code></pre>
-<p><code>--examples</code> (on by default) includes example agent code.</p>
+<p><code>--examples</code> (on by default) includes example agent code. With <code>--tls</code> the generated <code>spine.toml</code> enables TLS and mutual TLS and keeps <code>server.host = "127.0.0.1"</code>: it does not bind a remote address. To accept remote clients, change the host yourself (see <code>spine deploy</code>).</p>
 <h2 id="spine-connect-addr"><a class="header" href="#spine-connect-addr"><code>spine connect [addr]</code></a></h2>
 <p>Interactive REPL connected to a SPINE server:</p>
 <pre><code class="language-bash">spine connect 127.0.0.1:8080
@@ -241,7 +242,8 @@ subcommand, not a positional argument:</p>
 spine query store my-key '{"a": 1}' -t tag1,tag2
 spine query knowledge "programming languages" -t language -l 10
 spine query html https://example.com
-spine query exec "let x = 42; x"
+spine query delete-knowledge my-key
+spine query exec program.hls
 spine query ping -n 5
 </code></pre>
 <div class="table-wrapper">
@@ -254,6 +256,7 @@ spine query ping -n 5
 <tr><td><code>store &lt;key&gt; &lt;json&gt;</code></td><td><code>-t</code> tags (comma-separated), <code>-a</code></td></tr>
 <tr><td><code>knowledge &lt;query&gt;</code></td><td><code>-t</code> tags, <code>-l</code> limit (default 10), <code>-a</code></td></tr>
 <tr><td><code>html &lt;url&gt;</code></td><td><code>-a</code></td></tr>
+<tr><td><code>delete-knowledge &lt;key&gt;</code></td><td><code>-a</code></td></tr>
 <tr><td><code>exec &lt;script or file&gt;</code></td><td><code>-a</code></td></tr>
 <tr><td><code>ping</code></td><td><code>-a</code>, <code>-n</code> count (default 5)</td></tr>
 </tbody>
@@ -264,6 +267,14 @@ spine query ping -n 5
 <pre><code class="language-bash">spine deploy
 spine deploy -c custom.toml -p 9000 --host 0.0.0.0
 </code></pre>
+<p><code>--host 0.0.0.0</code> binds every interface. A host that is not loopback is refused
+at startup unless the configuration enables mutual TLS (<code>tls.mutual_tls = true</code>,
+with TLS and a client CA) or sets <code>server.allow_unauthenticated_remote = true</code>,
+which states that the network itself is trusted. Leave <code>--host</code> off, or use
+<code>127.0.0.1</code>, for a node that only this machine reaches. A daemon built with the
+<code>research</code> feature also refuses a non-loopback host unless
+<code>server.allow_unauthenticated_remote = true</code>, because mutual TLS does not
+cover its unauthenticated cluster listener.</p>
 <h2 id="spine-benchmark-addr"><a class="header" href="#spine-benchmark-addr"><code>spine benchmark [addr]</code></a></h2>
 <p>Performance benchmarks:</p>
 <pre><code class="language-bash">spine benchmark 127.0.0.1:8080 -n 100
@@ -278,9 +289,78 @@ spine benchmark 127.0.0.1:8080 -c 10 -n 50
 spine cert info certs/ca.crt   # Show a PEM certificate
 </code></pre>
 <h2 id="spine-name---addr-addr-action"><a class="header" href="#spine-name---addr-addr-action"><code>spine name --addr &lt;addr&gt; &lt;action&gt;</code></a></h2>
-<p>Actions: <code>status</code>, <code>create</code>, <code>resolve &lt;name&gt;</code>, <code>providers &lt;capability&gt;</code>,
-<code>publish &lt;record&gt;</code>, <code>renew &lt;record&gt;</code>, <code>upload &lt;record&gt; &lt;resource&gt;</code> and
-<code>fetch &lt;name&gt; --output &lt;file&gt;</code>. Run <code>spine name --help</code> for each action’s options.</p>
+<p>Actions: <code>status</code>, <code>create</code>, <code>revoke &lt;record&gt;</code>, <code>rotate</code>, <code>retire</code>,
+<code>verify &lt;log&gt;</code>, <code>resolve &lt;name&gt;</code>, <code>providers &lt;capability&gt;</code>,
+<code>publish &lt;record&gt;</code>, <code>renew &lt;record&gt;</code>, <code>upload &lt;record&gt; &lt;resource&gt;</code>,
+<code>delete-resource &lt;record&gt; --key &lt;key&gt;</code> and <code>fetch &lt;name&gt; --output &lt;file&gt;</code>. Run <code>spine name --help</code> for each action’s
+options.</p>
+<p>A record’s <code>--ttl</code> is at most 604800 seconds (7 days); <code>create</code> and <code>renew</code>
+refuse more, and every node refuses a record with a longer lifetime or one
+dated more than five minutes ahead of its clock.</p>
+<p><code>create</code> and <code>renew</code> take <code>--admission-bits N</code> (default 0): mine a proof-of-work
+admission stamp of N leading zero bits into the record before it is signed, for
+a node that requires one for capability records
+(<code>namespace.capability_admission_bits</code>). Mining takes about 2^N Argon2id
+evaluations of 19 MiB each and is bounded at 2^(N+4); only a record that
+advertises a capability is stamped, and <code>renew</code> keeps a stamp that is still
+current and strong enough.</p>
+<p><code>revoke &lt;record&gt; --key &lt;key&gt; --output &lt;file&gt;</code> signs a tombstone for the name in
+<code>&lt;record&gt;</code>: a record one sequence number higher, with no endpoints or content and
+a 7-day lifetime, which supersedes every lower-sequence record for the name. Like
+<code>create</code>, it only writes the file; send it with <code>publish &lt;file&gt;</code>. A name with a
+tombstone resolves as revoked, not as missing. The tombstone lapses after at most
+7 days, after which the name is unknown again unless re-published with a higher
+sequence, so keep re-signing it if the name must stay withdrawn.</p>
+<h3 id="changing-a-names-key"><a class="header" href="#changing-a-names-key">Changing a name’s key</a></h3>
+<p>A name is its first key (the inception key) for ever; a succession log says
+which key signs its records now. <code>rotate</code>, <code>retire</code> and <code>verify</code> work offline
+on files, like <code>create</code> and <code>revoke</code>.</p>
+<pre><code class="language-bash"># First rotation: owner.key signs; k1.key becomes current; k2.key is committed
+# to for the next rotation. k1.key and k2.key are created if they do not exist.
+spine name rotate --key owner.key --reveal-key k1.key --next-key k2.key \
+    --output log1.json
+
+# Records of the name are now signed by the current key, with the log.
+spine name create --key k1.key --log log1.json --output record.json \
+    --endpoint 127.0.0.1:8080
+spine name publish record.json --log log1.json
+
+# A later rotation reveals the key committed to before and commits to a new one.
+spine name rotate --log log1.json --key k1.key --reveal-key k2.key \
+    --next-key k3.key --output log2.json
+
+# Check a log, and a record against it.
+spine name verify log2.json --record record.json
+
+# Retire the name for good: no key signs for it afterwards.
+spine name retire --log log2.json --key k2.key --reveal-key k3.key \
+    --output retired.json
+</code></pre>
+<ul>
+<li><code>rotate</code> writes a new log file and never changes the old one. Keep the
+<code>--next-key</code> file: without it the name can be neither rotated again nor
+retired. The key files are written before the log.</li>
+<li><code>--log &lt;file&gt;</code> on <code>create</code>, <code>renew</code> and <code>revoke</code> signs as the log’s current
+key (<code>--key</code> must be that key) for the name of the log; the record carries
+the log position it was signed at. <code>publish --log</code> sends the log with the
+record. Without <code>--log</code> these commands behave as they always did.</li>
+<li><code>retire</code> with no <code>--log</code> retires a name that never rotated, with its own
+key. With a log it needs <code>--reveal-key</code>, the key the last entry committed to.</li>
+<li>A node that holds the log refuses every record signed by an older key, and
+refuses everything for a retired name. A node that has seen two different
+logs for one name treats the name as compromised and refuses all of it.</li>
+<li><code>upload &lt;record&gt; &lt;resource&gt; --log &lt;file&gt;</code> publishes a rotated name’s
+resource: the record is checked against the log and the log is sent with it.
+<code>fetch &lt;name&gt; --output &lt;file&gt; --log &lt;file&gt;</code> does the same for a read. The
+daemon’s answer to a resolve carries no log, so <code>fetch</code> without <code>--log</code>
+refuses a rotated name’s record (“needs its succession log”) instead of
+trusting it; and <code>upload</code> without <code>--log</code> refuses a record that carries a
+succession claim. A name that never rotated needs no <code>--log</code>. The same
+refusal applies to the gateway’s resource routes, which hold no log.</li>
+<li>A node renews a rotated name of its own (<code>renew_owned_records</code>) only when
+its one key is the name’s current key; otherwise it skips the name and logs a
+warning. See <code>docs/spec/02-names.md</code> section 10.11.</li>
+</ul>
 <h2 id="spine-task---addr-addr---peer-id---peer-key-hex-action"><a class="header" href="#spine-task---addr-addr---peer-id---peer-key-hex-action"><code>spine task --addr &lt;addr&gt; --peer &lt;id&gt; --peer-key &lt;hex&gt; &lt;action&gt;</code></a></h2>
 <p>Sends a <code>mesh_call</code> through the daemon to a pinned peer (a 64-hex-character
 Ed25519 key). Actions: <code>capabilities</code>, <code>submit &lt;spec file&gt;</code>, <code>status &lt;id&gt;</code>,
@@ -288,6 +368,14 @@ Ed25519 key). Actions: <code>capabilities</code>, <code>submit &lt;spec file&gt;
 <h2 id="spine-mcp"><a class="header" href="#spine-mcp"><code>spine mcp</code></a></h2>
 <p>Serves the core’s read-only tools over MCP stdio, connecting to the daemon with
 <code>--addr</code>, and <code>--tls</code>, <code>--ca</code>, <code>--domain</code>, <code>--client-cert</code>, <code>--client-key</code> for TLS.</p>
+<h2 id="spine-authority-action"><a class="header" href="#spine-authority-action"><code>spine authority &lt;action&gt;</code></a></h2>
+<p>Layer-3 authority tooling, run where the keys are. Actions: <code>keygen --out  &lt;file&gt; [--public-out &lt;file&gt;]</code>, <code>pubkey --signing-key &lt;key&gt;</code>, <code>issue-root  --node-key-file &lt;file&gt; --out &lt;chain&gt;</code> (with grant options such as <code>--to</code>,
+<code>--areas</code>, <code>--actions</code>, <code>--effect</code>, <code>--calls</code>, <code>--ttl-secs</code>), <code>delegate  --chain-file &lt;chain&gt; --signing-key &lt;key&gt; --out &lt;chain&gt;</code>, <code>inspect &lt;chain&gt;</code>,
+<code>revoke --signing-key &lt;key&gt; --chain-file &lt;chain&gt; --out &lt;file&gt;</code> and
+<code>reset-floor --config &lt;spine.toml&gt; --yes-the-node-is-stopped</code>. Run <code>spine  authority --help</code> for every option. The modes of the node and what <code>required</code>
+demands at start are described in
+<a href="../getting-started/configuration.html#authority">Configuration</a> and in
+<code>docs/NATIVE_OPERATIONS.md</code>.</p>
 
                     </main>
 

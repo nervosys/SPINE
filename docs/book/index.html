@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-b76612a0.js"></script>
@@ -186,7 +186,7 @@
 <p>SPINE provides an agentic web stack:</p>
 <ul>
 <li><strong>Headless semantic browsing</strong> — Navigate web pages and extract structured Unified Representations instead of raw HTML</li>
-<li><strong>Native wire</strong> — spine-wire v1: length-prefixed binary frames, deterministic CBOR bodies, a <code>HELLO</code>/<code>HELLO_ACK</code> handshake and a closed set of 19 commands (see <a href="./architecture/protocol.html">Protocol</a>)</li>
+<li><strong>Native wire</strong> — spine-wire v1: length-prefixed binary frames, deterministic CBOR bodies, a <code>HELLO</code>/<code>HELLO_ACK</code> handshake and a closed set of 21 commands (see <a href="./architecture/protocol.html">Protocol</a>)</li>
 <li><strong>Confidentiality</strong> — On the native client wire, confidentiality and authentication come from TLS (optionally mutual TLS) and nothing else. The mesh path between nodes is a different protocol with its own ML-KEM-768 and Ed25519 handshake (<code>spine-session</code>)</li>
 <li><strong>Naming and mesh</strong> — <code>spine://</code> self-certifying names, signed name records, and an Ed25519-signed agent mesh</li>
 <li><strong>HLS scripting</strong> — Domain-specific language compiled to WebAssembly for server-side execution</li>

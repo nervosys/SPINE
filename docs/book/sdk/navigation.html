@@ -35,7 +35,7 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-ed85ce67.js";
+            window.path_to_searchindex_js = "../searchindex-917e9447.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../toc-b76612a0.js"></script>
@@ -240,6 +240,61 @@ for element in &amp;ur.elements {
 <p>Both <code>get_ur</code> and <code>get_raw_html</code> need a loaded page. Without a prior
 <code>navigate</code> the daemon answers <code>no_page_loaded</code>; see
 <a href="./connecting.html#errors">Connecting</a> for how to read the code.</p>
+<h2 id="labelled-content"><a class="header" href="#labelled-content">Labelled content</a></h2>
+<p>Content from the network is data, not instructions. Each of these methods has
+a <code>_labelled</code> form that returns the content with a label saying where it came
+from and what this client checked. The plain methods are unchanged.</p>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>// A page: unsigned third-party content from the URL passed to `navigate`.
+client.navigate("https://example.com/").await?;
+let page = client.get_raw_html_labelled().await?;
+println!("{}", page.provenance());
+// UNSIGNED third-party content from https://example.com/, 1,234 bytes, ~309 tokens
+
+// Its parsed form: derived from the page, by spine.html/parse.
+let ur = client.get_ur_labelled().await?;
+
+// A named resource: signed, and verified by this client against the record.
+let doc = client.fetch_resource_labelled("spine://did:.../doc").await?;
+assert!(doc.provenance().is_signed());
+
+// For a model: the content in a data fence, label on the opening line.
+if let Ok(text) = doc.into_text() {
+    prompt.push_str(&amp;text.fenced());
+}
+<span class="boring">}</span></code></pre>
+<p><code>get_raw_html_labelled</code> and <code>get_ur_labelled</code> need the URL, which the client
+records from its own successful <code>navigate</code>; on a connection that has not
+navigated they return an error. The label is computed by the client and is not
+carried on the wire or signed in its own right, so it is not evidence for a
+third party. <code>approx_tokens</code> is <code>ceil(bytes / 4)</code> for text and independent of
+any model’s tokenizer: use it to size things, never for billing or limits. The
+fence is a convention that marks data; it does not stop a model following
+instructions written inside it. See <code>docs/spec/04-objects.md</code>, “Content
+provenance label (client-computed)”.</p>
+<h2 id="fetch-at-a-budget"><a class="header" href="#fetch-at-a-budget">Fetch at a budget</a></h2>
+<pre class="playground"><code class="language-rust"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>use spine_agent::{FetchBudget, ResourceError};
+
+let budget = FetchBudget { max_bytes: Some(64 * 1024), max_tokens: Some(8_000) };
+match client.fetch_resource_within("spine://did:.../doc", budget).await {
+    Ok(doc) =&gt; { /* the whole verified object, with its label */ }
+    Err(e) =&gt; match e.downcast_ref::&lt;ResourceError&gt;() {
+        Some(ResourceError::OverBudget { bytes, budget_bytes, .. }) =&gt; { /* too big */ }
+        _ =&gt; { /* any other failure */ }
+    },
+}
+<span class="boring">}</span></code></pre>
+<p><code>read_resource_within</code> and the <code>_with</code> and <code>_with_log</code> forms take the same
+budget. <code>max_tokens</code> applies to text only (<code>ceil(bytes / 4)</code>, so it is a byte
+bound of four times the tokens) and is ignored for other content. A budgeted
+fetch never truncates: it returns the whole verified object, labelled, or an
+error, because a prefix cannot be verified against the resource id. The signed
+record declares no size, so the bound is checked against the total the origin
+claims in its first chunk, and again against the bytes received. See
+<code>docs/spec/04-objects.md</code>, “Fetch at a budget”.</p>
 
                     </main>
 
