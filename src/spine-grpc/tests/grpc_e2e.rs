@@ -259,3 +259,157 @@ async fn grpc_stream_chat_propagates_errors_and_honours_client_cancellation() {
         "expected cancelled stream producer to stop early, emitted {total_emitted}/50"
     );
 }
+
+#[tokio::test]
+async fn grpc_openai_http_model_streams_sse_enforces_bounds_and_cancels_upstream() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let cancel_tx = Arc::new(tokio::sync::Mutex::new(Some(cancel_tx)));
+
+    let cancel_tx_srv = Arc::clone(&cancel_tx);
+    let http_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let cancel_tx_conn = Arc::clone(&cancel_tx_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("\"HTTP_ERR\"") {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nupstream502",
+                        )
+                        .await;
+                } else if req.contains("\"OVERSIZED\"") {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let chunk = vec![b'a'; 65536];
+                    for _ in 0..20 {
+                        if socket.write_all(&chunk).await.is_err() {
+                            break;
+                        }
+                    }
+                } else if req.contains("\"CANCEL_ME\"") {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let first = b"data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n";
+                    let _ = socket.write_all(first).await;
+                    let pad = format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n",
+                        "z".repeat(4096)
+                    );
+                    for _ in 0..500 {
+                        if socket.write_all(pad.as_bytes()).await.is_err() {
+                            if let Some(tx) = cancel_tx_conn.lock().await.take() {
+                                let _ = tx.send(());
+                            }
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                } else {
+                    let body = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\" world\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let model = Arc::new(
+        spine_grpc::OpenAiChatModel::new(format!("http://{http_addr}/v1"))
+            .with_api_key("local-test-key"),
+    );
+    let grpc_addr = serve_agent(agent().with_model(model)).await;
+    let mut client = AgentServiceClient::connect(format!("http://{grpc_addr}"))
+        .await
+        .unwrap();
+
+    // 1. Happy path SSE -> gRPC StreamChat.
+    let mut stream = client
+        .stream_chat(StreamChatRequest {
+            model: "local-openai".into(),
+            prompt: "OK".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut out = String::new();
+    let mut done = false;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.unwrap();
+        if chunk.done {
+            done = true;
+            assert_eq!(chunk.finish_reason, "stop");
+        } else {
+            out.push_str(&chunk.text);
+        }
+    }
+    assert_eq!(out, "hello world");
+    assert!(done);
+
+    // 2. HTTP 502 surfaces as tonic::Code::Internal.
+    let mut err_stream = client
+        .stream_chat(StreamChatRequest {
+            model: "local-openai".into(),
+            prompt: "HTTP_ERR".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let status = err_stream.next().await.unwrap().unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Internal);
+    assert!(status.message().contains("502"));
+
+    // 3. Oversized unterminated SSE line is refused by the bounded decoder.
+    let mut big_stream = client
+        .stream_chat(StreamChatRequest {
+            model: "local-openai".into(),
+            prompt: "OVERSIZED".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let big_status = big_stream.next().await.unwrap().unwrap_err();
+    assert_eq!(big_status.code(), tonic::Code::Internal);
+    assert!(big_status.message().contains("buffer bound"));
+
+    // 4. Dropping the gRPC stream closes the upstream HTTP SSE socket.
+    let mut cancel_stream = client
+        .stream_chat(StreamChatRequest {
+            model: "local-openai".into(),
+            prompt: "CANCEL_ME".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let first = cancel_stream.next().await.unwrap().unwrap();
+    assert_eq!(first.text, "first");
+    drop(cancel_stream);
+    tokio::time::timeout(std::time::Duration::from_secs(5), cancel_rx)
+        .await
+        .expect("upstream HTTP stream must close after gRPC cancel")
+        .unwrap();
+
+    http_server.abort();
+}

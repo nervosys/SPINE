@@ -179,13 +179,20 @@ struct SseFunctionCall {
     arguments: Option<String>,
 }
 
+/// Maximum buffered bytes for a single incomplete SSE line before refusing
+/// the stream (1 MiB). Prevents an upstream that omits newlines from growing
+/// the decoder buffer without bound.
+pub const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+
 /// Incremental decoder for OpenAI-style `text/event-stream` chat output.
 ///
-/// Feed it raw byte chunks (which may split lines anywhere) with [`push`]; it
-/// buffers partial lines and returns the [`ChatDelta`]s completed so far,
+/// Feed it raw byte chunks (which may split lines anywhere) with [`push`] or
+/// the bounded [`try_push`]; it buffers partial lines up to
+/// [`MAX_SSE_LINE_BYTES`] and returns the [`ChatDelta`]s completed so far,
 /// including a terminal delta when it sees `data: [DONE]`.
 ///
 /// [`push`]: SseDecoder::push
+/// [`try_push`]: SseDecoder::try_push
 #[derive(Default)]
 pub struct SseDecoder {
     buf: String,
@@ -198,11 +205,24 @@ impl SseDecoder {
         Self::default()
     }
 
-    /// Feed a chunk of bytes; return any newly-completed deltas.
-    pub fn push(&mut self, chunk: &str) -> Vec<ChatDelta> {
+    /// Feed a chunk of bytes; return any newly-completed deltas, failing if an
+    /// incomplete line exceeds [`MAX_SSE_LINE_BYTES`].
+    pub fn try_push(&mut self, chunk: &str) -> Result<Vec<ChatDelta>, ChatError> {
+        if self.buf.len().saturating_add(chunk.len()) > MAX_SSE_LINE_BYTES && !chunk.contains('\n')
+        {
+            return Err(ChatError::Transport(format!(
+                "SSE line exceeds {MAX_SSE_LINE_BYTES}-byte buffer bound"
+            )));
+        }
         self.buf.push_str(chunk);
         let mut out = Vec::new();
         while let Some(nl) = self.buf.find('\n') {
+            if nl > MAX_SSE_LINE_BYTES {
+                self.buf.clear();
+                return Err(ChatError::Transport(format!(
+                    "SSE line exceeds {MAX_SSE_LINE_BYTES}-byte buffer bound"
+                )));
+            }
             let line: String = self.buf.drain(..=nl).collect();
             let line = line.trim_end();
             let Some(data) = line.strip_prefix("data:") else {
@@ -252,7 +272,18 @@ impl SseDecoder {
                 }
             }
         }
-        out
+        if self.buf.len() > MAX_SSE_LINE_BYTES {
+            self.buf.clear();
+            return Err(ChatError::Transport(format!(
+                "SSE line exceeds {MAX_SSE_LINE_BYTES}-byte buffer bound"
+            )));
+        }
+        Ok(out)
+    }
+
+    /// Feed a chunk of bytes; return any newly-completed deltas.
+    pub fn push(&mut self, chunk: &str) -> Vec<ChatDelta> {
+        self.try_push(chunk).unwrap_or_default()
     }
 }
 
@@ -271,7 +302,7 @@ where
         while let Some(chunk) = bytes.next().await {
             let chunk = chunk?;
             let text = String::from_utf8_lossy(&chunk);
-            for delta in dec.push(&text) {
+            for delta in dec.try_push(&text)? {
                 if delta.done { emitted_done = true; }
                 yield Ok(delta);
             }
@@ -311,14 +342,107 @@ impl std::fmt::Debug for OpenAiChatModel {
     }
 }
 
+fn hardened_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn completions_endpoint(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        trimmed.to_string()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/chat/completions")
+    } else {
+        format!("{trimmed}/v1/chat/completions")
+    }
+}
+
+fn is_loopback_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    match url.host_str() {
+        Some("localhost") => true,
+        Some(host) => host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
+}
+
 impl OpenAiChatModel {
-    /// Build a model pointed at `base_url` (no trailing slash needed).
+    /// Build a model pointed at `base_url` (accepts `https://host`,
+    /// `https://host/v1`, or a full `/v1/chat/completions` endpoint).
+    /// Applies the same HTTP safety policy as `spine-gateway` (10 s connect
+    /// timeout, 300 s request timeout, redirects disabled).
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: hardened_http_client(),
             base_url: base_url.into(),
             api_key: None,
         }
+    }
+
+    /// Construct a [`ChatModel`] from the shared SPINE/IronGate environment
+    /// contract (`SPINE_MODEL_URL`, `SPINE_MODEL_TOKEN`, `IRONGATE_URL`,
+    /// `IRONGATE_TOKEN`, `SPINE_REQUIRE_GATEWAY`, `SPINE_GATEWAY_DEMO`),
+    /// matching `spine-gateway`'s routing and credential-separation rules.
+    pub fn from_env() -> Result<std::sync::Arc<dyn ChatModel>, ChatError> {
+        Self::from_vars(|k| std::env::var(k).ok())
+    }
+
+    /// Testable variant of [`Self::from_env`].
+    pub fn from_vars(
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<std::sync::Arc<dyn ChatModel>, ChatError> {
+        let nonempty = |k: &str| {
+            var(k)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let model_url = nonempty("SPINE_MODEL_URL");
+        let irongate_url = nonempty("IRONGATE_URL");
+        let require_gw = var("SPINE_REQUIRE_GATEWAY").is_some_and(|v| v.trim() == "1");
+        let demo = var("SPINE_GATEWAY_DEMO").as_deref() == Some("1");
+        if demo {
+            if model_url.is_some() || irongate_url.is_some() || require_gw {
+                return Err(ChatError::Transport(
+                    "SPINE_GATEWAY_DEMO cannot be combined with a model or required gateway".into(),
+                ));
+            }
+            return Ok(std::sync::Arc::new(EchoModel));
+        }
+        if model_url.is_none() && irongate_url.is_none() {
+            return Err(ChatError::Transport(if require_gw {
+                "SPINE_REQUIRE_GATEWAY requires IRONGATE_URL".into()
+            } else {
+                "No model configured: set SPINE_MODEL_URL, IRONGATE_URL, or SPINE_GATEWAY_DEMO=1"
+                    .into()
+            }));
+        }
+        let direct = model_url.unwrap_or_else(|| "https://api.openai.com/v1".into());
+        let (endpoint, token) = if is_loopback_url(&direct) {
+            (completions_endpoint(&direct), nonempty("SPINE_MODEL_TOKEN"))
+        } else if let Some(gw) = irongate_url {
+            (completions_endpoint(&gw), nonempty("IRONGATE_TOKEN"))
+        } else if require_gw {
+            return Err(ChatError::Transport(
+                "SPINE_REQUIRE_GATEWAY is set and IRONGATE_URL is unset".into(),
+            ));
+        } else {
+            (completions_endpoint(&direct), nonempty("SPINE_MODEL_TOKEN"))
+        };
+        let mut model = Self::new(endpoint);
+        if let Some(key) = token {
+            model = model.with_api_key(key);
+        }
+        Ok(std::sync::Arc::new(model))
     }
 
     /// Set the bearer token. The token is stored privately and never logged.
@@ -335,10 +459,7 @@ impl OpenAiChatModel {
 
 impl ChatModel for OpenAiChatModel {
     fn stream(&self, req: ChatRequest) -> ChatStream {
-        let url = format!(
-            "{}/v1/chat/completions",
-            self.base_url.trim_end_matches('/')
-        );
+        let url = completions_endpoint(&self.base_url);
         let api_key = self.api_key.clone();
         let client = self.client.clone();
         let body = serde_json::json!({
@@ -362,6 +483,15 @@ impl ChatModel for OpenAiChatModel {
                 // response can't flow through unbounded.
                 let body: String = resp.text().await.unwrap_or_default().chars().take(256).collect();
                 yield Err(ChatError::Status { status, body });
+                return;
+            }
+            let is_sse = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("text/event-stream"));
+            if !is_sse {
+                yield Err(ChatError::Transport("model did not return text/event-stream".into()));
                 return;
             }
             let mut stream = resp.bytes_stream();
@@ -499,5 +629,40 @@ mod tests {
         );
         assert!(deltas[1].done);
         assert_eq!(deltas[1].finish_reason.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn sse_decoder_rejects_oversized_unterminated_line() {
+        let mut dec = SseDecoder::new();
+        let huge = "x".repeat(MAX_SSE_LINE_BYTES + 16);
+        let err = dec.try_push(&huge).unwrap_err();
+        assert!(matches!(err, ChatError::Transport(_)));
+    }
+
+    #[test]
+    fn from_vars_enforces_shared_gateway_and_demo_contract() {
+        assert!(OpenAiChatModel::from_vars(|_| None).is_err());
+        assert!(
+            OpenAiChatModel::from_vars(|k| (k == "SPINE_REQUIRE_GATEWAY").then(|| "1".into()))
+                .is_err()
+        );
+        assert!(
+            OpenAiChatModel::from_vars(|k| (k == "SPINE_GATEWAY_DEMO").then(|| "1".into())).is_ok()
+        );
+        // Demo combined with SPINE_MODEL_URL is refused.
+        assert!(OpenAiChatModel::from_vars(|k| match k {
+            "SPINE_GATEWAY_DEMO" => Some("1".into()),
+            "SPINE_MODEL_URL" => Some("http://127.0.0.1:8000/v1".into()),
+            _ => None,
+        })
+        .is_err());
+        assert_eq!(
+            completions_endpoint("http://127.0.0.1:8000/v1"),
+            "http://127.0.0.1:8000/v1/chat/completions"
+        );
+        assert_eq!(
+            completions_endpoint("http://127.0.0.1:8000"),
+            "http://127.0.0.1:8000/v1/chat/completions"
+        );
     }
 }
