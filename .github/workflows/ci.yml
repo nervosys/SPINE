@@ -178,6 +178,31 @@ jobs:
       - name: The committed object vectors match the generator
         run: python3 scripts/objects_v1.py generate | diff - docs/spec/04-objects.vectors.json
 
+  # ── Formal Verification (Tamarin Prover) ────────────────────────────────────
+  formal-tamarin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Maude and Tamarin Prover 1.12.0
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq maude libgmp10
+          curl -fsSL -o /tmp/tamarin.tar.gz \
+            https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux64-ubuntu.tar.gz
+          echo "201be06f469e47cff554df6ca93db8366fc2c69d70c61fcbd1370a1074b469c6  /tmp/tamarin.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/tamarin
+          tar -xzf /tmp/tamarin.tar.gz -C /tmp/tamarin
+
+      - name: Machine-check SpineKeyExchange.spthy
+        run: |
+          /tmp/tamarin/tamarin-prover --derivcheck-timeout=30 --prove +RTS -N -RTS \
+            formal/tamarin/SpineKeyExchange.spthy > /tmp/tamarin_proof.txt
+          tail -n 30 /tmp/tamarin_proof.txt
+          grep -q "All wellformedness checks were successful." /tmp/tamarin_proof.txt
+          ! grep -qE "falsified|analysis incomplete|WARNING:" /tmp/tamarin_proof.txt
+          test "$(grep -c 'verified (' /tmp/tamarin_proof.txt)" -eq 8
+
   # ── Security Audit ─────────────────────────────────────────────────────────
   audit:
     runs-on: ubuntu-latest
