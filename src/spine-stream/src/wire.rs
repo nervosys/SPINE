@@ -398,4 +398,146 @@ mod tests {
             }
         );
     }
+
+    #[tokio::test]
+    async fn live_socket_stream_backpressure_priority_cancel_and_endpoint_migration() {
+        use spine_protocol::frame::{read_frame, write_frame, MAX_FRAME};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        assert_ne!(addr_a, addr_b);
+
+        // Endpoint A: enforces 8-byte window backpressure + priority preemption,
+        // sends seq 0 & 1 on stream 10 before the client drops the connection.
+        let server_a = tokio::spawn(async move {
+            let (mut sock, _) = listener_a.accept().await.unwrap();
+            let mut ctrl = NativeStreamController::new(8, 8);
+            let s10 = ctrl.open_stream(10, 5, &sample_start()).unwrap();
+            let s11 = ctrl.open_stream(11, 0, &sample_start()).unwrap();
+            write_frame(&mut sock, &s10, MAX_FRAME, false)
+                .await
+                .unwrap();
+            write_frame(&mut sock, &s11, MAX_FRAME, false)
+                .await
+                .unwrap();
+
+            ctrl.enqueue_token(10, StreamData::Text("bulk-0".into()), None)
+                .unwrap();
+            ctrl.enqueue_token(10, StreamData::Text("bulk-1".into()), None)
+                .unwrap();
+            ctrl.enqueue_token(11, StreamData::Text("urgent".into()), None)
+                .unwrap();
+
+            // Priority 0 (stream 11, 6 B) drains first, leaving 2 B window.
+            let f_urgent = ctrl.poll_next_frame().unwrap().unwrap();
+            assert_eq!(f_urgent.request_id, 11);
+            write_frame(&mut sock, &f_urgent, MAX_FRAME, false)
+                .await
+                .unwrap();
+
+            // Stream 10 ("bulk-0", 6 B) is stalled by flow-control backpressure.
+            assert!(ctrl.poll_next_frame().unwrap().is_none());
+
+            // Credit replenished one chunk at a time (window capped at 8 B).
+            ctrl.grant_credit(6);
+            let f0 = ctrl.poll_next_frame().unwrap().unwrap();
+            assert!(ctrl.poll_next_frame().unwrap().is_none());
+            ctrl.grant_credit(6);
+            let f1 = ctrl.poll_next_frame().unwrap().unwrap();
+            write_frame(&mut sock, &f0, MAX_FRAME, false).await.unwrap();
+            write_frame(&mut sock, &f1, MAX_FRAME, false).await.unwrap();
+        });
+
+        let mut client_a = TcpStream::connect(addr_a).await.unwrap();
+        let _start10 = read_frame(&mut client_a, MAX_FRAME).await.unwrap().unwrap();
+        let _start11 = read_frame(&mut client_a, MAX_FRAME).await.unwrap().unwrap();
+
+        let first = read_frame(&mut client_a, MAX_FRAME).await.unwrap().unwrap();
+        assert_eq!(first.request_id, 11);
+
+        let mut delivered_bytes = 0u64;
+        let mut next_seq = 0u64;
+        for expected in ["bulk-0", "bulk-1"] {
+            let f = read_frame(&mut client_a, MAX_FRAME).await.unwrap().unwrap();
+            assert_eq!(f.request_id, 10);
+            let tok: StreamToken = cbor::from_slice(&f.body).unwrap();
+            assert_eq!(tok.seq, next_seq);
+            assert_eq!(tok.data, StreamData::Text(expected.into()));
+            delivered_bytes += expected.len() as u64;
+            next_seq += 1;
+        }
+        // Abrupt disconnect from endpoint A after receiving seq 0 and seq 1.
+        drop(client_a);
+        server_a.await.unwrap();
+
+        let resume = StreamResumeToken {
+            request_id: 10,
+            next_seq,
+            byte_offset: delivered_bytes,
+        };
+
+        // Endpoint B (migrated address): resumes exact seq=2, offset=12, then
+        // handles cooperative STREAM_CANCEL with reason code.
+        let resume_for_b = resume.clone();
+        let server_b = tokio::spawn(async move {
+            let (mut sock, _) = listener_b.accept().await.unwrap();
+            let mut ctrl = NativeStreamController::new(1024, 8);
+            let rs = ctrl
+                .resume_stream(&resume_for_b, 5, &sample_start())
+                .unwrap();
+            write_frame(&mut sock, &rs, MAX_FRAME, false).await.unwrap();
+
+            ctrl.enqueue_token(10, StreamData::Text("bulk-2".into()), None)
+                .unwrap();
+            ctrl.enqueue_token(10, StreamData::Text("dropped-after-cancel".into()), None)
+                .unwrap();
+
+            let f2 = ctrl.poll_next_frame().unwrap().unwrap();
+            write_frame(&mut sock, &f2, MAX_FRAME, false).await.unwrap();
+
+            // Receive consumer STREAM_CANCEL frame over the migrated socket.
+            let cancel_frame = read_frame(&mut sock, MAX_FRAME).await.unwrap().unwrap();
+            assert_eq!(cancel_frame.frame_type, FrameType::StreamCancel);
+            let cancel_body: StreamCancel = cbor::from_slice(&cancel_frame.body).unwrap();
+            assert_eq!(
+                cancel_body.reason.as_deref(),
+                Some("migrated-consumer-cancel")
+            );
+            let end = ctrl.cancel(10, &cancel_body).unwrap();
+            write_frame(&mut sock, &end, MAX_FRAME, false)
+                .await
+                .unwrap();
+            assert!(ctrl.poll_next_frame().unwrap().is_none());
+        });
+
+        let mut client_b = TcpStream::connect(addr_b).await.unwrap();
+        let resumed_start = read_frame(&mut client_b, MAX_FRAME).await.unwrap().unwrap();
+        assert_eq!(resumed_start.frame_type, FrameType::StreamStart);
+        let f2 = read_frame(&mut client_b, MAX_FRAME).await.unwrap().unwrap();
+        let t2: StreamToken = cbor::from_slice(&f2.body).unwrap();
+        assert_eq!(t2.seq, 2);
+        assert_eq!(t2.data, StreamData::Text("bulk-2".into()));
+
+        // Send cooperative cancel with reason code and verify STREAM_END(Cancelled).
+        let cancel_frame = Frame {
+            frame_type: FrameType::StreamCancel,
+            request_id: 10,
+            body: cbor::to_vec(&StreamCancel {
+                reason: Some("migrated-consumer-cancel".into()),
+            })
+            .unwrap(),
+        };
+        write_frame(&mut client_b, &cancel_frame, MAX_FRAME, false)
+            .await
+            .unwrap();
+        let end_frame = read_frame(&mut client_b, MAX_FRAME).await.unwrap().unwrap();
+        assert_eq!(end_frame.frame_type, FrameType::StreamEnd);
+        let end: StreamEnd = cbor::from_slice(&end_frame.body).unwrap();
+        assert_eq!(end.reason, StreamEndReason::Cancelled);
+
+        server_b.await.unwrap();
+    }
 }
