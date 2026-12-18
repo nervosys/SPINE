@@ -18,7 +18,7 @@ The model-checking configuration is `ChameleonProtocol_MC.tla`. `HANDOFF.md` rec
 
 **File**: `formal/tamarin/SpineKeyExchange.spthy` (see `formal/tamarin/README.md`)
 
-Updated in Stage 8 (`theory SpineNoiseXXHybridV2`) to model the deployed 3-message Noise XX-style hybrid X25519 + ML-KEM-768 + Ed25519 handshake (`spine-mesh-noise-v2\0`) in `src/spine-session/src/handshake.rs`, including identity hiding, Msg 3 key confirmation, and session key secrecy/forward secrecy lemmas. Note: `tamarin-prover` has not been executed locally against this updated model; machine-checked proof verification remains part of external cryptographic review (`docs/CRYPTO_REVIEW_PACKET.md`).
+Machine-checked by **Tamarin Prover `1.12.0`** + **Maude `3.4`** (`All wellformedness checks were successful.`, 8/8 lemmas `verified` with zero warnings, and gated in CI job `formal-tamarin`): `executable`, `initiator_agreement_on_responder`, `responder_injective_agreement`, `session_key_pfs`, `hybrid_classical_compromise_secrecy`, `hybrid_pq_compromise_secrecy`, `ratchet_origin`, and `ratchet_key_secrecy`. This proves the abstract symbolic construction of `spine-mesh-noise-v2\0` (`src/spine-session/src/handshake.rs`); independent external cryptographic review of the Rust implementation remains separate (`HANDSHAKE-REVIEW.md`, `docs/CRYPTO_REVIEW_PACKET.md`). The TLA+ models (`formal/tla/*.tla`) and Kani harnesses (`research/spine-kernel/src/kani_harnesses.rs`) remain unexecuted historical/research artifacts.
 
 ## Kani — Bounded Model Checking
 
