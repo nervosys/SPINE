@@ -96,7 +96,7 @@ pub struct NameRecord {
     /// serves as a strong cache validator and, because the content type is
     /// hashed in, authenticates the type as well. Check a fetched
     /// representation with [`crate::verify_resource`].
-    #[serde(default)]
+    #[serde(default, with = "opt_bytes32")]
     pub content_hash: Option<[u8; 32]>,
     /// Outbound links. This is the field that makes the agent web a *graph*
     /// rather than a set of isolated endpoints.
@@ -455,6 +455,82 @@ mod sig_bytes {
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         let raw = String::deserialize(d)?;
         base32::decode(&raw).ok_or_else(|| serde::de::Error::custom("invalid base32 signature"))
+    }
+}
+
+/// Serde helper encoding `Option<[u8; 32]>` as a byte string (`bstr`) under
+/// non-human-readable serializers such as deterministic CBOR, while preserving
+/// the 32-integer JSON array representation for human-readable serializers.
+mod opt_bytes32 {
+    use serde::{de, Deserializer, Serialize, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(value: &Option<[u8; 32]>, s: S) -> Result<S::Ok, S::Error> {
+        match value {
+            None => s.serialize_none(),
+            Some(bytes) if s.is_human_readable() => s.serialize_some(bytes),
+            Some(bytes) => {
+                struct Bytes<'a>(&'a [u8; 32]);
+                impl Serialize for Bytes<'_> {
+                    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                        s.serialize_bytes(self.0)
+                    }
+                }
+                s.serialize_some(&Bytes(bytes))
+            }
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 32]>, D::Error> {
+        struct Bytes32Visitor;
+        impl<'de> de::Visitor<'de> for Bytes32Visitor {
+            type Value = [u8; 32];
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 32-byte byte string or a 32-element byte array")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                v.try_into()
+                    .map_err(|_| E::invalid_length(v.len(), &"32 bytes"))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = [0u8; 32];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(i, &"32 bytes"))?;
+                }
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(33, &"32 bytes"));
+                }
+                Ok(out)
+            }
+        }
+
+        struct OptVisitor;
+        impl<'de> de::Visitor<'de> for OptVisitor {
+            type Value = Option<[u8; 32]>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("null, a 32-byte byte string, or a 32-element byte array")
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+
+            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+                d.deserialize_any(Bytes32Visitor).map(Some)
+            }
+        }
+
+        d.deserialize_option(OptVisitor)
     }
 }
 
@@ -1059,6 +1135,12 @@ mod tests {
             .with_meta("title", "Search agent");
         rec.sign(&key).unwrap();
 
+        let value = serde_json::to_value(&rec).unwrap();
+        assert_eq!(
+            value["content_hash"],
+            serde_json::Value::Array(vec![serde_json::json!(4); 32]),
+            "JSON representation of content_hash stays a 32-element byte array"
+        );
         let json = serde_json::to_string(&rec).unwrap();
         let back: NameRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(back, rec);
@@ -1066,6 +1148,14 @@ mod tests {
             back.verify().is_ok(),
             "signature must survive serialization"
         );
+
+        let mut short = value.clone();
+        short["content_hash"] = serde_json::Value::Array(vec![serde_json::json!(4); 31]);
+        assert!(serde_json::from_value::<NameRecord>(short).is_err());
+
+        let mut long = value;
+        long["content_hash"] = serde_json::Value::Array(vec![serde_json::json!(4); 33]);
+        assert!(serde_json::from_value::<NameRecord>(long).is_err());
     }
 
     #[test]

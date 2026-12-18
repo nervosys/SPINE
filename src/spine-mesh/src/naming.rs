@@ -328,6 +328,7 @@ impl ResolveResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NameHello {
     /// The sender's Ed25519 public key, and so its keyspace position.
+    #[serde(with = "crate::cbor_bytes32")]
     pub public_key: [u8; 32],
     /// Addresses at which the sender can be reached.
     #[serde(default)]
@@ -341,6 +342,7 @@ pub struct NameHello {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NameHelloAck {
     /// The responder's Ed25519 public key, verified the same way as [`NameHello`].
+    #[serde(with = "crate::cbor_bytes32")]
     pub public_key: [u8; 32],
     /// Addresses at which the responder can be reached.
     #[serde(default)]

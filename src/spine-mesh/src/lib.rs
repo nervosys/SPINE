@@ -31,6 +31,54 @@ pub mod replica_store;
 /// Domain separator of [`AgentId::from_public_key`]: the text, then a zero byte.
 pub const AGENT_ID_DOMAIN: &[u8] = b"spine-agent-id-v1\0";
 
+/// Serde helper encoding `[u8; 32]` fields as a CBOR byte string (`bstr`)
+/// under non-human-readable serializers (such as `spine-cbor` when computing
+/// mesh envelope signatures), while preserving the 32-integer JSON array
+/// encoding on the JSON wire.
+pub(crate) mod cbor_bytes32 {
+    use serde::{de, Deserializer, Serialize, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+        if s.is_human_readable() {
+            bytes.serialize(s)
+        } else {
+            s.serialize_bytes(bytes)
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+        struct Bytes32Visitor;
+        impl<'de> de::Visitor<'de> for Bytes32Visitor {
+            type Value = [u8; 32];
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 32-byte byte string or a 32-element byte array")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                v.try_into()
+                    .map_err(|_| E::invalid_length(v.len(), &"32 bytes"))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = [0u8; 32];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(i, &"32 bytes"))?;
+                }
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(33, &"32 bytes"));
+                }
+                Ok(out)
+            }
+        }
+
+        d.deserialize_any(Bytes32Visitor)
+    }
+}
+
 /// Unique identifier for an agent in the agentic web
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AgentId(pub Uuid);

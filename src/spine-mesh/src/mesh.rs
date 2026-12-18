@@ -247,9 +247,11 @@ pub enum MeshPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplicationMessage {
+    #[serde(with = "crate::cbor_bytes32")]
     pub public_key: [u8; 32],
     /// Bound inside the signed payload, unlike mutable routing metadata.
     pub recipient: AgentId,
+    #[serde(with = "crate::cbor_bytes32")]
     pub recipient_key: [u8; 32],
     pub request_id: Uuid,
     pub response: bool,
@@ -1065,8 +1067,10 @@ impl MeshNode {
     ///   from the variant name (`{"Ping": 7}`, `{"RouteRequest": {"target": ..}}`);
     /// - `Uuid` (and so `AgentId`, a newtype over it) is a 16-byte bstr,
     ///   because it is not human-readable here (JSON has the hyphenated text);
-    /// - `[u8; 32]` (public keys, `content_hash`) is an array of 32 unsigned
-    ///   integers, not a bstr (serde treats arrays as tuples);
+    /// - `[u8; 32]` (public keys in `NameHello`, `NameHelloAck`, and
+    ///   `ApplicationMessage`, plus `NameRecord::content_hash`) is a 32-byte
+    ///   bstr (`58 20 ...`) under non-human-readable serializers such as CBOR,
+    ///   while keeping its 32-integer array form in JSON;
     /// - `SocketAddr` is `{"V4": [[a, b, c, d], port]}` or `{"V6": [[16 ints],
     ///   port]}`, not the text form;
     /// - `NameKey`, the `NameRecord` signature (`sig_bytes`) and `SpineUri` are
@@ -2137,6 +2141,152 @@ mod tests {
             &direct,
             &sig
         ));
+    }
+
+    /// Fixed `[u8; 32]` fields inside signed envelope payloads (`NameHello`,
+    /// `NameHelloAck`, `ApplicationMessage`, and `NameRecord::content_hash`)
+    /// encode as 32-byte CBOR byte strings (`58 20 ...`) in `signature_data`,
+    /// while remaining 32-element integer arrays in JSON wire envelopes.
+    #[test]
+    fn golden_signature_data_encodes_byte_arrays_as_cbor_bstr() {
+        let id = Uuid::from_bytes(std::array::from_fn(|i| 0x10 + i as u8));
+        let from = AgentId(Uuid::from_bytes(std::array::from_fn(|i| 0x20 + i as u8)));
+        let ts = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+        let header_hex = concat!(
+            "7370696e652d6d6573682d656e76656c6f70652d763300", // "spine-mesh-envelope-v3\0"
+            "86",                                             // array(6)
+            "50101112131415161718191a1b1c1d1e1f",             // id, bstr(16)
+            "50202122232425262728292a2b2c2d2e2f",             // from, bstr(16)
+            "6942726f616463617374",                           // to: "Broadcast"
+            "1a6553f100",                                     // secs 1700000000
+            "1a075bcd15"                                      // nanos 123456789
+        );
+
+        let hello = crate::naming::NameHello {
+            public_key: [0xaa; 32],
+            endpoints: Vec::new(),
+        };
+        let hello_bytes = MeshNode::signature_data(
+            &id,
+            &from,
+            &MeshTarget::Broadcast,
+            &ts,
+            &MeshPayload::NameHello(hello.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            hex_of(&hello_bytes),
+            format!(
+                "{header_hex}a1694e616d6548656c6c6fa269656e64706f696e7473806a7075626c69635f6b65795820{}",
+                "aa".repeat(32)
+            )
+        );
+        let hello_json = serde_json::to_value(&hello).unwrap();
+        assert_eq!(
+            hello_json["public_key"],
+            serde_json::Value::Array(vec![serde_json::json!(0xaa); 32])
+        );
+        let hello_cbor = spine_cbor::to_vec(&hello).unwrap();
+        assert_eq!(
+            spine_cbor::from_slice::<crate::naming::NameHello>(&hello_cbor).unwrap(),
+            hello
+        );
+
+        let ack = crate::naming::NameHelloAck {
+            public_key: [0xbb; 32],
+            endpoints: Vec::new(),
+            closer: Vec::new(),
+        };
+        let ack_bytes = MeshNode::signature_data(
+            &id,
+            &from,
+            &MeshTarget::Broadcast,
+            &ts,
+            &MeshPayload::NameHelloAck(Box::new(ack.clone())),
+        )
+        .unwrap();
+        assert_eq!(
+            hex_of(&ack_bytes),
+            format!(
+                "{header_hex}a16c4e616d6548656c6c6f41636ba366636c6f7365728069656e64706f696e7473806a7075626c69635f6b65795820{}",
+                "bb".repeat(32)
+            )
+        );
+        let ack_cbor = spine_cbor::to_vec(&ack).unwrap();
+        assert_eq!(
+            spine_cbor::from_slice::<crate::naming::NameHelloAck>(&ack_cbor).unwrap(),
+            ack
+        );
+
+        let app = ApplicationMessage {
+            public_key: [0x11; 32],
+            recipient: from,
+            recipient_key: [0x22; 32],
+            request_id: id,
+            response: false,
+            data: serde_json::Value::Null,
+        };
+        let app_bytes = MeshNode::signature_data(
+            &id,
+            &from,
+            &MeshTarget::Broadcast,
+            &ts,
+            &MeshPayload::Application(Box::new(app.clone())),
+        )
+        .unwrap();
+        assert_eq!(
+            hex_of(&app_bytes),
+            format!(
+                "{header_hex}a16b4170706c69636174696f6ea6\
+                 6464617461f6\
+                 68726573706f6e7365f4\
+                 69726563697069656e7450202122232425262728292a2b2c2d2e2f\
+                 6a7075626c69635f6b65795820{}\
+                 6a726571756573745f696450101112131415161718191a1b1c1d1e1f\
+                 6d726563697069656e745f6b65795820{}",
+                "11".repeat(32),
+                "22".repeat(32)
+            )
+        );
+        let app_json = serde_json::to_value(&app).unwrap();
+        assert_eq!(
+            app_json["public_key"],
+            serde_json::Value::Array(vec![serde_json::json!(0x11); 32])
+        );
+        assert_eq!(
+            app_json["recipient_key"],
+            serde_json::Value::Array(vec![serde_json::json!(0x22); 32])
+        );
+        let app_cbor = spine_cbor::to_vec(&app).unwrap();
+        let app_back: ApplicationMessage = spine_cbor::from_slice(&app_cbor).unwrap();
+        assert_eq!(app_back.public_key, app.public_key);
+        assert_eq!(app_back.recipient_key, app.recipient_key);
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let mut rec = spine_name::NameRecord::new(
+            spine_name::SpineUri::did(key.verifying_key().to_bytes()),
+            1,
+            1_700_000_000,
+        )
+        .unwrap()
+        .with_content_hash([0x44; 32]);
+        rec.sign(&key).unwrap();
+        let announce_bytes = MeshNode::signature_data(
+            &id,
+            &from,
+            &MeshTarget::Broadcast,
+            &ts,
+            &MeshPayload::NameAnnounce(Box::new(crate::naming::AnnouncedRecord::new(rec.clone()))),
+        )
+        .unwrap();
+        let expected_field = format!("6c636f6e74656e745f686173685820{}", "44".repeat(32));
+        assert!(
+            hex_of(&announce_bytes).contains(&expected_field),
+            "NameRecord::content_hash must encode as CBOR bstr(32) inside signed envelopes"
+        );
+        let rec_cbor = spine_cbor::to_vec(&rec).unwrap();
+        let rec_back: spine_name::NameRecord = spine_cbor::from_slice(&rec_cbor).unwrap();
+        assert_eq!(rec_back, rec);
     }
 
     #[test]
