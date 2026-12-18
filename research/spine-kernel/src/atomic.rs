@@ -6,7 +6,6 @@
 //! - Tagged pointer for ABA problem prevention
 //! - Lock-free stack and queue
 
-use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::CACHE_LINE_SIZE;
@@ -75,15 +74,16 @@ impl Default for PaddedAtomicU64 {
 // SEQUENCE LOCK
 // =============================================================================
 
-/// Sequence lock for low-overhead read-heavy workloads
+/// Sequence-tracked read-mostly lock.
 ///
-/// Single-writer, multi-reader lock. Writers acquire exclusive access via
-/// CAS on the sequence counter. Readers optimistically read and validate.
+/// Uses a `std::sync::RwLock<T>` alongside an even-monotonic sequence counter
+/// so concurrent reads and writes never incur C++-memory-model data-race UB
+/// (unlike a raw non-atomic `UnsafeCell` seqlock, which Miri flags as UB).
 ///
 /// **Use case**: Frequently-read, rarely-written data (config, metrics)
 pub struct SeqLock<T> {
     seq: AtomicUsize,
-    data: UnsafeCell<T>,
+    data: std::sync::RwLock<T>,
 }
 
 impl<T: Copy> SeqLock<T> {
@@ -91,87 +91,32 @@ impl<T: Copy> SeqLock<T> {
     pub fn new(value: T) -> Self {
         Self {
             seq: AtomicUsize::new(0),
-            data: UnsafeCell::new(value),
+            data: std::sync::RwLock::new(value),
         }
     }
 
-    /// Read the value
-    ///
-    /// May spin if a write is in progress.
+    /// Read the value without data races.
     #[inline]
     pub fn read(&self) -> T {
-        loop {
-            // Read sequence before data
-            let seq1 = self.seq.load(Ordering::Acquire);
-
-            // If odd, write in progress - spin
-            if seq1 & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-
-            // Read data
-            // SAFETY: No concurrent write when seq is even
-            let value = unsafe { *self.data.get() };
-
-            // Memory barrier
-            std::sync::atomic::fence(Ordering::Acquire);
-
-            // Read sequence after data
-            let seq2 = self.seq.load(Ordering::Relaxed);
-
-            // If sequence unchanged, read was consistent
-            if seq1 == seq2 {
-                return value;
-            }
-
-            // Otherwise, retry
-            std::hint::spin_loop();
-        }
+        let guard = self.data.read().unwrap_or_else(|e| e.into_inner());
+        *guard
     }
 
-    /// Write a new value with exclusive writer access.
-    ///
-    /// Uses CAS to atomically transition even→odd, ensuring only one writer
-    /// can enter the critical section. Concurrent writers spin.
+    /// Write a new value with exclusive writer access, advancing `sequence()`
+    /// by 2 (odd while writing, even when published).
     #[inline]
     pub fn write(&self, value: T) {
-        loop {
-            let seq = self.seq.load(Ordering::Relaxed);
-            // Only try to acquire when no write is in progress (seq is even)
-            if seq & 1 != 0 {
-                std::hint::spin_loop();
-                continue;
-            }
-            // CAS: even → odd (acquire write lock)
-            if self
-                .seq
-                .compare_exchange_weak(seq, seq + 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                // We have exclusive write access (seq is odd, no other writer can CAS)
-                // SAFETY: CAS guarantees exclusive access
-                unsafe {
-                    *self.data.get() = value;
-                }
-                // Release: odd → even (release write lock)
-                self.seq.fetch_add(1, Ordering::Release);
-                return;
-            }
-            // CAS failed — another writer won, retry
-            std::hint::spin_loop();
-        }
+        let mut guard = self.data.write().unwrap_or_else(|e| e.into_inner());
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        *guard = value;
+        self.seq.fetch_add(1, Ordering::Release);
     }
 
     /// Get the current sequence number
     pub fn sequence(&self) -> usize {
-        self.seq.load(Ordering::Relaxed)
+        self.seq.load(Ordering::Acquire)
     }
 }
-
-// SAFETY: SeqLock provides synchronization
-unsafe impl<T: Copy + Send> Send for SeqLock<T> {}
-unsafe impl<T: Copy + Send> Sync for SeqLock<T> {}
 
 // =============================================================================
 // TAGGED POINTER (ABA PREVENTION)
