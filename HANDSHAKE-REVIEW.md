@@ -1,252 +1,297 @@
-# SPINE mesh handshake — review package
+# SPINE mesh handshake — review package (`spine-mesh-noise-v2\0`)
 
-A self-contained description of the `spine-mesh-hs-v1` handshake, written so a
-cryptographer can review it without reading the codebase. Implementation:
-`src/spine-session/src/handshake.rs`.
+A self-contained description of the deployed `spine-mesh-noise-v2\0` handshake,
+written so an independent cryptographer can audit the construction and compare
+it line-by-line against `src/spine-session/src/handshake.rs` (3.0.0 release
+candidate, branch `completion/agent-web`).
 
-Corrected 2026-11-20 against the source at 3d58059; file paths updated after the handshake moved to `spine-session` and the mesh to `spine-mesh`. Line numbers are as of 3d58059 and may have shifted.
+Updated 2026-12-18 against `src/spine-session/src/handshake.rs` at `babffca`
+(replacing the earlier `spine-mesh-hs-v1` 2-message ML-KEM-only description;
+legacy `v1` peers are rejected with `HandshakeError::WrongProtocol`).
 
 **What is being asked:** whether the construction below delivers the properties
-claimed in §4, and whether the concessions in §5 are the only ones.
+claimed in §4, whether the concessions and subtle implementation points in §5
+are complete, and whether the Rust implementation in `src/spine-session`
+faithfully implements the protocol and its symbolic Tamarin Prover model
+(`formal/tamarin/SpineKeyExchange.spthy`).
 
 ---
 
 ## 1. Setting and threat model
 
 SPINE is an agent-to-agent mesh. Peers exchange **individually signed
-envelopes** carrying DHT name-resolution traffic: "resolve `spine://did:…`",
-"who provides `web.search`", and signed name records in reply.
+envelopes** (`spine-mesh-envelope-v3\0` over deterministic CBOR) carrying DHT
+name-resolution traffic ("resolve `spine://did:…`", "who provides
+`web.search`", signed name records, and succession logs) as well as signed
+recipient-bound `Application` RPCs.
 
-Because every payload is independently signed and verifiable, the transport is
-**not** the basis for payload integrity. What the transport must provide is
-*confidentiality*, and the reason is specific: a passive observer of resolution
-traffic learns which names an agent resolves and which capabilities it hunts
-for, which is a direct read on what the agent is doing. Metadata is the asset.
+Because envelopes and name records are independently signed, transport
+encryption is **not** the sole basis for payload integrity. What the transport
+must provide is *confidentiality* of metadata (which names and capabilities an
+agent resolves), *peer identity hiding* against passive wire observers, *mutual
+authentication* against pinned or self-certifying node identities, and *channel
+binding* when nested inside TLS 1.3 / QUIC.
 
 Assumed adversary:
 
-- **Passive**: records all traffic; may later compromise long-term keys.
-- **Active**: injects, replays, reorders, and drops; may impersonate an address.
+- **Passive**: records all traffic; may later compromise long-term Ed25519
+  signing keys (harvest-now-decrypt-later, including a future quantum adversary
+  against classical DH) OR break one of the two KEM/DH primitives (hybrid
+  confidentiality).
+- **Active**: injects, replays, reorders, drops, or splices messages across
+  sessions or TLS channels; may impersonate an address or submit small-order
+  points / non-canonical encodings.
 - **Not assumed**: compromise of a live endpoint's memory, or of the OS CSPRNG.
 
-Each node holds one long-term Ed25519 keypair. That key is not only a transport
-credential — the same public key is the node's position in the 256-bit DHT
-keyspace and the authority half of every name it publishes. "The peer I dialed",
-"the node responsible for this key", and "the peer whose records I trust" are
-intended to be one fact rather than three.
+Each node holds one long-term Ed25519 keypair. That key is simultaneously the
+node's transport authentication key, its 256-bit DHT keyspace position, the
+input to its derived `AgentId` (`SHA-256("spine-agent-id-v1\0" || pk)[..16]`),
+and the authority half of every `did:` name it publishes.
 
 ## 2. Primitives
 
-| Role | Primitive |
-|---|---|
-| KEM | ML-KEM-768 (FIPS 203), `ml-kem` 0.2 |
-| Signatures | Ed25519, `ed25519-dalek`; verification uses `verify_strict` (`handshake.rs:165`) |
-| KDF | HKDF-SHA-256 |
-| AEAD | AES-256-GCM |
-| Transcript hash | SHA-256 |
-| Randomness | OS CSPRNG (`rand::rngs::OsRng`) |
+| Role | Primitive | Crate / configuration |
+| --- | --- | --- |
+| Classical DH | Ephemeral X25519 (RFC 7748) | `curve25519-dalek 5` (`MontgomeryPoint::mul_clamped`, constant-time all-zero shared-secret rejection) |
+| Post-quantum KEM | Ephemeral ML-KEM-768 (FIPS 203) | `ml-kem 0.2` with `features = ["zeroize"]` (`ZeroizeOnDrop` verified by unit test) |
+| Signatures | Ed25519 | `ed25519-dalek 3` (`verify_strict` + RFC 8032 §5.1.3 canonical `y < 2^255 - 19` check) |
+| KDF | HKDF-SHA-256 | `hkdf 0.12` |
+| AEAD | AES-256-GCM | `aes-gcm 0.10` |
+| Transcript hash | SHA-256 | `sha2 0.10` |
+| Randomness | OS CSPRNG | `rand 0.8` `OsRng` (deterministic `_with_rng*` seams require `CryptoRng` and are test-only) |
 
-No classical/PQ hybrid KEM: ML-KEM-768 is used alone. Authentication is
-classical (Ed25519) and therefore not itself post-quantum; see §5.
+Key exchange is a **hybrid** of ephemeral X25519 and ephemeral ML-KEM-768.
+Authentication is classical Ed25519 only (see §5).
 
-## 3. The protocol
+## 3. The protocol (`spine-mesh-noise-v2\0`)
 
-Two messages. `‖` is concatenation. Every wire field is `u16` big-endian
-length-prefixed; messages are capped at 4096 bytes, checked before allocation.
+Three messages (Noise XX-style transcript pattern). `‖` is concatenation. Every
+wire field is prefixed with a `u16` big-endian length; every handshake message
+is capped at `MAX_HANDSHAKE_BYTES = 4096` bytes before field parsing. Every
+`MixHash(x)` hashes `h ‖ u32_be(|x|) ‖ x`.
 
+### Domain labels (all NUL-terminated, mutually prefix-free)
+
+```text
+PROTOCOL_LABEL       = "spine-mesh-noise-v2\0"
+DOMAIN_MIX_KEY       = "spine-session-mixkey-v2\0"
+DOMAIN_RESP_SIG      = "spine-session-resp-sig-v2\0"
+DOMAIN_INIT_SIG      = "spine-session-init-sig-v2\0"
+DOMAIN_MSG3_KEY      = "spine-session-msg3-v2\0"
+DOMAIN_CONFIRM       = "spine-session-confirm-v2\0"
+DOMAIN_INFO_I2R      = "spine-session-i2r-v2\0"
+DOMAIN_INFO_R2I      = "spine-session-r2i-v2\0"
+DOMAIN_INFO_EXPORTER = "spine-session-exporter-root-v2\0"
+DOMAIN_REKEY         = "spine-session-rekey-v2\0"
+DOMAIN_EXPORT        = "spine-session-export-v2\0"
 ```
-Constants
-  PROTOCOL_LABEL   = "spine-mesh-hs-v1"
-  LABEL_INITIATOR  = "spine-mesh-hs-v1/initiator"
-  LABEL_RESPONDER  = "spine-mesh-hs-v1/responder"
-  INFO_I2R         = "spine-mesh-i2r"
-  INFO_R2I         = "spine-mesh-r2i"
+
+### Message flow (`handshake.rs`)
+
+```text
+Initialization (both sides, given optional channel_context — e.g., 32-byte
+RFC 5705 TLS 1.3 exporter "EXPORTER-spine-mesh-v2" over QUIC, or "" on TCP/WS):
+  h_0  = SHA-256(PROTOCOL_LABEL ‖ u32_be(|channel_context|) ‖ channel_context)
+  ck_0 = h_0
 
 Initiator I (long-term signing key sk_I, public id_I)
 Responder R (long-term signing key sk_R, public id_R)
 
-I: (ek, dk) ← ML-KEM-768.KeyGen()                    [OS CSPRNG]
-   sig_I    ← Sign(sk_I, LABEL_INITIATOR ‖ ek ‖ id_I)
-   msg1     =  PROTOCOL_LABEL ‖ ek ‖ id_I ‖ sig_I     (field-framed)
+--- Message 1 (1,243 bytes; carries NO initiator identity) ---
+I: e_i ← OsRng(32);  E_i = X25519(e_i, basepoint)         [32 B]
+   (dk, ek) ← ML-KEM-768.KeyGen(OsRng)                    [ek: 1184 B]
+   msg1 = field(PROTOCOL_LABEL) ‖ field(E_i) ‖ field(ek)
+   h ← MixHash(msg1)
    I → R: msg1
 
-R: parse msg1; require |ek| = 1184, |id_I| = 32, |sig_I| = 64
-   verify sig_I under id_I over (LABEL_INITIATOR ‖ ek ‖ id_I)
-   (ct, ss) ← ML-KEM-768.Encapsulate(ek)             [OS CSPRNG]
-   sig_R    ← Sign(sk_R, LABEL_RESPONDER ‖ SHA-256(msg1) ‖ ct ‖ id_R)
-   msg2     =  PROTOCOL_LABEL ‖ ct ‖ id_R ‖ sig_R
+--- Message 2 (1,260 bytes; hides responder identity & signature) ---
+R: parse msg1; require label = PROTOCOL_LABEL, |E_i| = 32, |ek| = 1184, no trailing bytes
+   h ← MixHash(msg1)
+   e_r ← OsRng(32);  E_r = X25519(e_r, basepoint)         [32 B]
+   x_ss = X25519(e_r, E_i);  wipe e_r
+   if is_all_zero_ct(x_ss) → abort WeakKey
+   (ct, pq_ss) ← ML-KEM-768.Encaps(ek, OsRng)             [ct: 1088 B, pq_ss: 32 B]
+   h ← MixHash(E_r);  h ← MixHash(ct)
+   (ck, k2) = HKDF-SHA256(salt = ck, ikm = x_ss ‖ pq_ss).Expand(DOMAIN_MIX_KEY, 64)
+   wipe x_ss, hybrid_ikm
+   sig_r = Ed25519.Sign(sk_R, DOMAIN_RESP_SIG ‖ h ‖ id_R) [64 B]
+   enc_r = AES-256-GCM(k2, nonce = 0^96, aad = h, pt = id_R ‖ sig_r)   [112 B]
+   wipe k2, plaintext
+   h ← MixHash(enc_r)
+   (ck, k3) = HKDF-SHA256(salt = ck, ikm = DOMAIN_MSG3_KEY).Expand(DOMAIN_MIX_KEY, 64)
+   expected_confirm = HKDF-SHA256(salt = h, ikm = ck).Expand(DOMAIN_CONFIRM, 32)
+   msg2 = field(PROTOCOL_LABEL) ‖ field(E_r) ‖ field(ct) ‖ field(enc_r)
    R → I: msg2
 
-I: parse msg2; require |ct| = 1088, |id_R| = 32, |sig_R| = 64
-   if a peer identity was pinned, require id_R = expected     (checked first)
-   verify sig_R under id_R over (LABEL_RESPONDER ‖ SHA-256(msg1) ‖ ct ‖ id_R)
-   ss ← ML-KEM-768.Decapsulate(dk, ct)
+--- Message 3 (167 bytes; hides initiator identity, signature & confirmation tag) ---
+I: parse msg2; require label = PROTOCOL_LABEL, |E_r| = 32, |ct| = 1088, |enc_r| = 112
+   h ← MixHash(E_r);  h ← MixHash(ct)
+   x_ss = X25519(e_i, E_r)
+   if is_all_zero_ct(x_ss) → abort WeakKey
+   pq_ss = ML-KEM-768.Decaps(dk, ct)
+   (ck, k2) = HKDF-SHA256(salt = ck, ikm = x_ss ‖ pq_ss).Expand(DOMAIN_MIX_KEY, 64)
+   h_before_resp = h
+   id_R ‖ sig_r = AES-256-GCM.Open(k2, nonce = 0^96, aad = h_before_resp, ct = enc_r)
+   h ← MixHash(enc_r)
+   if expected_peer is set and id_R ≠ expected_peer → abort WrongPeer
+   require is_canonical_ed25519(id_R) and Ed25519.verify_strict(id_R, DOMAIN_RESP_SIG ‖ h_before_resp ‖ id_R, sig_r)
+   (ck, k3) = HKDF-SHA256(salt = ck, ikm = DOMAIN_MSG3_KEY).Expand(DOMAIN_MIX_KEY, 64)
+   confirm_i = HKDF-SHA256(salt = h, ikm = ck).Expand(DOMAIN_CONFIRM, 32)
+   sig_i = Ed25519.Sign(sk_I, DOMAIN_INIT_SIG ‖ h ‖ id_I)
+   enc_i = AES-256-GCM(k3, nonce = 0^96, aad = h, pt = id_I ‖ sig_i ‖ confirm_i) [144 B]
+   h ← MixHash(enc_i)
+   msg3 = field(PROTOCOL_LABEL) ‖ field(enc_i)
+   I → R: msg3
 
-Both:
-   transcript = SHA-256(msg1 ‖ msg2)
-   HKDF-SHA-256(salt = transcript, ikm = ss)
-     k_i2r = Expand(INFO_I2R, 32)
-     k_r2i = Expand(INFO_R2I, 32)
+R: parse msg3; require label = PROTOCOL_LABEL, |enc_i| = 144, no trailing bytes
+   h_before_init = h
+   id_I ‖ sig_i ‖ confirm_i = AES-256-GCM.Open(k3, nonce = 0^96, aad = h_before_init, ct = enc_i)
+   h ← MixHash(enc_i)
+   if !eq_ct(confirm_i, expected_confirm) → abort KeyConfirmationFailed
+   if expected_initiator is set and id_I ≠ expected_initiator → abort WrongPeer
+   require is_canonical_ed25519(id_I) and Ed25519.verify_strict(id_I, DOMAIN_INIT_SIG ‖ h_before_init ‖ id_I, sig_i)
+
+--- Session key split (both sides) ---
+   PRK = HKDF-Extract(salt = h, ikm = ck)
+   k_i2r           = HKDF-Expand(PRK, DOMAIN_INFO_I2R, 32)
+   k_r2i           = HKDF-Expand(PRK, DOMAIN_INFO_R2I, 32)
+   exporter_secret = HKDF-Expand(PRK, DOMAIN_INFO_EXPORTER, 32)
 ```
 
-### Record layer
+Total handshake bytes on the wire: `1,243 + 1,260 + 167 = 2,670` bytes across 3
+messages (1.5 RTT before initiator's first encrypted frame).
 
-Each direction has its own key and its own 64-bit counter. Nonce = the 8-byte
-big-endian counter left-padded into the 12-byte GCM nonce. The AAD is the
-8-byte big-endian counter (`handshake.rs:487` in `seal`, `:517` in `open`);
-`open` also requires the counter to equal the next expected value (`:507`).
-Separate keys per direction mean the two counters cannot collide, which is the
-failure mode that makes GCM catastrophic rather than merely broken. `dk` is
-zeroed on drop (`ZeroizeOnDrop`), as are session keys.
+### Record layer and forward-secret ratcheting (`Session::seal`, `Session::open`)
 
-## 4. Properties claimed
+- Separate directional 256-bit keys (`k_i2r`, `k_r2i`) and strict sequential
+  `u64` counters (`tx_counter`, `rx_counter`, starting at `0`).
+- Frame format: `counter (8 B BE) ‖ AES-256-GCM(key, nonce = 0x00000000 ‖ counter, aad = counter, pt)`.
+- Counter exhaustion at `u64::MAX` returns `HandshakeError::CounterExhausted`
+  without wrapping (`checked_add(1)`).
+- **Forward-secret ratcheting**: whenever `counter > 0 && counter % rekey_interval == 0`
+  (default `DEFAULT_REKEY_INTERVAL = 2^20`), the directional key is replaced via
+  `HKDF-SHA256(salt = DOMAIN_REKEY, ikm = old_key).Expand(u64_be(epoch), 32)`
+  and `old_key` is zeroized immediately. On `open`, a candidate ratcheted key is
+  used to decrypt first and committed only on AEAD authentication success, so an
+  invalid frame at a ratchet boundary cannot desynchronize `rx_key` or `rx_epoch`.
+- **Exporter**: `Session::export_keying_material(label, context, out)` derives
+  channel-bound secrets from `HKDF-SHA256(salt = handshake_hash, ikm = exporter_secret)`
+  with length-prefixed `DOMAIN_EXPORT ‖ u32_be(|label|) ‖ label ‖ u32_be(|context|) ‖ context`.
 
-1. **Confidentiality against a passive adversary**, including one who later
-   compromises either long-term key. `ss` is protected by an ephemeral ML-KEM
-   keypair that exists only for the connection; the long-term keys only ever
-   sign.
-2. **Forward secrecy**, on the same basis.
-3. **Responder authentication**: `sig_R` covers `SHA-256(msg1)`, which commits
-   to a freshly generated `ek`, so `msg2` cannot be replayed into another
-   session. A dialer that pins `expected_peer` will not complete a handshake
-   with any other identity.
-4. **Initiator authentication (limited)**: `sig_I` covers
-   `LABEL_INITIATOR ‖ ek ‖ id_I` only (`handshake.rs:215-219`). It shows that the
-   holder of `sk_I` signed that ephemeral key at some time; it does not cover
-   the responder's identity or any responder-supplied value, so it is not bound
-   to this responder or this moment. The responder records `id_I` as the peer
-   identity (`Session::peer_identity`), used to bind the connection to a
-   keyspace position. Liveness of the initiator is not demonstrated by the
-   handshake itself (see no key confirmation, §5).
-5. **Domain separation**: distinct labels for each signature and each derived
-   key; a signature from one role cannot be replayed into the other.
-6. **Strict signature verification**: Ed25519 verification in the handshake
-   (`handshake.rs:165`), name records (`spine-name/src/record.rs:280`) and agent
-   identities (`spine-mesh/src/identity.rs:126`) uses `verify_strict`
-   (commit 3476769). `spine-agentic/src/swe.rs` was switched later the same day; an audit of
-   the workspace found no other Ed25519 verification site and no other
-   signature library.
-7. **Key independence per connection** (see the test
-   `separate_connections_derive_independent_keys`, and §6).
+## 4. Properties claimed (and symbolic verification status)
 
-## 5. Known concessions
+1. **Hybrid confidentiality & forward secrecy**: traffic remains confidential
+   against a passive or active adversary even if both long-term Ed25519 keys are
+   later compromised, and even if **either** classical X25519 **or** ML-KEM-768
+   is broken (as long as the other holds).
+2. **Mutual authentication & injective agreement**: `sig_r` commits to `E_i`,
+   `ek`, `E_r`, `ct`, and `channel_context`; `sig_i` and `confirm_i` commit to
+   the full transcript including `enc_r`. Replaying `msg1` cannot complete a
+   session without holding `e_i` and `dk`.
+3. **Peer identity hiding**: neither `id_I` nor `id_R` (nor their signatures)
+   appears in cleartext on the wire; a passive observer cannot identify either
+   peer from handshake messages.
+4. **Channel binding**: over QUIC (`mesh_quic.rs`), both sides supply the
+   32-byte RFC 5705 TLS 1.3 exporter (`EXPORTER-spine-mesh-v2`) as
+   `channel_context`, preventing cross-channel handshake splicing by a TLS
+   interceptor.
+5. **Post-ratchet forward secrecy**: compromising a ratcheted directional key at
+   epoch `n` does not reveal keys from prior epochs `< n`.
+6. **Strict canonical signature & key validation**: `is_canonical_ed25519`
+   rejects non-canonical `y >= 2^255 - 19` encodings; `verify_strict` rejects
+   small-order keys and malleable signatures; `is_all_zero_ct` rejects
+   small-order X25519 points.
 
-**`InitiatorHello` is replayable, and a replay commits responder state.** A
-recorded `msg1` can be replayed to a responder, which will verify it, perform
-ML-KEM encapsulation, sign and return `msg2`, and attach a secure session bound
-to the claimed `id_I` (`mesh_tcp.rs:449-458`, `:1139-1148`; it holds a connection
-permit until the connection closes). The responder never requires any message
-under the session keys to finish. Without `dk` a replayer cannot derive
-`k_i2r`/`k_r2i`, so it can neither read nor send a frame. Eliminating it needs a third message or a responder-supplied
-nonce. **Review question:** is the resulting responder-side work a meaningful
-DoS amplification, given ML-KEM encapsulation plus one Ed25519 verification per
-replayed hello?
+**Symbolic proof (`formal/tamarin/SpineKeyExchange.spthy`):** machine-checked
+with **Tamarin Prover 1.12.0 + Maude 3.4** (`0` wellformedness warnings, **8/8
+lemmas verified**: `executable`, `initiator_agreement_on_responder`,
+`responder_injective_agreement`, `session_key_pfs`,
+`hybrid_classical_compromise_secrecy`, `hybrid_pq_compromise_secrecy`,
+`ratchet_origin`, `ratchet_key_secrecy`), enforced on every PR in CI job
+`formal-tamarin`. Symbolic verification checks the abstract Dolev-Yao protocol
+logic and does **not** prove side-channel resistance, computational tightness,
+or bug-free Rust implementation.
 
-**Authentication is classically secure only.** Confidentiality is
-post-quantum (ML-KEM); the signatures are Ed25519. A future quantum adversary
-could impersonate a node going forward, but could not decrypt recorded traffic.
-This was a deliberate ordering — recorded traffic is the harvest-now-decrypt-
-later asset — but it is worth confirming.
+**Deterministic golden vectors:** `docs/spec/01-session.vectors.json` pins
+`msg1`/`msg2`/`msg3` SHA-256 digests, `handshake_hash`, exporter output, and
+`frame0` ciphertext (`handshake.rs::tests::deterministic_handshake_matches_pinned_vector`).
 
-**No key confirmation.** Neither side sends or checks a message under the
-derived keys to complete the handshake; the responder cannot tell a live
-initiator from a replayer until (and unless) a valid frame arrives.
+## 5. Known concessions and review questions
 
-**No identity hiding.** `msg1` and `msg2` are unencrypted, so `id_I`, `id_R`,
-the ephemeral key, ciphertext and signatures are visible to a passive observer.
-Only the record layer that follows is confidential.
+1. **Authentication is classical (Ed25519) only.** Confidentiality is hybrid
+   classical + PQ (X25519 + ML-KEM-768), but authentication relies on Ed25519.
+   A cryptographically relevant quantum adversary could impersonate an endpoint
+   live, though not decrypt previously captured sessions.
+2. **Responder DoS work on Msg 1 (pre-authentication).** Because Msg 1 hides the
+   initiator's identity, an unauthenticated peer can send a valid-looking Msg 1
+   and force the responder to perform one X25519 scalar multiplication, one
+   ML-KEM-768 encapsulation, one Ed25519 signature, and hold a `ResponderPending`
+   slot until the handshake timeout. Transport connection semaphores and
+   handshake deadlines bound concurrency (`mesh_tcp.rs` / `mesh_ws.rs` /
+   `mesh_quic.rs`). **Review question:** is a stateless cookie or puzzle needed
+   under Internet-exposed deployments?
+3. **Active identity disclosure to responder / initiator.** Noise XX hides
+   `id_R` from passive observers, not from an active initiator (who receives
+   `enc_r` before proving `id_I`). Conversely, `id_I` is hidden from both
+   passive observers and unauthenticated active responders (only the peer holding
+   the expected `id_R` receives Msg 3 when `expected_peer` is pinned).
+4. **No ciphersuite negotiation.** `PROTOCOL_LABEL` is matched for exact
+   equality (`WrongProtocol` otherwise), avoiding downgrade negotiation at the
+   cost of requiring coordinated protocol label bumps (`v2` -> `v3`) for future
+   suite migrations.
+5. **Single Ed25519 key across three domains.** One node key signs name records
+   (`spine-name-record-v2\0`), mesh envelopes (`spine-mesh-envelope-v3\0`), and
+   session transcripts (`spine-session-resp-sig-v2\0` / `spine-session-init-sig-v2\0`).
+   All domain labels are distinct and NUL-terminated, but key compromise affects
+   all three layers simultaneously.
+6. **Unpinned first contact for bare seed addresses (TOFU).** A seed configured
+   without an explicit `[namespace.seed_keys]` entry passes `expected_peer = None`
+   on its first dial in a process and pins the key in memory (`PinBook`); every
+   subsequent dial, referral, and `Application` RPC passes `Some(&expected_key)`
+   and aborts with `NameMeshError::PinMismatch` on mismatch. Pins are in-memory
+   only and reset across restarts.
+7. **Implementation details to inspect specifically:**
+   - `Initiator` stores `dk_bytes: Vec<u8>` (zeroized on drop via `ZeroizeOnDrop`)
+     and reconstructs `DecapsulationKey` in `respond`; check whether any
+     intermediate stack copies survive beyond `zeroize`.
+   - `MAX_CHANNEL_CONTEXT_BYTES = 256` is declared as a public constant, but
+     `SymmetricState::initialize` hashes arbitrary `channel_context` slices
+     without returning an error if a caller exceeds 256 bytes.
+   - `Session::seal` / `Session::open` uses only the 8-byte counter as AEAD AAD
+     (directions are separated by distinct keys `k_i2r` / `k_r2i`, and frame
+     boundaries come from the outer length-prefixed framing).
+   - `ResponderPending::finish` checks `eq_ct(&confirm, &expected_confirm)`
+     after `decrypt_and_hash` already authenticated `enc_i` with `k3` and AAD
+     `h_before_init`; verify there is no oracle or error-distinguishing leak
+     between `BadFrame`, `KeyConfirmationFailed`, `WrongPeer`, and `BadSignature`.
 
-**No rekeying.** The two directional keys are fixed for the life of the
-session; there is no ratchet and no rekey message.
+## 6. Historical defect (Phase 42) and what it says about where to look
 
-**No downgrade negotiation, by construction.** There is one ciphersuite. The
-protocol label is compared for exact equality, so version skew is a refusal to
-talk rather than a negotiation. **Review question:** does the absence of a
-version field make a future migration harder than the downgrade risk it avoids?
-
-**Unpinned dialing happens once per bare seed address, per process.**
-Updated 2026-11-21 (the statement before this date, that every DHT dial made
-by spine-core was unpinned because the pin map had no production writer, was
-true of the code at 3d58059 and is no longer). `expected_peer = None` accepts
-whoever answers, and is now passed in one case in spine-core: the first
-bootstrap dial (`provisional`) to a seed address that has no configured key
-(`namespace.seed_keys`) and has not been dialed before in this process. (A
-library user who calls `set_address` for a peer without naming its key gets the
-same single unpinned first dial; spine-core never does, because it learns every
-address together with its key.) The
-key that answers is recorded in a `PinBook` against that address and required
-on every later dial to it; a different key fails the dial with
-`NameMeshError::PinMismatch`, which is logged and counted. Every other dial
-passes `expected_peer`: a pooled dial to an agent id expects the key named
-by the hello, ack or referral that introduced the peer (a node id is the
-peer's Ed25519 key; `NameTransport::learn_peer`, first claim stands), or
-`set_identity`, or, for a peer nothing named, the first key it proved;
-application RPC pins to the signed `recipient_key`. Pins are in memory and are
-forgotten on restart, so a seed with no configured key is trust on first use
-again after one. A pin learned from a referral is the referrer's unsigned
-claim. This is a statement about the dialer: the handshake itself is unchanged.
-The review question stands in a narrower form: **is first contact with an
-unconfigured seed, once per process, adequately bounded** by the signature over
-the key the ack carries?
-
-**The AAD is only the frame counter**, and the record layer carries no explicit
-length, type or direction field beyond what the framing above it provides
-(direction is separated by distinct keys).
-
-**QUIC: the handshake is not bound to the TLS channel.** Updated 2026-11-21.
-The permissive client verifier is gone: `QuicNameTransport` verifies the server
-certificate against the set given to `trust_certificate` (empty by default).
-`QuicNameTransport::authenticated` runs this handshake once, on the first
-stream; the key it proves is kept for the whole connection and is what
-`handle_envelope_from_peer` receives for every later stream, and a connection
-that fails it is closed. The session keys are discarded (TLS encrypts the
-streams). The handshake has no input for channel context, so nothing ties the
-key it proves to the TLS session carrying it; a party that can terminate TLS
-with a certificate the client trusts can relay a genuine peer's handshake. This
-package asks for that input: a TLS exporter value passed as a handshake
-prologue would close the gap (`docs/spec/01-session.md` O1).
-
-## 6. A defect already found, and what it says about where to look
-
-Until Phase 42 the ephemeral keypair was generated by
-`StdRng::seed_from_u64(seed)`. The seed was **not** random: the TCP and
-WebSocket listeners passed a counter starting at 0 and incremented per accepted
-connection, and dialers passed a configured constant plus the current connection
-pool size.
-
-So the Nth connection a node accepted after start-up always used the same
-ephemeral keypair. An attacker who could count connections — or simply try small
-integers — could regenerate `dk`, recover `ss`, and decrypt the session. Forward
-secrecy was nominal: the keypair was ephemeral in lifetime but not in value. The
-arrangement of primitives was standard throughout; only what they were fed was
-wrong.
-
-The existing test suite did not catch it. `separate_connections_derive_independent_keys`
-passed two different constants, and so only ever demonstrated that different
-seeds produce different keys. It is now accompanied by
-`every_handshake_generates_a_fresh_ephemeral_key` and
-`a_responder_draws_fresh_randomness_for_every_connection`, which assert
-unpredictability rather than mere difference.
-
-The lesson for a reviewer: the composition here is conventional and the
-primitives are vetted, so the likeliest remaining defects are of the same
-species — a primitive fed something it does not require, or a property asserted
-by a test that does not actually test it.
+Until Phase 42 the legacy v1 handshake generated ephemeral keys from
+`StdRng::seed_from_u64(counter)`, making every Nth connection reuse the same
+ephemeral keypair while passing a test that only checked two different constant
+seeds differed. The deployed v2 handshake draws randomness strictly from
+`OsRng` on production entry points (`start`, `start_with_context`, `accept`,
+`accept_with_context`), keeping `_with_rng*` bounded on `CryptoRng` for
+deterministic vector tests. Reviewers should pay special attention to primitive
+inputs, zeroization boundaries, and transport-level pin/channel-binding wiring.
 
 ## 7. Where to look in the code
 
 | Concern | Location |
-|---|---|
-| Message construction and parsing | `handshake.rs`, `Initiator::start`, `Responder::accept_with_rng` |
-| Signature coverage | the `LABEL_*` byte strings and their `to_sign` buffers |
-| Key schedule | `Session::derive` |
-| Record layer, nonces, counters | `Session::seal` / `Session::open` |
-| Identity pinning | `Initiator::finish`, `expected_peer` |
-| Where pinning is skipped (first contact with an unconfigured seed only, since 2026-11-21) | `mesh_tcp.rs` / `mesh_ws.rs` / `mesh_quic.rs`, `provisional`; `PinBook` |
-| Test suite | `handshake.rs`, `mod tests` (25 tests) |
+| --- | --- |
+| Noise XX hybrid state machine, domain labels, AEAD & ratcheting | `src/spine-session/src/handshake.rs` |
+| Deterministic golden vectors | `docs/spec/01-session.vectors.json`, `handshake.rs` (`deterministic_handshake_matches_pinned_vector`) |
+| Machine-checked Tamarin Prover 1.12.0 model | `formal/tamarin/SpineKeyExchange.spthy`, `formal/tamarin/README.md` |
+| TCP / WS / QUIC transport integration, `PinBook`, `EXPORTER-spine-mesh-v2` | `src/spine-mesh/src/mesh_tcp.rs`, `mesh_ws.rs`, `mesh_quic.rs` |
+| Native `IDENTIFY` RFC 5705 channel binding (`EXPORTER-spine-wire-v1`) | `src/spine-protocol/src/native.rs`, `src/spine-core/src/main.rs`, `src/spine-core/src/tls.rs` |
+| Signed mesh envelope v3 CBOR signing (`spine-mesh-envelope-v3\0`) | `src/spine-mesh/src/mesh.rs` (`MeshNode::signature_data`) |
+| Companion review checklist & deployment boundary | `docs/CRYPTO_REVIEW_PACKET.md`, `THREAT_MODEL.md`, `SECURITY_AUDIT.md` |
 
 ## 8. Status
 
-Not externally reviewed. Appropriate for a mesh whose payloads are
-independently signed. **Not** a substitute for TLS where the transport is the
-only thing between an adversary and unauthenticated data.
+Symbolically verified in Tamarin Prover 1.12.0 (`8/8` lemmas, gated in CI
+`formal-tamarin`), **not yet independently reviewed by an external
+cryptographer**. By owner policy, `[authority] mode = "off"` remains the
+default and `HELLO_ACK` remains unsigned until external cryptographic review of
+this implementation completes.

@@ -1,13 +1,13 @@
 # SPINE Threat Model
 
-**Status of this document.** Updated 2026-12-17 for the Stage 5–12 implementation on branch `completion/agent-web` (SPINE 3.0.0 development line). It describes the default build of the daemon (`spine-core` without the `research` or `quic` features) and the stack crates under `src/`. Research crates under `research/` are not covered except where named as not deployed. Every statement about what is enforced cites a file and function. Earlier text describing stake-weighted voting, reputation, working-memory isolation, and Chameleon/RLWE as deployed mitigations has been removed: none of those is in the default daemon.
+**Status of this document.** Updated 2026-12-18 for the `3.0.0` release candidate on branch `completion/agent-web` (`babffca`). It describes the default build of the daemon (`spine-core` without the `research` or `quic` features) and the stack crates under `src/`. Research crates under `research/` are not covered except where named as not deployed. Every statement about what is enforced cites a file and function. Earlier text describing stake-weighted voting, reputation, working-memory isolation, and Chameleon/RLWE as deployed mitigations has been removed: none of those is in the default daemon.
 
 ## The largest residual risks, stated first
 
 These are the points most easy to overstate. Read them before the rest.
 
 1. **The authority gate is enforced only in `[authority] mode = "required"`, and the default mode remains `off` pending external cryptographic review.** With the default `off`, **any client that can connect to the native port has operator-level access to all 21 commands**, including `navigate`, `execute_binary`, `mesh_call`, `publish_name`, and `publish_resource`. In `required` mode, plain `REQUEST` frames are refused `authority_required`, `AUTH_REQUEST` frames are verified with server-measured `cost`/`bytes` floors (`AuthorityGate::authorize_measured`), mesh task RPCs require signed `TaskAuth` chains, Layer 2 CBOR revocation feeds and per-effect-class staleness bounds are supported, and signed receipts are retained in `ReceiptStore`. On TLS 1.3 and QUIC connections, `IDENTIFY` is bound to the outer transport via RFC 5705 exporter `EXPORTER-spine-wire-v1`; over plaintext TCP there is no outer transport binding.
-2. **The mesh session handshake (`spine-mesh-noise-v2\0`) has had no independent external cryptographic review.** Stage 8 replaced the legacy 2-message handshake (`spine-mesh-hs-v1`) with a 3-message Noise XX-style hybrid X25519 + ML-KEM-768 + Ed25519 handshake (`src/spine-session/src/handshake.rs`) providing identity hiding, canonical strict Ed25519 verification, Msg 3 key confirmation, automatic HKDF key ratcheting every `2^20` frames, and QUIC TLS 1.3 channel binding (`EXPORTER-spine-mesh-v2`). Independent external review (`HANDSHAKE-REVIEW.md`, `docs/CRYPTO_REVIEW_PACKET.md`) and machine-checked Tamarin proof execution (`formal/tamarin/README.md`) remain open external prerequisites before relying on `spine-session` for untrusted Internet deployments.
+2. **The mesh session handshake (`spine-mesh-noise-v2\0`) has had no independent external cryptographic review.** Stage 8 replaced the legacy 2-message handshake (`spine-mesh-hs-v1`) with a 3-message Noise XX-style hybrid X25519 + ML-KEM-768 + Ed25519 handshake (`src/spine-session/src/handshake.rs`) providing identity hiding, canonical strict Ed25519 verification, Msg 3 key confirmation, automatic HKDF key ratcheting every `2^20` frames, and QUIC TLS 1.3 channel binding (`EXPORTER-spine-mesh-v2`). Its symbolic model (`formal/tamarin/SpineKeyExchange.spthy`) is machine-checked by **Tamarin Prover 1.12.0 + Maude 3.4** (`8/8` lemmas verified, `0` warnings, gated in CI job `formal-tamarin`), but independent external cryptographic review of the Rust implementation (`HANDSHAKE-REVIEW.md`, `docs/CRYPTO_REVIEW_PACKET.md`) remains an open prerequisite before relying on `spine-session` for untrusted Internet deployments or flipping `[authority] mode` from `off` to `required`.
 3. **The log in a resolve answer is only as long as the node holds it.** `NameResolution::Resolved` carries the node's succession log and `retired`, `compromised`, and `revoked` carry their evidence (`docs/spec/00-wire.md` 12.5); `StaleCache` entries revalidate over the mesh before falling back, equivocation log pairs propagate over the mesh so compromised names return `NameResolution::Compromised`, rotated current keys can authorize `delete_resource`, and `POST /v1/resources` accepts an optional `succession_log`. What remains: a node that is partitioned or behind holds a shorter log than exists (`02-names.md` 10.8), and a client holding no superseding entry accepts a record signed by an older key if the record carries no head claim (10.6).
 4. **Publisher keys are free to mint, so per-publisher quotas bound a key, not a party.** A `did:` name is a fresh Ed25519 key. Optional Argon2id admission stamps (`namespace.capability_admission_bits`, off by default) price capability publication per key/epoch; without them, an adversary with many keys is bounded only by the global store and admission limits.
 5. **Tombstones survive restarts via `BackendReplicaStore`, but an evicted tombstone still allows resurrection until expiry.** Replicated records and tombstones persist in `spine-mesh-replicas-v1` when `records_path` is set; tombstones are capped at half of `RecordStore` capacity and evicted only when no live record remains. Only a `retire` succession-log entry is permanent for verifiers holding the log.
@@ -35,8 +35,8 @@ Rule, from `SpineConfig::validate` (`src/spine-core/src/config.rs:562-598`):
 - A `server.host` that is not loopback is **refused at start-up** unless `tls.mutual_tls` is on or `server.allow_unauthenticated_remote = true`. Server-only TLS does not satisfy the rule. Setting the flag is the operator stating that the network is trusted: with the flag, TLS off and a wide bind, the native port is plaintext and open to anyone who can reach it.
 - The mesh listener binds `server.host`, so a non-loopback host exposes it; the metrics listener binds `server.metrics_host` (`ServerConfig::metrics_bind_host`), which is loopback unless set, and a non-loopback value is refused unless `allow_unauthenticated_remote = true` (`SpineConfig::validate`). Mutual TLS covers neither: the metrics listener has no authentication, and the mesh listener has its own handshake.
 - A `research` build also binds a cluster listener on `server.host`, with no TLS and no authentication. Mutual TLS does not protect it, so in that build a non-loopback host is refused unless `server.allow_unauthenticated_remote = true` (`SpineConfig::validate`; verification log, `de83cf7`), and `authority.mode = "required"` is refused (`AuthorityConfig::validate_for_node`). `spine init --tls` writes a loopback bind (`6626afc`).
-- TLS applies to native TCP and to the WebSocket port. A build with `--features quic` refuses to start when `tls.enabled` is true (`main.rs` `anyhow::ensure!(!config.tls.enabled, ...)`), because the QUIC listener cannot enforce the TLS policy; it uses an ephemeral certificate that clients cannot obtain, and there is no QUIC client in the SDK. QUIC is not built by default and no CI job exercises it.
-- With mutual TLS, authentication is an X.509 client certificate. A client may also prove that it holds an Ed25519 key with `IDENTIFY` (`docs/spec/00-wire.md` 6.6); the daemon records the key for the life of the connection and logs it at debug level, and it grants nothing, except that in `audit` and `required` an `AUTH_REQUEST` on an identified connection must be signed by that key: an identified and an anonymous client get the same answers to a plain request. The proof is not bound to the channel, so a relay can carry it; keys are free to mint, so they are never a metric label. There is no per-client role.
+- TLS applies to native TCP and to the WebSocket port. In a build with `--features quic`, the optional native QUIC listener loads the operator's configured server-auth TLS certificate chain and private key (`QuicEndpointBuilder::build_server_with_cert_chain`, `d743ec7`) when `tls.enabled` is true and `tls.mutual_tls` is false, and still refuses to start under `tls.mutual_tls` so QUIC cannot downgrade mTLS enforcement.
+- With mutual TLS, authentication is an X.509 client certificate. A client may also prove that it holds an Ed25519 key with `IDENTIFY` (`docs/spec/00-wire.md` 6.6); on TLS 1.3 and QUIC connections the proof binds to the outer transport via RFC 5705 exporter `EXPORTER-spine-wire-v1` (`2d61f18`), while over plaintext TCP there is no outer channel binding. In `audit` and `required` modes an `AUTH_REQUEST` on an identified connection must be signed by that key; keys are never a metric label and there is no per-client role outside Layer 3 grants.
 - Certificate rotation requires a restart (`docs/NATIVE_OPERATIONS.md`).
 
 ## Adversary tiers
@@ -45,14 +45,14 @@ Rule, from `SpineConfig::validate` (`src/spine-core/src/config.rs:562-598`):
 
 **Capabilities**: packet capture, timing analysis, traffic correlation.
 **Enforced today**: native wire, only if TLS is enabled; mesh, always (the daemon uses the encrypted TCP transport, `namespace.rs:232`). Metrics, `/ready` and the gateway use plain HTTP unless fronted by something else.
-**Residual**: message sizes and timing are visible on both paths; the mesh handshake sends both identities and signatures in clear (no identity hiding). The Chameleon encoder and latent codec exist only in `research/spine-protocol-research` and are not a mitigation.
+**Residual**: message sizes and timing are visible on both paths. Under `spine-mesh-noise-v2\0`, peer identities and signatures are encrypted under the hybrid ephemeral secret and hidden from passive wire observers (`handshake.rs::tests::identities_are_hidden_from_passive_wire_observers`); an active initiator still learns `id_R` in Msg 2. The Chameleon encoder and latent codec exist only in `research/spine-protocol-research` and are not a mitigation.
 
 ### Tier 2: active network attacker (man in the middle)
 
 **Capabilities**: injection, replay, connection hijacking.
 **Enforced today**:
 - Native wire with TLS: rustls authenticates the server certificate; with mutual TLS it authenticates the client. Without TLS nothing authenticates anything.
-- Mesh: signed ephemeral ML-KEM-768 exchange with Ed25519 identity signatures (`handshake.rs` `Initiator::start_with_rng`, `Initiator::finish`, `Responder::accept_with_rng`), HKDF-SHA-256 key derivation with a per-direction key, and AES-256-GCM frames with a strict counter that is also the AAD (`Session::seal` `:483`, `Session::open` `:509`). Signatures are verified with `verify_strict` (`handshake.rs:168`).
+- Mesh: 3-message Noise XX-style hybrid ephemeral X25519 + ML-KEM-768 exchange with encrypted canonical Ed25519 identity signatures (`handshake.rs` `Initiator::start`/`respond`, `Responder::accept`, `ResponderPending::finish`), Msg 3 32-byte key confirmation tag, HKDF-SHA-256 directional key derivation with `2^20`-frame forward-secret ratcheting, and AES-256-GCM frames with a strict `u64` counter that is also the AAD (`Session::seal`, `Session::open`). Signatures use `verify_strict` plus canonical `y < 2^255 - 19` checks, and small-order X25519 outputs are rejected (`WeakKey`).
 **Residual**: see "Deployed mesh handshake" for what the handshake does not give, and risk 2 for the lack of external review.
 
 ### Tier 3: compromised or malicious peer node
@@ -90,8 +90,8 @@ Each threat gives the asset, the adversary, what is enforced today and where, an
 
 - **Asset**: as N2.
 - **Adversary**: a party able to terminate TLS.
-- **Enforced** (library only; the daemon uses TCP): the QUIC client no longer accepts any certificate; it verifies against an empty set that a deployment fills with `QuicNameTransport::trust_certificate` (`mesh_quic.rs:252`). The key proved by the first-stream handshake is kept for the connection and passed to the handlers for every stream; application calls over QUIC require the connection key to equal the signed recipient key.
-- **Residual**: the handshake is not bound to the TLS channel, so a party that can terminate TLS with a certificate the client trusts can relay a genuine peer's handshake and sit in the middle; closing it needs a channel-context input in `spine-session`, which is not implemented. Since the daemon does not use these transports, the exposure is to anyone who builds on the library.
+- **Enforced** (library-tested; the daemon uses TCP by default): `QuicNameTransport` verifies server certificates against `trust_certificate` (or connects CA-free by key via `QuicNameTransport::connect_to_key`), binds the `spine-mesh-noise-v2\0` handshake prologue to the enclosing TLS 1.3 session via RFC 5705 exporter `EXPORTER-spine-mesh-v2`, keeps the authenticated peer key across all streams, and evicts pooled connections when `set_identity` changes a pin (O14). `WsNameTransport` requires `Security::Encrypted` with key pinning for `Application` RPC and evicts pooled pins on `set_identity`.
+- **Residual**: `QuicNameTransport` and `WsNameTransport` are exercised by `spine-mesh` integration tests rather than enabled by default in `spine-core`; QUIC flow-control windows stay at quinn defaults; and the `spine-mesh-noise-v2\0` Rust implementation still awaits independent external cryptographic review.
 
 ### N4. Name records: forgery, staleness, revocation
 
@@ -220,22 +220,22 @@ What the work of 2026-12-07 and 2026-12-08 changed in the text above. Every item
 
 ## Deployed mesh handshake
 
-Source: `src/spine-session/src/handshake.rs` (`spine-mesh-hs-v1`); full description in `HANDSHAKE-REVIEW.md`. **Not externally reviewed.**
+Source: `src/spine-session/src/handshake.rs` (`spine-mesh-noise-v2\0`); full specification in `HANDSHAKE-REVIEW.md` and `docs/spec/01-session.md`. Machine-checked in Tamarin Prover 1.12.0 (`formal/tamarin/SpineKeyExchange.spthy`, 8/8 lemmas verified, CI job `formal-tamarin`); **not yet independently reviewed by an external cryptographer**.
 
 | Role | Primitive |
-|---|---|
-| Key exchange / KEM | Ephemeral ML-KEM-768 (no Diffie-Hellman; no hybrid) |
-| Signature | Ed25519 verified with `verify_strict` (`handshake.rs:168`; name records `spine-name/src/record.rs`; agent identities `spine-mesh/src/identity.rs`; `spine-authority` grants, invocations, receipts and revocations). An audit found no other Ed25519 verification site in `src/` at the time; not repeated for this document beyond a search of `verify` and `verify_strict` calls. |
-| KDF | HKDF-SHA-256, salt = SHA-256 of both handshake messages, one key per direction |
-| AEAD | AES-256-GCM, counter nonce, counter as AAD |
+| --- | --- |
+| Key exchange / KEM | Hybrid ephemeral X25519 (RFC 7748, small-order zero-output rejected) + ephemeral ML-KEM-768 (FIPS 203, `ml-kem 0.2` with `zeroize`) |
+| Signature | Ed25519 verified with `verify_strict` + RFC 8032 §5.1.3 canonical `y < 2^255 - 19` check (`handshake.rs`, `spine-name/src/record.rs`, `spine-mesh/src/identity.rs`, `spine-authority`) |
+| KDF & Ratchet | HKDF-SHA-256 (`MixKey`, Msg 3 confirmation tag, directional split, session exporter, automatic `2^20`-frame forward-secret key ratcheting) |
+| AEAD | AES-256-GCM, 96-bit counter nonce (`0^32 \|\| u64_be(counter)`), 8-byte counter as AAD, overflow refusal (`CounterExhausted`) |
+| Channel binding | Optional `channel_context` prologue mixed into `h_0` (RFC 5705 `EXPORTER-spine-mesh-v2` over QUIC) |
 
-Properties the code does not provide:
-- No key confirmation: no message under the session keys is exchanged or required to finish the handshake.
-- No identity hiding: both identities and signatures travel in clear.
-- No rekeying; a session uses its two keys for its lifetime.
-- The initiator signature covers only its label, ephemeral key and identity (`Initiator::start_with_rng`, `:218-222`), not the responder, so a recorded first message is replayable; a replayed hello makes the responder complete the handshake, and the replayer cannot derive session keys (module docs, `handshake.rs:52-58`).
-- Authentication is classical (Ed25519); only the key exchange is post-quantum.
-- No binding to an outer channel (N3).
+Residual properties and concessions (see `HANDSHAKE-REVIEW.md` §5):
+- Authentication is classical (Ed25519); only the key exchange is hybrid post-quantum.
+- Responder performs X25519 + ML-KEM-768 encapsulation + Ed25519 signing on an unauthenticated Msg 1 (bounded by transport connection semaphores and handshake deadlines, no stateless cookie).
+- Active initiator learns `id_R` in Msg 2 (passive wire observers see neither `id_I` nor `id_R`).
+- No ciphersuite negotiation (exact `PROTOCOL_LABEL` equality).
+- One node Ed25519 key signs name records, mesh envelopes (`spine-mesh-envelope-v3\0`), and session transcripts (`spine-session-*-v2\0`), separated by NUL-terminated domain labels.
 
 ## Not deployed / research
 
@@ -250,7 +250,7 @@ The following are not in the default daemon and are retained as design or resear
 
 1. ML-KEM-768, Ed25519, SHA-256, HKDF and AES-256-GCM assumptions hold for the mesh handshake; rustls and the platform trust store behave for TLS.
 2. The operating system's CSPRNG is sound (`OsRng` in `handshake.rs`).
-3. Rust memory safety holds in the dependency tree; `unsafe` kernel and FFI paths have not been run under Miri or sanitizers (open item of Stage 12).
+3. Rust memory safety holds in the dependency tree; workspace `unsafe` / FFI paths have been audited and dynamically tested under `cargo +nightly miri` (`docs/UNSAFE_AUDIT.md`, covering `spine-cbor`, `spine-ffi`, `spine-stream`, `spine-transport`, and `research/spine-kernel`, with external `scraper` and Windows IOCP limitations documented).
 4. Clocks agree within the 300 s skew the name layer allows.
 5. An operator who sets `allow_unauthenticated_remote` has a network that is trusted.
 6. The host's file permissions protect the state directory.
@@ -291,7 +291,7 @@ Earlier text here promised revocation "via directory", stake-based Sybil respons
 - The `research` feature build of the daemon (cluster listener, human transpiler, knowledge broadcast) and everything under `research/`.
 - The Go, Python, JS, browser and fuzz code, which no CI job builds; `extension/`, which talks to a port nothing listens on.
 - The MCP and gRPC bridges beyond the statement in `docs/NATIVE_OPERATIONS.md` that the MCP adapter is read-only.
-- Memory safety of `unsafe` kernel and FFI paths; formal models in `formal/` (written, not executed as proofs).
+- External C/Python/Go consumers and OS-level FFI/IOCP paths outside the dynamic Miri coverage in `docs/UNSAFE_AUDIT.md`; historical unexecuted TLA+ specs under `formal/tla/` (by contrast, `formal/tamarin/SpineKeyExchange.spthy` is machine-checked in CI `formal-tamarin`).
 - Hardware backends (`IbVerbsRdma`, `GpuDirectRdma`, io_uring), which are typed stubs that return explicit unsupported errors (see the marker table in `SECURITY_AUDIT.md`).
 - Timing and side channels; traffic analysis resistance; load and sustained-resource behaviour.
 - Anything about deployments: operating system hardening, container isolation, network egress policy.

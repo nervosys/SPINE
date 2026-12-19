@@ -28,7 +28,7 @@ The client to daemon path: the SDK, the CLI, the gateway and the FFI, Go and Pyt
 
 ### 1.4 Security non-goals
 
-This layer provides no confidentiality, no peer authentication and no replay protection. A frame is plaintext inside whatever carries it. The handshake can carry one client public key with a proof that the client holds its private key, and it gives every connection a random value (6.3, 6.6). The proof has no channel binding, so a relay can carry it (6.6). The daemon acts on the key in one place only: a connection that proved a key may carry only invocations by that key (8.5, rule 5). An `AUTH_REQUEST` carries a grant chain and a signed invocation with a request nonce, and a `RECEIPT` returns the node's signed statement (8.5, 8.6; 1.5, fourth step); a plain `REQUEST` carries neither.
+This layer provides no confidentiality, no peer authentication and no replay protection of its own. A frame is plaintext inside whatever carries it. The handshake can carry one client public key with a proof that the client holds its private key, and it gives every connection a random value (6.3, 6.6). Over TLS 1.3 and QUIC connections, `IDENTIFY` binds to the enclosing transport via RFC 5705 exporter `EXPORTER-spine-wire-v1` (`2d61f18`); over plaintext TCP there is no outer channel binding, so a relay can carry it (6.6). The daemon acts on the key in one place only: a connection that proved a key may carry only invocations by that key (8.5, rule 5). An `AUTH_REQUEST` carries a grant chain and a signed invocation with a request nonce, and a `RECEIPT` returns the node's signed statement (8.5, 8.6; 1.5, fourth step); a plain `REQUEST` carries neither.
 
 Where protection comes from today:
 

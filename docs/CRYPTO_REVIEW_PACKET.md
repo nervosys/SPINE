@@ -1,34 +1,126 @@
-# Custom mesh handshake review packet
+# SPINE cryptographic review packet (`spine-mesh-noise-v2\0`)
 
-Corrected 2026-11-20 against the source at 3d58059; file paths updated after the handshake moved to `spine-session` and the mesh to `spine-mesh`. Line numbers are as of 3d58059 and may have shifted.
+Updated 2026-12-18 against the `3.0.0` release candidate on branch
+`completion/agent-web` (`babffca`, verified across 17/17 CI jobs including
+`formal-tamarin`).
 
-This prepares independent review of the development checkout. It is not an audit certificate. The candidate's source digest, toolchain, base commit and dirty state are in `provenance.json`; match that digest to the reviewed snapshot. Implementation evidence is in [the completion status](COMPLETION_STATUS.md). Reviewing the linked sources requires the matching repository checkout; the native archive carries binaries and documentation, not a full source tree.
+This document prepares an independent external cryptographic review of the
+deployed `3.0.0` stack. It is not an audit certificate. Every candidate archive
+carries `provenance.json` (source commit, toolchain, dirty state, checksums);
+match that commit to the reviewed source checkout before recording findings.
+Implementation evidence is in [the completion status](COMPLETION_STATUS.md) and
+the verification log of [COMPLETION_PLAN.md](../COMPLETION_PLAN.md).
 
-## Sources and deployed path
+## 1. Deployed cryptographic paths in scope
 
-The custom construction in [handshake.rs](../src/spine-session/src/handshake.rs) combines ephemeral ML-KEM-768, Ed25519 identity signatures, a SHA-256 transcript, HKDF-SHA256 direction labels, and AES-256-GCM frames with ordered counters authenticated as AEAD associated data. Ed25519 verification uses `verify_strict`; the handshake has no key confirmation, no rekeying, and sends both identities in clear (see [HANDSHAKE-REVIEW.md](../HANDSHAKE-REVIEW.md)). Ed25519 authentication is classical; ML-KEM alone does not establish post-quantum authentication, certification, or a reviewed hybrid construction.
+### Mesh session channel (`spine-session` + `spine-mesh`)
 
-Mesh transport integration is in [mesh_tcp.rs](../src/spine-mesh/src/mesh_tcp.rs) and [namespace.rs](../src/spine-core/src/namespace.rs). Native origin Rustls policy is separate, in [tls.rs](../src/spine-core/src/tls.rs). The native client wire (spine-wire v1, `docs/spec/00-wire.md`) contains no SPINE cryptography: its confidentiality and authentication come from TLS alone, and the Rustls policy above is the only protection to review there. The Chameleon key, latent-space encoding, protocol morphing, padding and pre-shared-key AES-GCM that earlier versions carried on that wire were removed on 2026-11-21. What remains of the Chameleon key and latent codec is experimental code in `research/spine-protocol-research`, which is not on any wire and is not in scope for this review; it does not substitute for authenticated transport protection.
+- **Protocol (`spine-mesh-noise-v2\0`):** 3-message Noise XX-style hybrid
+  ephemeral X25519 + ephemeral ML-KEM-768 (FIPS 203, `ml-kem 0.2` with
+  `zeroize`) handshake in [handshake.rs](../src/spine-session/src/handshake.rs)
+  (full specification in [HANDSHAKE-REVIEW.md](../HANDSHAKE-REVIEW.md) and
+  [01-session.md](spec/01-session.md)). Legacy `spine-mesh-hs-v1` peers are
+  rejected with `WrongProtocol`.
+- **Properties implemented:** peer identity hiding (both `id_R` and `id_I` plus
+  signatures encrypted under the hybrid ephemeral secret), RFC 8032 §5.1.3
+  canonical Ed25519 public-key checks and `verify_strict`, constant-time
+  small-order X25519 rejection (`WeakKey`), Msg 3 32-byte HKDF key confirmation
+  tag, directional AES-256-GCM record layer with `u64` counter AAD and
+  overflow refusal (`CounterExhausted`), deterministic forward-secret HKDF key
+  ratcheting every `2^20` frames (`rekey_tx`/`rekey_rx`), and session key
+  exporter (`export_keying_material`).
+- **Symbolic formal proof:** [SpineKeyExchange.spthy](../formal/tamarin/SpineKeyExchange.spthy)
+  is machine-checked by **Tamarin Prover 1.12.0 + Maude 3.4** (`0` warnings,
+  `8/8` lemmas verified: executability, responder/initiator injective
+  agreement, PFS, classical-compromise hybrid secrecy, PQ-compromise hybrid
+  secrecy, and inductive ratchet forward secrecy), gated on every PR in CI job
+  `formal-tamarin`. Deterministic golden vectors are pinned in
+  [01-session.vectors.json](spec/01-session.vectors.json).
+- **Transport integration:** [mesh_tcp.rs](../src/spine-mesh/src/mesh_tcp.rs),
+  [mesh_ws.rs](../src/spine-mesh/src/mesh_ws.rs),
+  [mesh_quic.rs](../src/spine-mesh/src/mesh_quic.rs), and
+  [namespace.rs](../src/spine-core/src/namespace.rs).
+  - Every authenticated DHT dial pins the expected key via `PinBook`
+    (`pin_if_absent`, first claim stands; `[namespace.seed_keys]` pins seeds
+    from the first dial; only a bare unconfigured seed uses first-contact TOFU
+    once per process). Key mismatches fail closed with
+    `NameMeshError::PinMismatch`.
+  - Over QUIC, `QuicNameTransport` binds the handshake prologue to the outer
+    TLS 1.3 session via RFC 5705 exporter `EXPORTER-spine-mesh-v2` and supports
+    CA-free connect-to-a-key (`connect_to_key`). Over WebSocket,
+    `WsNameTransport` enforces encrypted key-pinned `Application` RPC and
+    evicts pooled connections on pin changes (`set_identity`).
 
-Application RPC is defined in [mesh.rs](../src/spine-mesh/src/mesh.rs), correlated in [naming_mesh.rs](../src/spine-mesh/src/naming_mesh.rs), and authorized/persisted in [tasks.rs](../src/spine-core/src/tasks.rs). The recipient key and agent ID are signed inside the application payload. Outgoing TCP pins the handshake key before application delivery, including reused connections. Incoming signed sender keys must match the authenticated connection. Worker allowlists apply before task/knowledge access. Non-application (DHT) dials are not pinned in this checkout: the only writer of the per-peer pin map, `set_identity` ([mesh_tcp.rs](../src/spine-mesh/src/mesh_tcp.rs) line 788), has no caller outside tests. Application messages refuse plaintext, unpinned bootstrap, and experimental mesh WebSocket/QUIC delivery.
+### Signed mesh envelopes, name layer, and authority
 
-## Trust and lifecycle
+- **Mesh envelopes (`spine-mesh-envelope-v3\0`):** deterministic CBOR
+  (`spine-cbor`) over `[id, from, to, timestamp_secs, timestamp_nanos, payload]`
+  in [mesh.rs](../src/spine-mesh/src/mesh.rs) (`MeshNode::signature_data`),
+  with all fixed `[u8; 32]` payload fields (`NameHello::public_key`,
+  `NameHelloAck::public_key`, `ApplicationMessage::{public_key, recipient_key}`,
+  `NameRecord::content_hash`) encoded as 32-byte CBOR `bstr` items. Replay
+  guard bounds `Application` RPCs to a 120 s window and 4,096 live entries.
+- **Native client wire (`spine-wire v1`):** deterministic CBOR frames over
+  Rustls TLS 1.3 ([tls.rs](../src/spine-core/src/tls.rs), explicit Ring
+  provider, optional mTLS + CRL; optional QUIC listener loads server-auth TLS
+  certificate chains via `QuicEndpointBuilder::build_server_with_cert_chain` and
+  refuses QUIC under `mutual_tls`). Native `IDENTIFY` carries RFC 5705 TLS
+  channel binding (`EXPORTER-spine-wire-v1`). `HELLO_ACK` remains unsigned and
+  `[authority] mode = "off"` remains the default until external cryptographic
+  review completes.
+- **Layer 3 authority & encrypted backups:** [spine-authority](../src/spine-authority)
+  (grants, delegation attenuation, 11-step verifier, revocations, receipts,
+  checked by `scripts/authority_v1.py`), node enforcement in
+  [authority.rs](../src/spine-core/src/authority.rs), and AES-256-GCM storage
+  backups (`spine-storage-backup-v1\0`) in [backup.rs](../src/spine-core/src/backup.rs).
 
-Bootstrap addresses supply reachability, not operator trust anchors. Self-signed peer identity does not establish publisher reputation, honest routing, Sybil resistance, or global availability. Signed records establish key ownership and sequence; signed hashes establish retrieved byte integrity, without certifying content meaning or wider provenance.
+### Out of scope (not deployed in default `3.0.0`)
 
-Rotation changes DID authority and requires authenticated operator updates to pins and allowlists. This checkout does not transfer old authority, automate encrypted key escrow, or establish complete secret erasure. Native clients of a coordinator share its mesh identity. The legacy cluster and diagnostics retain trusted-network boundaries; origin mTLS does not implement per-user scopes across those interfaces.
+`research/spine-protocol-research` (Chameleon, latent codecs) and
+`research/spine-crypto` (RLWE lattice, X3DH) are compiled out of default builds
+and make no security claims for `3.0.0`.
 
-[Native operations](NATIVE_OPERATIONS.md#connection-and-tls-policy) lists socket, frame, queue and codec bounds. A cancelled or failed mesh write retires its socket. Application requests are never silently replayed; query the original task UUID after an uncertain outcome. Read-only restart recovery permits deterministic work under the original owner and deadline. Component limits are not measured availability or a process-wide memory guarantee.
+## 2. Trust and lifecycle boundaries
 
-## Independent review checklist
+- Bootstrap seed addresses supply reachability, not operator trust anchors,
+  unless pinned in `[namespace.seed_keys]`. Self-signed peer identity does not
+  establish publisher reputation, honest routing, or Sybil resistance (optional
+  Argon2id PoW `namespace.capability_admission_bits` is off by default).
+- Key rotation for `did:` names is supported via pre-rotation succession logs
+  (`spine-name/src/succession.rs`, `logbook.rs`, persisted across restarts with
+  equivocation fail-closed detection); rotating the node's own transport key
+  still requires updating peer pins.
+- [NATIVE_OPERATIONS.md](NATIVE_OPERATIONS.md) documents socket, frame, queue,
+  and codec bounds; [UNSAFE_AUDIT.md](UNSAFE_AUDIT.md) documents the workspace
+  `unsafe`/FFI audit and dynamic Miri verification.
 
-- [ ] Assess authentication/secrecy goals, classical identity signatures, and the absence of a reviewed hybrid exchange.
-- [ ] Assess transcript/domain separation, direction and identity binding, key confirmation, bootstrap and recipient pins.
-- [ ] Assess replay/order handling, counter exhaustion, nonce/key lifecycle, errors and shutdown.
-- [ ] Assess randomness, stored key permissions, crash/restart behavior and realistic erasure claims.
-- [ ] Assess malformed-input handling and resource budgets across handshake, frames, codecs, queues, discovery and RPC.
-- [ ] Assess downgrade/transport selection, pooled identity changes, cancellation, redial and mixed-version behavior.
-- [ ] Assess application ownership, reply correlation, idempotence, recovery and allowlist changes independently of channel authentication.
-- [ ] Record reviewer, exact source digest, methodology, findings, residual risk and permitted deployment scope.
+## 3. Independent review checklist
 
-Automated regressions exercise signature/transcript failures, independent key establishment, authenticated frame ordering, incorrect pins, plaintext/bootstrap refusal, cancelled-write retirement, admission recovery and worker restart. They provide implementation evidence and do not replace independent review.
+- [ ] Audit `spine-mesh-noise-v2\0` hybrid X25519 + ML-KEM-768 key schedule,
+  transcript hashing (`MixHash`/`MixKey`), domain separation, identity hiding,
+  and classical Ed25519 authentication boundaries against
+  [HANDSHAKE-REVIEW.md](../HANDSHAKE-REVIEW.md) and
+  [handshake.rs](../src/spine-session/src/handshake.rs).
+- [ ] Cross-check the Rust implementation against the machine-checked Tamarin
+  Prover 1.12.0 model ([SpineKeyExchange.spthy](../formal/tamarin/SpineKeyExchange.spthy))
+  for model-to-code fidelity gaps.
+- [ ] Assess responder Msg 1 pre-authentication work (X25519 + ML-KEM +
+  Ed25519), error-oracle distinction in Msg 3, `MAX_CHANNEL_CONTEXT_BYTES`
+  enforcement, counter exhaustion, and `2^20`-frame HKDF ratcheting.
+- [ ] Assess randomness (`OsRng`), `ZeroizeOnDrop` coverage (`Initiator`,
+  `ResponderPending`, `Session`, `DecapsulationKey`, `SigningKey`), key file
+  permissions (`0600` on Unix), and single-key domain reuse across records,
+  envelopes, and handshake transcripts.
+- [ ] Assess RFC 5705 channel binding (`EXPORTER-spine-mesh-v2` on QUIC mesh,
+  `EXPORTER-spine-wire-v1` on native `IDENTIFY`), `PinBook` TOFU bounds, pooled
+  pin eviction, and downgrade/version-mismatch handling (`WrongProtocol`).
+- [ ] Assess readiness to flip default `[authority] mode` from `"off"` to
+  `"required"` and whether to sign `HELLO_ACK` (including transcript binding
+  and client trust-anchor ergonomics).
+- [ ] Record reviewer, exact reviewed commit digest, methodology, findings,
+  regression tests added, residual risk, and permitted deployment scope.
+
+Automated tests (`2,332` Linux/macOS, `2,331` Windows), conformance vector
+suites (`wire_v1.py`, `names_v1.py`, `authority_v1.py`, `objects_v1.py`),
+dynamic Miri checks, and symbolic Tamarin verification provide engineering
+evidence and do not replace independent external cryptographic review.
