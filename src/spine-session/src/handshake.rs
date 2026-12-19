@@ -74,7 +74,8 @@ use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
 use rand::rngs::OsRng;
 use rand::{CryptoRng, RngCore};
 use sha2::{Digest, Sha256};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Domain separator for the Noise XX hybrid handshake (`v2`).
 pub const PROTOCOL_LABEL: &[u8] = b"spine-mesh-noise-v2\0";
@@ -166,22 +167,15 @@ fn hex16(bytes: &[u8]) -> String {
     bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
-/// Constant-time check that `bytes` is not all-zero (RFC 7748 small-order check).
+/// Constant-time check that `bytes` is all-zero (RFC 7748 small-order check),
+/// backed by `subtle::ConstantTimeEq` compiler barriers.
 fn is_all_zero_ct(bytes: &[u8; 32]) -> bool {
-    let mut acc = 0u8;
-    for &b in bytes {
-        acc |= b;
-    }
-    acc == 0
+    bool::from(bytes.ct_eq(&[0u8; 32]))
 }
 
-/// Constant-time equality for 32-byte tags.
+/// Constant-time equality for 32-byte tags, backed by `subtle::ConstantTimeEq`.
 fn eq_ct(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+    bool::from(a.ct_eq(b))
 }
 
 /// RFC 8032 section 5.1.3 canonical Ed25519 `y < 2^255 - 19` check (P62).
@@ -414,8 +408,20 @@ impl Initiator {
 
     /// Begin a handshake bound to `channel_context` (e.g. RFC 5705 TLS 1.3
     /// exporter over QUIC) using the OS CSPRNG.
+    ///
+    /// Prefer [`Initiator::try_start_with_context`] when `channel_context` length
+    /// is caller-supplied and must be checked against [`MAX_CHANNEL_CONTEXT_BYTES`].
     pub fn start_with_context(signing: &SigningKey, channel_context: &[u8]) -> (Self, Vec<u8>) {
         Self::start_with_rng_and_context(signing, channel_context, &mut OsRng)
+    }
+
+    /// Checked variant of [`Initiator::start_with_context`] that refuses
+    /// channel-binding prologues exceeding [`MAX_CHANNEL_CONTEXT_BYTES`].
+    pub fn try_start_with_context(
+        signing: &SigningKey,
+        channel_context: &[u8],
+    ) -> Result<(Self, Vec<u8>), HandshakeError> {
+        Self::try_start_with_rng_and_context(signing, channel_context, &mut OsRng)
     }
 
     /// Deterministic test seam bounded on [`CryptoRng`], with empty channel context.
@@ -424,6 +430,22 @@ impl Initiator {
         rng: &mut R,
     ) -> (Self, Vec<u8>) {
         Self::start_with_rng_and_context(signing, &[], rng)
+    }
+
+    /// Checked deterministic test seam enforcing [`MAX_CHANNEL_CONTEXT_BYTES`].
+    pub fn try_start_with_rng_and_context<R: CryptoRng + RngCore>(
+        signing: &SigningKey,
+        channel_context: &[u8],
+        rng: &mut R,
+    ) -> Result<(Self, Vec<u8>), HandshakeError> {
+        if channel_context.len() > MAX_CHANNEL_CONTEXT_BYTES {
+            return Err(HandshakeError::Malformed);
+        }
+        Ok(Self::start_with_rng_and_context(
+            signing,
+            channel_context,
+            rng,
+        ))
     }
 
     /// Deterministic test seam bounded on [`CryptoRng`], with caller-supplied
@@ -507,7 +529,7 @@ impl Initiator {
         let dk = DecapsulationKey::<MlKem768Params>::from_bytes(&dk_encoded);
         let ct_typed =
             <ml_kem::Ciphertext<MlKem768>>::try_from(ct).map_err(|_| HandshakeError::Malformed)?;
-        let mlkem_ss = dk
+        let mut mlkem_ss = dk
             .decapsulate(&ct_typed)
             .map_err(|_| HandshakeError::KemFailure)?;
 
@@ -515,12 +537,13 @@ impl Initiator {
         hybrid_ikm[..32].copy_from_slice(&x25519_ss);
         hybrid_ikm[32..].copy_from_slice(mlkem_ss.as_slice());
         x25519_ss.zeroize();
+        mlkem_ss.zeroize();
 
         let mut k2 = self.state.mix_key(&hybrid_ikm);
         hybrid_ikm.zeroize();
 
         let h_before_resp = self.state.h;
-        let resp_plain = self.state.decrypt_and_hash(&k2, enc_resp)?;
+        let resp_plain = Zeroizing::new(self.state.decrypt_and_hash(&k2, enc_resp)?);
         k2.zeroize();
         if resp_plain.len() != ED25519_PUB + ED25519_SIG {
             return Err(HandshakeError::Malformed);
@@ -634,7 +657,7 @@ impl Responder {
         channel_context: &[u8],
         rng: &mut R,
     ) -> Result<ResponderReply, HandshakeError> {
-        if msg1.len() > MAX_HANDSHAKE_BYTES {
+        if msg1.len() > MAX_HANDSHAKE_BYTES || channel_context.len() > MAX_CHANNEL_CONTEXT_BYTES {
             return Err(HandshakeError::Malformed);
         }
         let mut cursor = 0;
@@ -670,7 +693,7 @@ impl Responder {
         let ek_encoded = <Encoded<EncapsulationKey<MlKem768Params>>>::try_from(ek_bytes)
             .map_err(|_| HandshakeError::KemFailure)?;
         let ek = EncapsulationKey::<MlKem768Params>::from_bytes(&ek_encoded);
-        let (ct, mlkem_ss) = ek
+        let (ct, mut mlkem_ss) = ek
             .encapsulate(rng)
             .map_err(|_| HandshakeError::KemFailure)?;
         let ct_bytes = ct.to_vec();
@@ -682,6 +705,7 @@ impl Responder {
         hybrid_ikm[..32].copy_from_slice(&x25519_ss);
         hybrid_ikm[32..].copy_from_slice(mlkem_ss.as_slice());
         x25519_ss.zeroize();
+        mlkem_ss.zeroize();
 
         let mut k2 = state.mix_key(&hybrid_ikm);
         hybrid_ikm.zeroize();
@@ -738,7 +762,7 @@ impl ResponderPending {
         }
 
         let h_before_init = self.state.h;
-        let init_plain = self.state.decrypt_and_hash(&self.k3, enc_init)?;
+        let init_plain = Zeroizing::new(self.state.decrypt_and_hash(&self.k3, enc_init)?);
         if init_plain.len() != ED25519_PUB + ED25519_SIG + CONFIRM_LEN {
             return Err(HandshakeError::Malformed);
         }
@@ -1243,5 +1267,28 @@ mod tests {
             Err(HandshakeError::CounterExhausted)
         ));
         assert_eq!(a.rx_counter, u64::MAX);
+    }
+
+    #[test]
+    fn oversized_channel_context_is_rejected_at_max_bound() {
+        let alice = key(1);
+        let bob = key(2);
+        let exact = [0x5au8; MAX_CHANNEL_CONTEXT_BYTES];
+        let (init, msg1) = Initiator::try_start_with_context(&alice, &exact).unwrap();
+        let rep = Responder::accept_with_context(&bob, &msg1, &exact).unwrap();
+        let fin = init
+            .respond(&rep.reply, Some(&bob.verifying_key().to_bytes()))
+            .unwrap();
+        assert!(rep.pending.finish(&fin.confirm, None).is_ok());
+
+        let too_long = [0x5au8; MAX_CHANNEL_CONTEXT_BYTES + 1];
+        assert_eq!(
+            Initiator::try_start_with_context(&alice, &too_long).unwrap_err(),
+            HandshakeError::Malformed
+        );
+        assert_eq!(
+            Responder::accept_with_context(&bob, &msg1, &too_long).unwrap_err(),
+            HandshakeError::Malformed
+        );
     }
 }

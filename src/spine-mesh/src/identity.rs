@@ -67,14 +67,14 @@ impl std::fmt::Debug for Ed25519Keypair {
     }
 }
 impl Ed25519Keypair {
-    /// Generate a new random keypair using a CSPRNG.
+    /// Generate a new random keypair using the OS CSPRNG (`OsRng`).
     pub fn generate() -> Self {
+        use zeroize::Zeroizing;
         // ed25519-dalek 3 takes a rand_core 0.10 RNG in `SigningKey::generate`,
-        // while the workspace uses rand 0.8: draw the 32-byte seed ourselves.
-        let mut seed = [0u8; ED25519_SEED_LEN];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut seed);
+        // while the workspace uses rand 0.8: draw the 32-byte seed from OsRng.
+        let mut seed = Zeroizing::new([0u8; ED25519_SEED_LEN]);
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, seed.as_mut());
         let signing_key = SigningKey::from_bytes(&seed);
-        seed.fill(0);
         let cached_pub = signing_key.verifying_key().to_bytes();
         Self {
             signing_key,
@@ -82,9 +82,12 @@ impl Ed25519Keypair {
         }
     }
 
-    /// Create a keypair from a known 32-byte seed (deterministic).
-    pub fn from_seed(seed: [u8; ED25519_SEED_LEN]) -> Self {
+    /// Create a keypair from a known 32-byte seed (deterministic), scrubbing
+    /// the local stack copy immediately after constructing the key.
+    pub fn from_seed(mut seed: [u8; ED25519_SEED_LEN]) -> Self {
+        use zeroize::Zeroize;
         let signing_key = SigningKey::from_bytes(&seed);
+        seed.zeroize();
         let cached_pub = signing_key.verifying_key().to_bytes();
         Self {
             signing_key,
@@ -177,8 +180,10 @@ impl SigningIdentity {
 
     /// Create from a deterministic seed (key recovery, tests). The agent id is
     /// [`AgentId::from_public_key`] of the seed's public key (self-certifying).
-    pub fn from_seed(name: &str, seed: [u8; 32]) -> Self {
+    pub fn from_seed(name: &str, mut seed: [u8; 32]) -> Self {
+        use zeroize::Zeroize;
         let keypair = Ed25519Keypair::from_seed(seed);
+        seed.zeroize();
         Self {
             agent_id: AgentId::from_public_key(keypair.public_key()),
             keypair,

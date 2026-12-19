@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use spine_storage::{
     migrate_storage, schema_version, StorageBackend, CURRENT_SCHEMA_VERSION, META_NAMESPACE,
 };
+use zeroize::Zeroizing;
 
 /// Domain-separation prefix for encrypted node storage backup AAD.
 pub const BACKUP_AAD_DOMAIN: &[u8] = b"spine-storage-backup-v1\0";
@@ -171,7 +172,7 @@ pub fn export_encrypted_backup(
         schema_version: version,
         namespaces: ns_blocks,
     };
-    let plaintext = encode_payload(&payload)?;
+    let plaintext = Zeroizing::new(encode_payload(&payload)?);
 
     let mut header_prefix = [0u8; 5];
     header_prefix[..4].copy_from_slice(MAGIC);
@@ -224,17 +225,19 @@ fn decrypt_and_decode(blob: &[u8], key: &[u8; 32]) -> Result<(BackupPayload, usi
 
     let cipher = Aes256Gcm::new_from_slice(key).expect("32-byte AES-256 key");
     let aad = aad_for(&header_prefix);
-    let plaintext = cipher
-        .decrypt(
-            nonce,
-            Payload {
-                msg: ciphertext,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| {
-            anyhow::anyhow!("backup authentication failed: wrong key or tampered archive")
-        })?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| {
+                anyhow::anyhow!("backup authentication failed: wrong key or tampered archive")
+            })?,
+    );
     let plaintext_len = plaintext.len();
     let payload = decode_payload(&plaintext).context("decoding backup payload")?;
     if payload.schema_version > CURRENT_SCHEMA_VERSION {

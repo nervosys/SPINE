@@ -19,6 +19,7 @@ hkdf = "0.12"
 curve25519-dalek = "5"
 ml-kem = { version = "0.2", features = ["zeroize"] }
 ed25519-dalek.workspace = true
+subtle = "2"
 zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
