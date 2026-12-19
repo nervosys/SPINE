@@ -471,6 +471,7 @@ impl AuthorityNode {
             has_path || has_feed,
             "attach_revocations needs either a local revocations_path or a Layer 2 revocations_feed_name"
         );
+        gate.set_revocation_sources(has_path, has_feed);
         self.revocations = Some(revocations);
         if has_path {
             self.reload_revocations(now).map(|_| ()).map_err(|e| {

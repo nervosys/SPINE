@@ -694,6 +694,44 @@ struct GateRevocations {
     count: usize,
     /// Last accepted signed feed head per publisher: `(sequence, digest, as_of)`.
     feed_heads: BTreeMap<PublicKey, (u64, [u8; 32], u64)>,
+    /// Completeness time stated by [`AuthorityGate::refresh_revocations`];
+    /// it counts for every source.
+    general_as_of: Option<u64>,
+    /// Completeness time of the local source (last successful load).
+    local_as_of: Option<u64>,
+    /// Completeness time of the signed feed (newest accepted head).
+    feed_as_of: Option<u64>,
+    /// The local source is configured, so its freshness gates the data.
+    local_required: bool,
+    /// The signed feed is configured, so its freshness gates the data.
+    feed_required: bool,
+}
+
+impl GateRevocations {
+    /// Recomputes `set.as_of`, the time judged against the staleness bounds.
+    /// With no source declared it is the newest time any writer stated. With
+    /// sources declared it is the OLDEST of them, and a declared source that
+    /// has never loaded makes it unknown (every invocation is refused at
+    /// step 8).
+    fn recompute_as_of(&mut self) {
+        fn newest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            }
+        }
+        let local = newest(self.local_as_of, self.general_as_of);
+        let feed = newest(self.feed_as_of, self.general_as_of);
+        self.set.as_of = match (self.local_required, self.feed_required) {
+            (false, false) => newest(local, feed),
+            (true, false) => local,
+            (false, true) => feed,
+            (true, true) => match (local, feed) {
+                (Some(l), Some(f)) => Some(l.min(f)),
+                _ => None,
+            },
+        };
+    }
 }
 
 impl RevocationView for GateRevocations {
@@ -914,6 +952,22 @@ impl AuthorityGate {
         state.set.revoke(id);
     }
 
+    /// Declares which revocation sources this gate relies on: the local
+    /// source (`revocations_path`) and the signed feed (`revocations_feed_name`).
+    /// Once any is declared, the data counts as complete only as of the OLDEST
+    /// declared source, and a declared source that has not loaded yet counts as
+    /// never fresh. With none declared (the default) the newest time any caller
+    /// stated is used. Call before the gate is shared.
+    pub fn set_revocation_sources(&mut self, local: bool, feed: bool) {
+        let mut state = self
+            .revocations
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.local_required = local;
+        state.feed_required = feed;
+        state.recompute_as_of();
+    }
+
     /// Replaces the staleness bounds of step 8. Call before the gate is shared.
     pub fn set_revocation_bounds(&mut self, bounds: RevocationBounds) {
         self.settings.revocation_bounds = bounds;
@@ -963,8 +1017,11 @@ impl AuthorityGate {
                 .or_default()
                 .push(record);
         }
-        let newest = state.set.as_of.map_or(as_of, |current| current.max(as_of));
-        state.set.as_of = Some(newest);
+        let newest = state
+            .local_as_of
+            .map_or(as_of, |current| current.max(as_of));
+        state.local_as_of = Some(newest);
+        state.recompute_as_of();
         Ok(state.count)
     }
 
@@ -1059,10 +1116,10 @@ impl AuthorityGate {
             (head.body.sequence, head.body.digest, head_as_of),
         );
         let newest = state
-            .set
-            .as_of
+            .feed_as_of
             .map_or(head_as_of, |current| current.max(head_as_of));
-        state.set.as_of = Some(newest);
+        state.feed_as_of = Some(newest);
+        state.recompute_as_of();
         Ok((state.count, head_as_of))
     }
 
@@ -1100,8 +1157,11 @@ impl AuthorityGate {
             .revocations
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let newest = state.set.as_of.map_or(as_of, |current| current.max(as_of));
-        state.set.as_of = Some(newest);
+        let newest = state
+            .general_as_of
+            .map_or(as_of, |current| current.max(as_of));
+        state.general_as_of = Some(newest);
+        state.recompute_as_of();
     }
 
     /// The time as of which the revocation set was last stated complete.
@@ -2010,6 +2070,83 @@ mod tests {
         // The time never moves back.
         fresh_gate.refresh_revocations(NOW - 50);
         assert_eq!(fresh_gate.revocations_as_of(), Some(NOW));
+    }
+
+    /// A gate with the revocation sources declared, bounds left at 0.
+    fn gate_with_sources(world: &World, local: bool, feed: bool) -> AuthorityGate {
+        let mut gate = AuthorityGate::single_user(public(&world.node), Default::default());
+        gate.set_revocation_sources(local, feed);
+        gate
+    }
+
+    fn feed_head_at(gate: &AuthorityGate, as_of: u64) {
+        let publisher = key(42);
+        let head = FeedHead::issue(&publisher, 1, as_of, &[]).unwrap();
+        gate.load_revocation_feed(&head, Vec::new(), public(&publisher), NOW)
+            .unwrap();
+    }
+
+    fn is_stale(world: &World, gate: &AuthorityGate, nonce: u8) -> bool {
+        let command = BrowserCommand::NamespaceStatus;
+        match world.attempt_on(gate, &command, world.body(&command, nonce)) {
+            Ok(_) => false,
+            Err(refusal) => {
+                assert_eq!(
+                    refusal.cause(),
+                    RefusalCause::Verification(Denial::RevocationDataStale)
+                );
+                true
+            }
+        }
+    }
+
+    #[test]
+    fn revocation_freshness_is_judged_against_the_oldest_configured_source() {
+        let world = World::new();
+
+        // Both configured, local fresh, feed never loaded: stale.
+        let gate = gate_with_sources(&world, true, true);
+        gate.add_revocation_records(Vec::new(), NOW).unwrap();
+        assert_eq!(gate.revocations_as_of(), None);
+        assert!(is_stale(&world, &gate, 1));
+
+        // Both configured, feed old, local fresh: stale.
+        feed_head_at(&gate, NOW - 5);
+        assert_eq!(gate.revocations_as_of(), Some(NOW - 5));
+        assert!(is_stale(&world, &gate, 2));
+
+        // Both configured, feed fresh, local never loaded: stale.
+        let gate = gate_with_sources(&world, true, true);
+        feed_head_at(&gate, NOW);
+        assert!(is_stale(&world, &gate, 3));
+
+        // Both fresh: not stale.
+        let gate = gate_with_sources(&world, true, true);
+        gate.add_revocation_records(Vec::new(), NOW).unwrap();
+        feed_head_at(&gate, NOW);
+        assert_eq!(gate.revocations_as_of(), Some(NOW));
+        assert!(!is_stale(&world, &gate, 4));
+    }
+
+    #[test]
+    fn a_single_configured_revocation_source_behaves_as_before() {
+        let world = World::new();
+
+        let local_only = gate_with_sources(&world, true, false);
+        assert!(is_stale(&world, &local_only, 1));
+        local_only.add_revocation_records(Vec::new(), NOW).unwrap();
+        assert!(!is_stale(&world, &local_only, 2));
+
+        let feed_only = gate_with_sources(&world, false, true);
+        assert!(is_stale(&world, &feed_only, 3));
+        feed_head_at(&feed_only, NOW - 1);
+        assert!(is_stale(&world, &feed_only, 4));
+        let publisher = key(42);
+        let head = FeedHead::issue(&publisher, 2, NOW, &[]).unwrap();
+        feed_only
+            .load_revocation_feed(&head, Vec::new(), public(&publisher), NOW)
+            .unwrap();
+        assert!(!is_stale(&world, &feed_only, 5));
     }
 
     #[test]
