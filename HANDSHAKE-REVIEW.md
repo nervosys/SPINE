@@ -259,9 +259,11 @@ or bug-free Rust implementation.
    - `MAX_CHANNEL_CONTEXT_BYTES = 256` is enforced by
      `Responder::accept_with_rng_and_context` and
      `Initiator::try_start_with_context` (`2c2f9df`, returning
-     `HandshakeError::Malformed` past 256 bytes); the legacy infallible
-     `Initiator::start_with_context` wrapper remains for backward compatibility
-     with internal fixed-length callers.
+     `HandshakeError::Malformed` past 256 bytes). The mesh dial path
+     (`client_handshake_with_context` in `spine-mesh`) calls the checked
+     entry point and sends nothing when it refuses; the infallible
+     `Initiator::start_with_context` remains public and has no caller in the
+     stack crates.
    - `is_all_zero_ct` and `eq_ct` use `subtle::ConstantTimeEq` compiler barriers
      (`2c2f9df`).
    - `Session::seal` / `Session::open` uses only the 8-byte counter as AEAD AAD

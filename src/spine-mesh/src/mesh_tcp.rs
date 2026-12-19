@@ -517,7 +517,10 @@ async fn client_handshake_inner<S: AsyncRead + AsyncWrite + Unpin>(
     expected_peer: Option<&[u8; 32]>,
     channel_context: &[u8],
 ) -> Result<Session, NameMeshError> {
-    let (initiator, msg1) = Initiator::start_with_context(signing, channel_context);
+    // The checked entry point: a channel context over the limit is refused
+    // here, before a byte is sent, as the responder would refuse it.
+    let (initiator, msg1) = Initiator::try_start_with_context(signing, channel_context)
+        .map_err(|e| NameMeshError::Transport(format!("mesh handshake refused: {e}")))?;
     write_frame(stream, &msg1).await?;
     let msg2 = read_frame(stream, MAX_HANDSHAKE_BYTES)
         .await?
@@ -1528,6 +1531,23 @@ pub async fn serve_node_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_dial_with_an_oversized_channel_context_sends_nothing() {
+        use tokio::io::AsyncReadExt;
+        let (mut stream, mut peer) = tokio::io::duplex(4096);
+        let key = SigningKey::from_bytes(&[47; 32]);
+        let too_long = [0u8; spine_session::handshake::MAX_CHANNEL_CONTEXT_BYTES + 1];
+        let refused = client_handshake_with_context(&mut stream, &key, None, &too_long).await;
+        assert!(matches!(refused, Err(NameMeshError::Transport(_))));
+        drop(stream);
+        let mut sent = Vec::new();
+        peer.read_to_end(&mut sent).await.unwrap();
+        assert!(
+            sent.is_empty(),
+            "no handshake byte may leave before the check"
+        );
+    }
     use crate::identity::SigningIdentity;
     use crate::mesh::{MeshConfig, MeshNode, MeshPayload};
     use crate::naming::ResolveQuery;
