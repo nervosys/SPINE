@@ -551,6 +551,10 @@ impl Initiator {
         let resp_id = &resp_plain[..ED25519_PUB];
         let resp_sig = &resp_plain[ED25519_PUB..];
 
+        // Verify the peer's key and signature first; the pin is compared only
+        // against a key the peer has actually proved.
+        let resp_vk = verifying_key(resp_id)?;
+        verify_transcript(&resp_vk, DOMAIN_RESP_SIG, &h_before_resp, resp_id, resp_sig)?;
         if let Some(expected) = expected_peer {
             if resp_id != expected.as_slice() {
                 return Err(HandshakeError::WrongPeer {
@@ -559,8 +563,6 @@ impl Initiator {
                 });
             }
         }
-        let resp_vk = verifying_key(resp_id)?;
-        verify_transcript(&resp_vk, DOMAIN_RESP_SIG, &h_before_resp, resp_id, resp_sig)?;
 
         // Derive Msg 3 key, key confirmation tag, and initiator signature over transcript.
         let mut k3 = self.state.mix_key(DOMAIN_MSG3_KEY);
@@ -775,6 +777,10 @@ impl ResponderPending {
         if !eq_ct(&confirm, &self.expected_confirm) {
             return Err(HandshakeError::KeyConfirmationFailed);
         }
+        // Verify the peer's key and signature first; the pin is compared only
+        // against a key the peer has actually proved.
+        let init_vk = verifying_key(init_id)?;
+        verify_transcript(&init_vk, DOMAIN_INIT_SIG, &h_before_init, init_id, init_sig)?;
         if let Some(expected) = expected_initiator {
             if init_id != expected.as_slice() {
                 return Err(HandshakeError::WrongPeer {
@@ -783,8 +789,6 @@ impl ResponderPending {
                 });
             }
         }
-        let init_vk = verifying_key(init_id)?;
-        verify_transcript(&init_vk, DOMAIN_INIT_SIG, &h_before_init, init_id, init_sig)?;
 
         let peer: [u8; 32] = init_id.try_into().map_err(|_| HandshakeError::Malformed)?;
         Ok(self.state.split(peer, Role::Responder))
@@ -1106,6 +1110,102 @@ mod tests {
         let rep = Responder::accept(&bob, &msg1).unwrap();
         let err = init
             .respond(&rep.reply, Some(&carol.verifying_key().to_bytes()))
+            .unwrap_err();
+        assert!(matches!(err, HandshakeError::WrongPeer { .. }), "{err:?}");
+    }
+
+    /// Build a Msg 2 exactly as `Responder::accept` does, but carrying the
+    /// given identity bytes and signature instead of a real signature.
+    fn forged_msg2(msg1: &[u8], id: &[u8; 32], sig: &[u8; 64]) -> Vec<u8> {
+        let mut cursor = 0;
+        let _label = take_field(msg1, &mut cursor).unwrap();
+        let init_x25519 = take_field(msg1, &mut cursor).unwrap();
+        let ek_bytes = take_field(msg1, &mut cursor).unwrap();
+        let mut state = SymmetricState::initialize(&[]);
+        state.mix_hash(msg1);
+        let mut rng = ChaCha20Rng::from_seed([0x55; 32]);
+        let mut secret = [0u8; 32];
+        rng.fill_bytes(&mut secret);
+        let resp_x25519 = X25519_BASEPOINT.mul_clamped(secret).to_bytes();
+        let peer_point: [u8; 32] = init_x25519.try_into().unwrap();
+        let x25519_ss = MontgomeryPoint(peer_point).mul_clamped(secret).to_bytes();
+        let ek_encoded = <Encoded<EncapsulationKey<MlKem768Params>>>::try_from(ek_bytes).unwrap();
+        let ek = EncapsulationKey::<MlKem768Params>::from_bytes(&ek_encoded);
+        let (ct, mlkem_ss) = ek.encapsulate(&mut rng).unwrap();
+        let ct_bytes = ct.to_vec();
+        state.mix_hash(&resp_x25519);
+        state.mix_hash(&ct_bytes);
+        let mut ikm = [0u8; 64];
+        ikm[..32].copy_from_slice(&x25519_ss);
+        ikm[32..].copy_from_slice(mlkem_ss.as_slice());
+        let k2 = state.mix_key(&ikm);
+        let mut plain = Vec::new();
+        plain.extend_from_slice(id);
+        plain.extend_from_slice(sig);
+        let enc_resp = state.encrypt_and_hash(&k2, &plain);
+        let mut reply = Vec::new();
+        put_field(&mut reply, PROTOCOL_LABEL);
+        put_field(&mut reply, &resp_x25519);
+        put_field(&mut reply, &ct_bytes);
+        put_field(&mut reply, &enc_resp);
+        reply
+    }
+
+    #[test]
+    fn unproven_responder_key_is_not_reported_as_wrong_peer() {
+        let alice = key(1);
+        let bob = key(2);
+        let carol = key(3);
+        let pinned = carol.verifying_key().to_bytes();
+        let bob_id = bob.verifying_key().to_bytes();
+
+        // Junk signature over a non-pinned identity: authentication error.
+        let (init, msg1) = Initiator::start(&alice);
+        let msg2 = forged_msg2(&msg1, &bob_id, &[0xA5; 64]);
+        let err = init.respond(&msg2, Some(&pinned)).unwrap_err();
+        assert_eq!(err, HandshakeError::BadSignature, "{err:?}");
+
+        // Junk identity bytes: also not WrongPeer.
+        let (init, msg1) = Initiator::start(&alice);
+        let msg2 = forged_msg2(&msg1, &[0xFF; 32], &[0xA5; 64]);
+        let err = init.respond(&msg2, Some(&pinned)).unwrap_err();
+        assert!(!matches!(err, HandshakeError::WrongPeer { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn unproven_initiator_key_is_not_reported_as_wrong_peer() {
+        let alice = key(1);
+        let bob = key(2);
+        let carol = key(3);
+        let pinned = carol.verifying_key().to_bytes();
+
+        let (_init, msg1) = Initiator::start(&alice);
+        let rep = Responder::accept(&bob, &msg1).unwrap();
+        // Msg 3 with a correct confirmation tag but a junk signature.
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&alice.verifying_key().to_bytes());
+        plain.extend_from_slice(&[0xA5; 64]);
+        plain.extend_from_slice(&rep.pending.expected_confirm);
+        let mut state = rep.pending.state.clone();
+        let enc_init = state.encrypt_and_hash(&rep.pending.k3, &plain);
+        let mut msg3 = Vec::new();
+        put_field(&mut msg3, PROTOCOL_LABEL);
+        put_field(&mut msg3, &enc_init);
+        let err = rep.pending.finish(&msg3, Some(&pinned)).unwrap_err();
+        assert_eq!(err, HandshakeError::BadSignature, "{err:?}");
+    }
+
+    #[test]
+    fn proven_initiator_with_other_key_is_wrong_peer() {
+        let alice = key(1);
+        let bob = key(2);
+        let carol = key(3);
+        let (init, msg1) = Initiator::start(&alice);
+        let rep = Responder::accept(&bob, &msg1).unwrap();
+        let fin = init.respond(&rep.reply, None).unwrap();
+        let err = rep
+            .pending
+            .finish(&fin.confirm, Some(&carol.verifying_key().to_bytes()))
             .unwrap_err();
         assert!(matches!(err, HandshakeError::WrongPeer { .. }), "{err:?}");
     }
