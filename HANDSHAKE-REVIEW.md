@@ -52,7 +52,7 @@ and the authority half of every `did:` name it publishes.
 
 | Role | Primitive | Crate / configuration |
 | --- | --- | --- |
-| Classical DH | Ephemeral X25519 (RFC 7748) | `curve25519-dalek 5` (`MontgomeryPoint::mul_clamped`, constant-time all-zero shared-secret rejection) |
+| Classical DH | Ephemeral X25519 (RFC 7748) | `curve25519-dalek 5` (`MontgomeryPoint::mul_clamped`, `subtle::ConstantTimeEq` all-zero shared-secret rejection) |
 | Post-quantum KEM | Ephemeral ML-KEM-768 (FIPS 203) | `ml-kem 0.2` with `features = ["zeroize"]` (`ZeroizeOnDrop` verified by unit test) |
 | Signatures | Ed25519 | `ed25519-dalek 3` (`verify_strict` + RFC 8032 §5.1.3 canonical `y < 2^255 - 19` check) |
 | KDF | HKDF-SHA-256 | `hkdf 0.12` |
@@ -252,11 +252,18 @@ or bug-free Rust implementation.
    only and reset across restarts.
 7. **Implementation details to inspect specifically:**
    - `Initiator` stores `dk_bytes: Vec<u8>` (zeroized on drop via `ZeroizeOnDrop`)
-     and reconstructs `DecapsulationKey` in `respond`; check whether any
-     intermediate stack copies survive beyond `zeroize`.
-   - `MAX_CHANNEL_CONTEXT_BYTES = 256` is declared as a public constant, but
-     `SymmetricState::initialize` hashes arbitrary `channel_context` slices
-     without returning an error if a caller exceeds 256 bytes.
+     and reconstructs `DecapsulationKey` in `respond`; `mlkem_ss`, `resp_plain`,
+     and `init_plain` (containing `confirm_i`) are explicitly zeroized on every
+     return path (`2c2f9df`); check whether any intermediate stack copies
+     survive beyond `zeroize`.
+   - `MAX_CHANNEL_CONTEXT_BYTES = 256` is enforced by
+     `Responder::accept_with_rng_and_context` and
+     `Initiator::try_start_with_context` (`2c2f9df`, returning
+     `HandshakeError::Malformed` past 256 bytes); the legacy infallible
+     `Initiator::start_with_context` wrapper remains for backward compatibility
+     with internal fixed-length callers.
+   - `is_all_zero_ct` and `eq_ct` use `subtle::ConstantTimeEq` compiler barriers
+     (`2c2f9df`).
    - `Session::seal` / `Session::open` uses only the 8-byte counter as AEAD AAD
      (directions are separated by distinct keys `k_i2r` / `k_r2i`, and frame
      boundaries come from the outer length-prefixed framing).

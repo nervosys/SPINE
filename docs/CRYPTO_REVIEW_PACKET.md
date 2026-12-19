@@ -107,10 +107,12 @@ and make no security claims for `3.0.0`.
 - [ ] Assess responder Msg 1 pre-authentication work (X25519 + ML-KEM +
   Ed25519), error-oracle distinction in Msg 3, `MAX_CHANNEL_CONTEXT_BYTES`
   enforcement, counter exhaustion, and `2^20`-frame HKDF ratcheting.
-- [ ] Assess randomness (`OsRng`), `ZeroizeOnDrop` coverage (`Initiator`,
-  `ResponderPending`, `Session`, `DecapsulationKey`, `SigningKey`), key file
-  permissions (`0600` on Unix), and single-key domain reuse across records,
-  envelopes, and handshake transcripts.
+- [ ] Assess randomness (`OsRng` in `spine-session`, `spine-mesh`, and
+  `spine-core/src/backup.rs`), `subtle::ConstantTimeEq` checks,
+  `ZeroizeOnDrop`/`Zeroizing` coverage (`Initiator`, `ResponderPending`,
+  `Session`, `DecapsulationKey`, `SigningKey`, `Ed25519Keypair`, `mlkem_ss`,
+  `init_plain`, backup plaintext), key file permissions (`0600` on Unix), and
+  single-key domain reuse across records, envelopes, and handshake transcripts.
 - [ ] Assess RFC 5705 channel binding (`EXPORTER-spine-mesh-v2` on QUIC mesh,
   `EXPORTER-spine-wire-v1` on native `IDENTIFY`), `PinBook` TOFU bounds, pooled
   pin eviction, and downgrade/version-mismatch handling (`WrongProtocol`).
