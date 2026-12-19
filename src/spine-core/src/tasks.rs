@@ -647,6 +647,22 @@ impl spine_mesh::naming_mesh::MeshApplication for TaskService {
                     }
                     None => None,
                 };
+                // Under Required mode the task is owned by the root grant's
+                // principal, and `request` applies the peer filter to that
+                // owner. Apply it here, before `admit_task` charges the
+                // grant, so a call the filter refuses costs nothing. The
+                // grant is only decoded, not verified: a forged first grant
+                // can at most get its own call refused, uncharged.
+                if authority_mode == AuthorityMode::Required && !self.allowed.is_empty() {
+                    let principal = decoded_auth
+                        .as_ref()
+                        .and_then(|(chain, _)| chain.first())
+                        .and_then(|first| spine_authority::Grant::decode(first).ok())
+                        .map(|grant| grant.body.aud);
+                    if principal.is_some_and(|principal| !self.allowed.contains(&principal)) {
+                        return serde_json::json!({"error":{"code":"not_authorized","message":"root principal is not authorized for tasks"}});
+                    }
+                }
                 let recipient = authority.node_key().unwrap_or([0u8; 32]);
                 let session = mesh_task_session_binding(&caller, &recipient);
                 let (chain_ref, inv_ref) = match &decoded_auth {
@@ -1311,6 +1327,118 @@ mod tests {
             .handle(peer_pub, encode_task_request(&op, Some(&auth)).unwrap())
             .await;
         assert_eq!(replay_reply["error"]["code"], "authority_step_9");
+    }
+
+    #[tokio::test]
+    async fn required_authority_applies_the_peer_filter_to_the_principal_before_charging() {
+        use ed25519_dalek::SigningKey;
+        use spine_authority::{
+            Grant, GrantSpec, Invocation, InvocationBody, Limits, INVOCATION_VERSION,
+        };
+        use spine_mesh::naming_mesh::MeshApplication;
+        use spine_protocol::tasks::{encode_task_request, TaskAuth};
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend: Arc<dyn StorageBackend> = Arc::new(spine_storage::InMemoryBackend::new());
+        let node_key = SigningKey::from_bytes(&[20u8; 32]);
+        let node_pub = node_key.verifying_key().to_bytes();
+        let principal = SigningKey::from_bytes(&[21u8; 32]);
+        let principal_pub = principal.verifying_key().to_bytes();
+        let delegate = SigningKey::from_bytes(&[22u8; 32]);
+        let delegate_pub = delegate.verifying_key().to_bytes();
+
+        let authority = Arc::new(
+            AuthorityNode::required(
+                &crate::authority_audit::AuditSettings {
+                    trusted_roots: Vec::new(),
+                    skew_secs: 0,
+                    max_invocation_age_secs: 60,
+                },
+                node_key.clone(),
+                backend.clone(),
+                crate::authority_audit::RevocationSettings {
+                    path: dir.path().to_path_buf(),
+                    reload_secs: 10,
+                    max_age_secs: 60,
+                    bounds: None,
+                    feed_name: None,
+                },
+                now(),
+            )
+            .unwrap(),
+        );
+        // The peer filter lists the delegate but not the principal that will
+        // own the task.
+        let service = TaskService::with_authority(backend, vec![delegate_pub], authority).unwrap();
+
+        let t = now();
+        let root = crate::authority::AuthorityGate::issue_self_root(
+            &node_key,
+            principal_pub,
+            t,
+            3600,
+            [3u8; 16],
+        )
+        .unwrap();
+        let leaf = Grant::delegate(
+            &principal,
+            &root,
+            GrantSpec {
+                aud: delegate_pub,
+                role: "agent".to_string(),
+                res: vec![crate::authority::node_tree(node_pub)],
+                act: vec![Action::Read, Action::Invoke, Action::Publish],
+                effect: Effect::Reversible,
+                delegable: 0,
+                nbf: t,
+                exp: t + 1800,
+                limits: Limits::default(),
+                caveats: Vec::new(),
+                nonce: [30u8; 16],
+            },
+        )
+        .unwrap();
+        let op = TaskOperation::Submit { spec: spec() };
+        let (req, _) = classify_task_operation(&op);
+        let (op_hash, _) = task_operation_hash(&op).unwrap();
+        let inv = Invocation::sign(
+            &delegate,
+            InvocationBody {
+                version: INVOCATION_VERSION,
+                invoker: delegate_pub,
+                leaf: leaf.id().unwrap(),
+                recipient: node_pub,
+                res: vec![req.resource(node_pub)],
+                act: req.action,
+                effect: req.effect,
+                op: op_hash,
+                session: mesh_task_session_binding(&delegate_pub, &node_pub),
+                nonce: [31u8; 16],
+                time: t,
+                exp: t + 30,
+                cost: 0,
+                bytes: 0,
+            },
+        )
+        .unwrap();
+        let auth = TaskAuth {
+            chain: vec![
+                to_hex(&root.encode().unwrap()),
+                to_hex(&leaf.encode().unwrap()),
+            ],
+            invocation: to_hex(&inv.encode().unwrap()),
+        };
+
+        let reply = service
+            .handle(delegate_pub, encode_task_request(&op, Some(&auth)).unwrap())
+            .await;
+        // Refused by the filter itself, not by `request` after the gate has
+        // charged the grant (which would answer `task_rejected`).
+        assert_eq!(reply["error"]["code"], "not_authorized", "{reply}");
+        assert_eq!(
+            reply["error"]["message"],
+            "root principal is not authorized for tasks"
+        );
     }
 
     #[tokio::test]
