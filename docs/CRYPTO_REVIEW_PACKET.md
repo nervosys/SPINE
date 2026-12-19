@@ -15,27 +15,51 @@ the verification log of [COMPLETION_PLAN.md](../COMPLETION_PLAN.md).
 
 ### Mesh session channel (`spine-session` + `spine-mesh`)
 
-- **Protocol (`spine-mesh-noise-v2\0`):** 3-message Noise XX-style hybrid
-  ephemeral X25519 + ephemeral ML-KEM-768 (FIPS 203, `ml-kem 0.2` with
-  `zeroize`) handshake in [handshake.rs](../src/spine-session/src/handshake.rs)
-  (full specification in [HANDSHAKE-REVIEW.md](../HANDSHAKE-REVIEW.md) and
-  [01-session.md](spec/01-session.md)). Legacy `spine-mesh-hs-v1` peers are
-  rejected with `WrongProtocol`.
+- **Protocol (`spine-mesh-noise-v2\0`):** 3-message hybrid ephemeral X25519 +
+  ephemeral ML-KEM-768 (FIPS 203, `ml-kem 0.2` with `zeroize`) handshake in
+  [handshake.rs](../src/spine-session/src/handshake.rs) (the fullest
+  description is [HANDSHAKE-REVIEW.md](../HANDSHAKE-REVIEW.md) section 3;
+  [01-session.md](spec/01-session.md) is a v1 as-built description plus a short
+  v2 section, and a normative v2 specification is not written). Legacy
+  `spine-mesh-hs-v1` peers are rejected with `WrongProtocol`.
+  **Naming (note of 2026-12-18):** this is not the Noise XX pattern. There is no
+  static Diffie-Hellman key and no `s`, `es` or `se` token. Authentication is an
+  Ed25519 signature over the transcript hash, carried inside an AEAD payload,
+  over a hybrid ephemeral exchange and a Noise-like symmetric state: a SIGMA-I
+  style signed exchange. Published analyses of Noise XX do not transfer to it.
 - **Properties implemented:** peer identity hiding (both `id_R` and `id_I` plus
-  signatures encrypted under the hybrid ephemeral secret), RFC 8032 §5.1.3
+  signatures encrypted under the hybrid ephemeral secret; a design claim, not
+  proved by the Tamarin model), RFC 8032 §5.1.3
   canonical Ed25519 public-key checks and `verify_strict`, constant-time
   small-order X25519 rejection (`WeakKey`), Msg 3 32-byte HKDF key confirmation
-  tag, directional AES-256-GCM record layer with `u64` counter AAD and
-  overflow refusal (`CounterExhausted`), deterministic forward-secret HKDF key
+  tag from the initiator (the responder's confirmation to the initiator is
+  implicit, through the encrypted responder payload), directional AES-256-GCM
+  record layer with `u64` counter AAD and
+  overflow refusal (`CounterExhausted`), deterministic one-way HKDF key
   ratcheting every `2^20` frames (`rekey_tx`/`rekey_rx`), and session key
   exporter (`export_keying_material`).
 - **Symbolic formal proof:** [SpineKeyExchange.spthy](../formal/tamarin/SpineKeyExchange.spthy)
   is machine-checked by **Tamarin Prover 1.12.0 + Maude 3.4** (`0` warnings,
-  `8/8` lemmas verified: executability, responder/initiator injective
-  agreement, PFS, classical-compromise hybrid secrecy, PQ-compromise hybrid
-  secrecy, and inductive ratchet forward secrecy), gated on every PR in CI job
-  `formal-tamarin`. Deterministic golden vectors are pinned in
-  [01-session.vectors.json](spec/01-session.vectors.json).
+  `8/8` lemmas verified for the model), gated on every PR in CI job
+  `formal-tamarin`. Note of 2026-12-18 on what the lemmas state: executability;
+  initiator agreement on the responder (non-injective, over the transcript hash
+  and channel, not the keys); responder injective agreement (over the channel,
+  final hash and keys); session-key secrecy after later signing-key compromise
+  (`session_key_pfs`), and under X25519 or ML-KEM compromise (the two hybrid
+  lemmas), each with the reveal exclusions in `formal/tamarin/README.md`; and a
+  ratchet helper plus `ratchet_key_secrecy`, which states that knowing an active
+  key of a pair implies knowing an initial session key of that pair. It does not
+  state ratchet forward secrecy. **Not proven:** identity hiding, exporter
+  secrecy, key independence (no session-key reveal rule), and the QUIC
+  composition. The CI job checks that the 8 lemmas verify for the model; the
+  model differs from the code in the ways tabulated in
+  `formal/tamarin/README.md` and `HANDSHAKE-REVIEW.md` section 4, and nothing
+  machine-checks the link between them.
+- **Vectors:** [01-session.vectors.json](spec/01-session.vectors.json) is a
+  regression pin written and checked by the same test
+  (`deterministic_handshake_matches_pinned_vector`). It holds digests, not
+  message bytes, has no negative cases, and has no independent checker under
+  `scripts/`, unlike the wire, names, authority and objects vectors.
 - **Transport integration:** [mesh_tcp.rs](../src/spine-mesh/src/mesh_tcp.rs),
   [mesh_ws.rs](../src/spine-mesh/src/mesh_ws.rs),
   [mesh_quic.rs](../src/spine-mesh/src/mesh_quic.rs), and
@@ -47,7 +71,16 @@ the verification log of [COMPLETION_PLAN.md](../COMPLETION_PLAN.md).
     `NameMeshError::PinMismatch`.
   - Over QUIC, `QuicNameTransport` binds the handshake prologue to the outer
     TLS 1.3 session via RFC 5705 exporter `EXPORTER-spine-mesh-v2` and supports
-    CA-free connect-to-a-key (`connect_to_key`). Over WebSocket,
+    CA-free connect-to-a-key (`connect_to_key`). Scope (note of 2026-12-18): on
+    QUIC the handshake's session keys are dropped and traffic is protected by
+    QUIC's TLS 1.3 alone, so the hybrid (X25519 + ML-KEM-768) and
+    harvest-now-decrypt-later confidentiality claim applies to the TCP and
+    WebSocket paths, not to QUIC. The mesh QUIC code selects the `ring` rustls
+    provider; whether the locked rustls offers any post-quantum group is not
+    established here. `KeyPinnedQuicVerifier` accepts any certificate, so peer
+    authentication on that path rests on the exporter binding inside the
+    handshake; that composition is not modelled and has no relay test. The
+    daemon uses only the TCP mesh transport (`namespace.rs`). Over WebSocket,
     `WsNameTransport` enforces encrypted key-pinned `Application` RPC and
     evicts pooled connections on pin changes (`set_identity`).
 
@@ -114,7 +147,8 @@ and make no security claims for `3.0.0`.
   `init_plain`, backup plaintext), key file permissions (`0600` on Unix), and
   single-key domain reuse across records, envelopes, and handshake transcripts.
 - [ ] Assess RFC 5705 channel binding (`EXPORTER-spine-mesh-v2` on QUIC mesh,
-  `EXPORTER-spine-wire-v1` on native `IDENTIFY`), `PinBook` TOFU bounds, pooled
+  `EXPORTER-spine-wire-v1` on native `IDENTIFY`; the QUIC composition is
+  unmodelled and untested with a relay), `PinBook` TOFU bounds, pooled
   pin eviction, and downgrade/version-mismatch handling (`WrongProtocol`).
 - [ ] Assess readiness to flip default `[authority] mode` from `"off"` to
   `"required"` and whether to sign `HELLO_ACK` (including transcript binding
