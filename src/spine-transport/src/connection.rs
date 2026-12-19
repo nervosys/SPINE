@@ -263,6 +263,51 @@ impl TransportBackend for TcpConnection {
 pub mod quic {
     use super::*;
     use quinn::{Connection as QuinnConnection, RecvStream, SendStream};
+    use tokio::io::AsyncRead;
+
+    /// Largest frame payload a QUIC stream may declare.
+    pub(crate) const MAX_QUIC_FRAME_BYTES: u32 = 16 * 1024 * 1024;
+
+    /// Capacity reserved before the first payload byte arrives. The buffer
+    /// grows only as bytes are read, so a peer that declares a large length
+    /// and sends little costs no more than it sends.
+    const INITIAL_PAYLOAD_CAPACITY: usize = 16 * 1024;
+
+    /// Read one frame (12-byte header, then `length` payload bytes).
+    pub(crate) async fn read_frame<R: AsyncRead + Unpin>(stream: &mut R) -> TransportResult<Frame> {
+        let mut header_buf = [0u8; 12];
+        stream
+            .read_exact(&mut header_buf)
+            .await
+            .map_err(|e| TransportError::Protocol(e.to_string()))?;
+
+        let header = Frame::parse_header(&header_buf);
+
+        if header.length > MAX_QUIC_FRAME_BYTES {
+            return Err(TransportError::InvalidFrame(format!(
+                "Frame too large: {} bytes",
+                header.length
+            )));
+        }
+
+        let declared = header.length as usize;
+        let mut payload = Vec::with_capacity(declared.min(INITIAL_PAYLOAD_CAPACITY));
+        let read = stream
+            .take(u64::from(header.length))
+            .read_to_end(&mut payload)
+            .await
+            .map_err(|e| TransportError::Protocol(e.to_string()))?;
+        if read != declared {
+            return Err(TransportError::Protocol(format!(
+                "stream ended after {read} of {declared} payload bytes"
+            )));
+        }
+
+        Ok(Frame {
+            header,
+            payload: Bytes::from(payload),
+        })
+    }
 
     /// High-performance QUIC connection
     pub struct QuicConnection {
@@ -348,39 +393,14 @@ pub mod quic {
                 .as_mut()
                 .ok_or_else(|| TransportError::ConnectionClosed)?;
 
-            // Read header
-            let mut header_buf = [0u8; 12];
-            stream
-                .read_exact(&mut header_buf)
-                .await
-                .map_err(|e| TransportError::Protocol(e.to_string()))?;
-
-            let header = Frame::parse_header(&header_buf);
-
-            // Validate length
-            if header.length > 16 * 1024 * 1024 {
-                return Err(TransportError::InvalidFrame(format!(
-                    "Frame too large: {} bytes",
-                    header.length
-                )));
-            }
-
-            // Read payload
-            let mut payload = vec![0u8; header.length as usize];
-            stream
-                .read_exact(&mut payload)
-                .await
-                .map_err(|e| TransportError::Protocol(e.to_string()))?;
+            let frame = read_frame(stream).await?;
 
             self.last_activity = Instant::now();
 
             // Update RTT from QUIC stats
             self.rtt_estimate = self.connection.rtt();
 
-            Ok(Frame {
-                header,
-                payload: Bytes::from(payload),
-            })
+            Ok(frame)
         }
 
         async fn flush(&mut self) -> TransportResult<()> {
@@ -627,5 +647,44 @@ mod tests {
 
         monitor.success();
         assert!(!monitor.is_unhealthy());
+    }
+
+    #[cfg(feature = "quic")]
+    mod quic_frames {
+        use super::super::quic::{read_frame, MAX_QUIC_FRAME_BYTES};
+        use crate::{Frame, TransportError};
+        use bytes::Bytes;
+
+        #[tokio::test]
+        async fn frame_round_trips() {
+            let frame = Frame::new(Bytes::from_static(b"hello"));
+            let mut wire = frame.header_bytes().to_vec();
+            wire.extend_from_slice(&frame.payload);
+            let mut reader: &[u8] = &wire;
+            let got = read_frame(&mut reader).await.expect("frame");
+            assert_eq!(&got.payload[..], b"hello");
+            assert_eq!(got.header.length, 5);
+        }
+
+        #[tokio::test]
+        async fn declared_length_over_the_limit_is_refused() {
+            let mut frame = Frame::new(Bytes::new());
+            frame.header.length = MAX_QUIC_FRAME_BYTES + 1;
+            let wire = frame.header_bytes();
+            let mut reader: &[u8] = &wire;
+            let got = read_frame(&mut reader).await;
+            assert!(matches!(got, Err(TransportError::InvalidFrame(_))));
+        }
+
+        #[tokio::test]
+        async fn short_body_fails_for_a_large_declared_length() {
+            let mut frame = Frame::new(Bytes::new());
+            frame.header.length = MAX_QUIC_FRAME_BYTES;
+            let mut wire = frame.header_bytes().to_vec();
+            wire.extend_from_slice(b"short");
+            let mut reader: &[u8] = &wire;
+            let got = read_frame(&mut reader).await;
+            assert!(matches!(got, Err(TransportError::Protocol(_))));
+        }
     }
 }

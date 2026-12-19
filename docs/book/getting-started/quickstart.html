@@ -35,10 +35,10 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-e9d9344b.js";
+            window.path_to_searchindex_js = "../searchindex-ae335d4d.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-476c3948.js"></script>
+        <script src="../toc-b76612a0.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -188,7 +188,7 @@ cargo run -p spine-cli -- deploy
 # Or directly
 cargo run -p spine-core
 </code></pre>
-<p>The server listens on <code>127.0.0.1:8080</code> by default.</p>
+<p>The server listens on <code>127.0.0.1:8080</code> by default. With the default <code>[authority] mode = "off"</code> any client that can reach that port has full control of the node, which is why the default bind is loopback.</p>
 <h2 id="2-connect-an-agent"><a class="header" href="#2-connect-an-agent">2. Connect an Agent</a></h2>
 <p>Create a new project:</p>
 <pre><code class="language-bash">cargo run -p spine-cli -- init my-agent
@@ -216,8 +216,8 @@ async fn main() -&gt; anyhow::Result&lt;()&gt; {
     println!("Elements: {}", ur.elements.len());
 
     // Execute HLS script
-    let result = client.execute_hls("let x = 42 * 2; x").await?;
-    println!("Computed: {:?}", result);
+    let result = client.execute_hls("let x = 42 * 2\nreturn x").await?;
+    println!("Computed: {}", result.value);
 
     // Measure latency
     let ms = client.ping().await?;
@@ -233,7 +233,6 @@ async fn main() -&gt; anyhow::Result&lt;()&gt; {
 <li><a href="./configuration.html">Configuration</a> — Customize server settings</li>
 <li><a href="../sdk/navigation.html">Navigation &amp; URs</a> — Deep dive into web extraction</li>
 <li><a href="../sdk/hls.html">HLS Scripting</a> — Server-side scripting language</li>
-<li><a href="../sdk/swarm.html">Swarm Intelligence</a> — Multi-agent coordination</li>
 </ul>
 
                     </main>

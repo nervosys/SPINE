@@ -1,7 +1,12 @@
-//! io_uring-based I/O for Linux kernel bypass.
+//! io_uring I/O types for Linux. **io_uring is not implemented.**
 //!
-//! This module provides high-performance I/O using Linux's io_uring interface,
-//! enabling efficient batched syscalls and true async I/O.
+//! This module defines the operation, completion and buffer-pool types an
+//! io_uring backend would use, and a [`UringRing`] stub that fails closed. It
+//! never calls `io_uring_setup` or `io_uring_enter` and performs no I/O:
+//! [`UringRing::submit`], [`UringRing::submit_batch`], and
+//! [`UringRing::submit_and_wait`] all return an `Unsupported` error rather
+//! than queuing or reporting an operation complete. The module is behind the
+//! non-default `io-uring` feature.
 
 use std::collections::VecDeque;
 use std::io::{self, IoSlice, IoSliceMut};
@@ -371,15 +376,15 @@ impl RegisteredBufferPool {
 // IO_URING STUB (requires io-uring crate)
 // =============================================================================
 
-/// Stub for io_uring ring (actual implementation would use io-uring crate)
+/// A queue of operations that no kernel ring serves: a placeholder for an
+/// io_uring ring stub (a real one would use the `io-uring` crate). Every
+/// submission and wait entry point returns `io::ErrorKind::Unsupported`.
 pub struct UringRing {
     config: UringConfig,
     /// Buffer pool
     buffers: RegisteredBufferPool,
     /// Fixed file descriptors
     fixed_fds: Vec<Option<RawFd>>,
-    /// Pending operations
-    pending: VecDeque<IoOp>,
     /// User data counter
     user_data_counter: AtomicU64,
     /// Shutdown flag
@@ -399,7 +404,6 @@ impl UringRing {
             config,
             buffers,
             fixed_fds,
-            pending: VecDeque::new(),
             user_data_counter: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
         })
@@ -410,46 +414,39 @@ impl UringRing {
         self.user_data_counter.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Submit an operation
-    pub fn submit(&mut self, op: IoOp) -> TransportResult<u64> {
-        let user_data = op.user_data;
-        self.pending.push_back(op);
-        Ok(user_data)
+    /// Would submit an operation to the io_uring submission queue.
+    ///
+    /// io_uring is not implemented, so this always fails immediately with an
+    /// `Unsupported` I/O error rather than silently queuing unexecuted work.
+    pub fn submit(&mut self, _op: IoOp) -> TransportResult<u64> {
+        Err(TransportError::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "io_uring is not implemented: no operation was performed",
+        )))
     }
 
-    /// Submit multiple operations (batched)
-    pub fn submit_batch(&mut self, ops: Vec<IoOp>) -> TransportResult<Vec<u64>> {
-        let user_datas: Vec<u64> = ops.iter().map(|op| op.user_data).collect();
-        for op in ops {
-            self.pending.push_back(op);
-        }
-        Ok(user_datas)
+    /// Would submit multiple operations as a batch.
+    ///
+    /// io_uring is not implemented, so this always fails immediately with an
+    /// `Unsupported` I/O error rather than silently queuing unexecuted work.
+    pub fn submit_batch(&mut self, _ops: Vec<IoOp>) -> TransportResult<Vec<u64>> {
+        Err(TransportError::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "io_uring is not implemented: no operation was performed",
+        )))
     }
 
-    /// Submit and wait for completions
-    pub fn submit_and_wait(&mut self, wait_nr: u32) -> TransportResult<Vec<IoCompletion>> {
-        // Stub: In real implementation, this would:
-        // 1. Copy pending ops to submission queue
-        // 2. Call io_uring_enter()
-        // 3. Process completion queue
-
-        let mut completions = Vec::new();
-
-        // Simulate processing
-        while let Some(op) = self.pending.pop_front() {
-            completions.push(IoCompletion {
-                user_data: op.user_data,
-                result: op.len as i32, // Simulate success
-                flags: 0,
-                buffer: op.buffer,
-            });
-
-            if completions.len() >= wait_nr as usize {
-                break;
-            }
-        }
-
-        Ok(completions)
+    /// Would submit the queued operations and wait for `wait_nr` completions.
+    ///
+    /// io_uring is not implemented (it would copy the queue to the submission
+    /// ring, call `io_uring_enter` and reap the completion ring), so this
+    /// always fails with an `Unsupported` I/O error and leaves the queue
+    /// untouched. It never reports an operation as done.
+    pub fn submit_and_wait(&mut self, _wait_nr: u32) -> TransportResult<Vec<IoCompletion>> {
+        Err(TransportError::Io(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "io_uring is not implemented: no operation was performed",
+        )))
     }
 
     /// Get completions without blocking
@@ -705,11 +702,31 @@ mod tests {
         let buffer = BytesMut::from(&b"test"[..]);
         let op = IoOp::send(5, buffer, ring.next_user_data());
 
-        let user_data = ring.submit(op).unwrap();
-        assert_eq!(user_data, 0);
+        // Nothing performs io_uring operations: submit, submit_batch, and
+        // submit_and_wait all fail closed with Unsupported.
+        let submit_err = ring.submit(op).unwrap_err();
+        assert!(
+            matches!(&submit_err, TransportError::Io(e) if e.kind() == io::ErrorKind::Unsupported),
+            "{submit_err}"
+        );
 
-        let completions = ring.submit_and_wait(1).unwrap();
-        assert_eq!(completions.len(), 1);
+        let batch_err = ring
+            .submit_batch(vec![IoOp::send(
+                5,
+                BytesMut::from(&b"batch"[..]),
+                ring.next_user_data(),
+            )])
+            .unwrap_err();
+        assert!(
+            matches!(&batch_err, TransportError::Io(e) if e.kind() == io::ErrorKind::Unsupported),
+            "{batch_err}"
+        );
+
+        let error = ring.submit_and_wait(1).unwrap_err();
+        assert!(
+            matches!(&error, TransportError::Io(e) if e.kind() == io::ErrorKind::Unsupported),
+            "{error}"
+        );
     }
 
     #[test]

@@ -1,0 +1,7 @@
+state x = 42
+state doubled = 0
+doubled = x * 2
+
+element Result {
+    text doubled
+}

@@ -1,6 +1,6 @@
 # Knowledge Base
 
-SPINE provides a distributed CRDT-based knowledge base with four memory subsystems.
+The daemon keeps a per-session knowledge store that agents write with `store_knowledge` and read with `query_knowledge`. The richer memory subsystems and CRDT replication described at the end of this page are research code, not part of the native commands.
 
 ## Basic Operations
 
@@ -27,22 +27,14 @@ let results = client.query_knowledge(
 ### Delete
 
 ```rust
-client.delete_knowledge("rust-homepage").await?;
+let removed = client.delete_knowledge("rust-homepage").await?;
 ```
 
-### Propose (Distributed)
+`delete_knowledge` removes the entries of one key in this connection's session and returns how many it removed. The knowledge base is per session on the daemon; remaining entries go when the session expires. A session holds at most 1,024 entries of at most 64 KiB each; a store past a limit is refused with `knowledge_capacity` or `knowledge_entry_too_large`.
 
-In cluster mode, propose knowledge for consensus:
+## Memory Subsystems (research)
 
-```rust
-client.propose_knowledge(
-    "shared-finding",
-    serde_json::json!({"discovery": "important pattern"}),
-    vec!["research".into()],
-).await?;
-```
-
-## Memory Subsystems
+The following live in `research/spine-knowledge` and are not reachable through the SDK or the wire.
 
 | Subsystem      | Inspiration        | Purpose                                    |
 | -------------- | ------------------ | ------------------------------------------ |
@@ -51,6 +43,6 @@ client.propose_knowledge(
 | **Working**    | Prefrontal cortex  | Active context, current task state         |
 | **Collective** | Swarm intelligence | Shared knowledge across agents via CRDTs   |
 
-## CRDT Consistency
+## CRDT Consistency (research)
 
-Knowledge entries use Conflict-free Replicated Data Types for eventual consistency across distributed nodes. No coordination protocol needed — concurrent writes automatically merge.
+In `research/spine-knowledge`, knowledge entries use Conflict-free Replicated Data Types for eventual consistency across distributed nodes. No coordination protocol needed — concurrent writes automatically merge.

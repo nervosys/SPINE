@@ -168,6 +168,87 @@ fn benchmark_latent_vectors(c: &mut Criterion) {
     group.finish();
 }
 
+fn benchmark_headline_stream_metrics(c: &mut Criterion) {
+    use spine_protocol::agentic::{StreamCancel, StreamData, StreamRole, StreamStart};
+    use spine_stream::latent::LatentVector;
+    use spine_stream::wire::NativeStreamController;
+    use std::hint::black_box;
+
+    let mut group = c.benchmark_group("headline");
+
+    let start = StreamStart {
+        role: StreamRole::Assistant,
+        model: "spine-bench-model".into(),
+        trace: None,
+        decode_hints: None,
+    };
+
+    // Time to first token (transport framing + flow control, excluding model inference)
+    group.bench_function("time_to_first_token", |b| {
+        b.iter(|| {
+            let mut ctrl = NativeStreamController::new(65_536, 64);
+            let start_frame = ctrl.open_stream(1, 0, &start).unwrap();
+            ctrl.enqueue_token(1, StreamData::Text("hello".into()), None)
+                .unwrap();
+            let tok_frame = ctrl.poll_next_frame().unwrap().unwrap();
+            black_box((start_frame, tok_frame));
+        });
+    });
+
+    // Cooperative cancel latency (clearing queued tokens + encoding terminal STREAM_END)
+    group.bench_function("cancel_latency", |b| {
+        let cancel_req = StreamCancel {
+            reason: Some("consumer cancelled".into()),
+        };
+        b.iter(|| {
+            let mut ctrl = NativeStreamController::new(65_536, 64);
+            ctrl.open_stream(1, 0, &start).unwrap();
+            for _ in 0..8 {
+                ctrl.enqueue_token(1, StreamData::Text("queued-token".into()), None)
+                    .unwrap();
+            }
+            let end_frame = ctrl.cancel(1, &cancel_req).unwrap();
+            black_box(end_frame);
+        });
+    });
+
+    // Stream resumption latency (resume cursor -> fresh controller -> next frame emitted)
+    group.bench_function("resumption_time", |b| {
+        let mut initial = NativeStreamController::new(65_536, 64);
+        initial.open_stream(7, 1, &start).unwrap();
+        for _ in 0..16 {
+            initial
+                .enqueue_token(7, StreamData::Text("token ".into()), None)
+                .unwrap();
+            let _ = initial.poll_next_frame().unwrap().unwrap();
+        }
+        let token = initial.resume_token(7).expect("resume token");
+
+        b.iter(|| {
+            let mut reconnected = NativeStreamController::new(65_536, 64);
+            let start_frame = reconnected.resume_stream(&token, 1, &start).unwrap();
+            reconnected
+                .enqueue_token(7, StreamData::Text("resumed".into()), None)
+                .unwrap();
+            let next_frame = reconnected.poll_next_frame().unwrap().unwrap();
+            black_box((start_frame, next_frame));
+        });
+    });
+
+    // 1536-dim embedding tensor serialization roundtrip (6,156 B on wire)
+    group.throughput(Throughput::Bytes((1536 * 4) as u64));
+    group.bench_function("latent_1536_serialize", |b| {
+        let vector = LatentVector::new(1536, vec![0.5f32; 1536]);
+        b.iter(|| {
+            let bytes = vector.to_bytes();
+            let restored = LatentVector::from_bytes(bytes).unwrap();
+            black_box(restored);
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     benchmark_backpressure_stream,
@@ -175,6 +256,7 @@ criterion_group!(
     benchmark_chunking,
     benchmark_flow_control,
     benchmark_latent_vectors,
+    benchmark_headline_stream_metrics,
 );
 
 criterion_main!(benches);

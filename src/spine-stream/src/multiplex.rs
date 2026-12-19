@@ -241,7 +241,8 @@ impl StreamMultiplexer {
                 increment,
             } => {
                 if let Some(mut stream) = self.streams.get_mut(&stream_id) {
-                    stream.flow_state.send_window += increment;
+                    stream.flow_state.send_window =
+                        stream.flow_state.send_window.saturating_add(increment);
                 }
             }
             StreamControl::Pause { stream_id } => {
@@ -453,7 +454,7 @@ impl StreamScheduler {
             if let Some(&stream_id) = stream_ids.get(idx as usize) {
                 if let Some(mut queue) = self.queues.get_mut(&stream_id) {
                     if !queue.paused && !queue.messages.is_empty() {
-                        queue.deficit += queue.weight as i32;
+                        queue.deficit = queue.deficit.saturating_add(queue.weight as i32);
                         if queue.deficit > 0 {
                             queue.deficit -= 1;
                             return Some(queue.messages.remove(0));
@@ -580,5 +581,20 @@ mod tests {
         }
 
         assert!(counts.get(&1).unwrap_or(&0) >= counts.get(&2).unwrap_or(&0));
+    }
+
+    #[tokio::test]
+    async fn window_update_saturates_send_window_without_overflow() {
+        let (mux, _out_rx) = StreamMultiplexer::new(StreamConfig::default());
+        let handle = mux.open_stream().await.unwrap();
+        let id = handle.id();
+        mux.handle_control(StreamControl::WindowUpdate {
+            stream_id: id,
+            increment: u32::MAX,
+        })
+        .await
+        .unwrap();
+        let entry = mux.streams.get(&id).unwrap();
+        assert_eq!(entry.flow_state.send_window, u32::MAX);
     }
 }

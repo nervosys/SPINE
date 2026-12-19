@@ -18,22 +18,22 @@
 //!
 //! # Usage
 //!
-//! ```ignore
-//! use spine_protocol::{Message, ProtocolHandler};
-//! use spine_protocol::replay::{TraceLog, RecordingHandler, ReplayHandler};
+//! ```
+//! use spine_protocol::replay::{ReplayVerifier, TraceLog};
+//! use spine_protocol::Message;
+//! use std::time::Duration;
 //!
-//! // Record
-//! let trace = TraceLog::new();
-//! let mut handler = RecordingHandler::new(protocol_handler, trace.clone());
-//! handler.send(msg).await;
+//! // Record what was sent and received, with how long each took.
+//! let mut trace = TraceLog::with_session("example");
+//! trace.record_send(&Message::Ping { timestamp: 1 }, Duration::from_micros(100));
+//! trace.record_recv(&Message::Ping { timestamp: 2 }, Duration::from_micros(200));
 //!
-//! // Save
-//! trace.save("session.trace").unwrap();
-//!
-//! // Replay
-//! let trace = TraceLog::load("session.trace").unwrap();
-//! let replayer = ReplayHandler::new(trace);
-//! replayer.replay_and_verify().await;
+//! // `trace.save(path)` and `TraceLog::load(path)` keep a trace in a file;
+//! // `ReplayVerifier::from_file(path)` checks one from a file.
+//! let verifier = ReplayVerifier::new(trace);
+//! assert!(verifier.verify_serialization().unwrap().iter().all(|r| r.passed));
+//! assert!(verifier.verify_ordering().iter().all(|r| r.passed));
+//! assert_eq!(verifier.summary().total_entries, 2);
 //! ```
 
 use serde::{Deserialize, Serialize};
@@ -351,39 +351,6 @@ impl ReplayVerifier {
         results
     }
 
-    /// Replay against a live ProtocolHandler, comparing received messages
-    /// to what was recorded.
-    pub async fn replay_sends<S>(
-        &self,
-        handler: &mut crate::ProtocolHandler<S>,
-    ) -> anyhow::Result<Vec<VerifyResult>>
-    where
-        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
-    {
-        let mut results = Vec::new();
-
-        for entry in &self.trace.entries {
-            if entry.direction == Direction::Send {
-                let start = std::time::Instant::now();
-                let send_result = handler.send_message_raw(&entry.message).await;
-                let dur = start.elapsed();
-
-                results.push(VerifyResult {
-                    seq: entry.seq,
-                    direction: Direction::Send,
-                    passed: send_result.is_ok(),
-                    detail: format!(
-                        "replay send: {:?} (original: {}μs, replay: {}μs)",
-                        send_result.is_ok(),
-                        entry.duration_us,
-                        dur.as_micros()
-                    ),
-                });
-            }
-        }
-        Ok(results)
-    }
-
     /// Summary statistics
     pub fn summary(&self) -> TraceSummary {
         let sends = self.trace.sends().len();
@@ -396,6 +363,41 @@ impl ReplayVerifier {
             total_duration: self.trace.total_duration(),
             avg_latency: self.trace.avg_latency(),
         }
+    }
+
+    /// Verify that `replay` reproduces the exact sequence of directions and
+    /// canonical CBOR-encoded messages of this trace, ignoring wall-clock
+    /// timestamps and execution durations (`docs/spec/07-execution.md`).
+    pub fn verify_deterministic_execution(&self, replay: &TraceLog) -> Result<(), String> {
+        if self.trace.entries.len() != replay.entries.len() {
+            return Err(format!(
+                "trace length mismatch: baseline has {} entries, replay has {}",
+                self.trace.entries.len(),
+                replay.entries.len()
+            ));
+        }
+        for (idx, (expected, actual)) in self
+            .trace
+            .entries
+            .iter()
+            .zip(replay.entries.iter())
+            .enumerate()
+        {
+            if expected.direction != actual.direction {
+                return Err(format!(
+                    "entry {idx} direction mismatch: expected {:?}, got {:?}",
+                    expected.direction, actual.direction
+                ));
+            }
+            let exp_bytes = crate::cbor::to_vec(&expected.message)
+                .map_err(|e| format!("entry {idx} baseline encode failed: {e}"))?;
+            let act_bytes = crate::cbor::to_vec(&actual.message)
+                .map_err(|e| format!("entry {idx} replay encode failed: {e}"))?;
+            if exp_bytes != act_bytes {
+                return Err(format!("entry {idx} canonical CBOR message bytes diverged"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -530,5 +532,24 @@ mod tests {
 
         // Cleanup
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn verify_deterministic_execution_detects_bit_identical_and_divergent_replays() {
+        let mut a = TraceLog::with_session("run-a");
+        a.record_send(&make_ping(10), Duration::from_micros(5));
+        a.record_recv(&make_ping(11), Duration::from_micros(99));
+
+        let mut b = TraceLog::with_session("run-b");
+        b.record_send(&make_ping(10), Duration::from_micros(420));
+        b.record_recv(&make_ping(11), Duration::from_micros(1));
+
+        let verifier = ReplayVerifier::new(a);
+        assert!(verifier.verify_deterministic_execution(&b).is_ok());
+
+        let mut divergent = TraceLog::with_session("run-c");
+        divergent.record_send(&make_ping(10), Duration::from_micros(1));
+        divergent.record_recv(&make_ping(12), Duration::from_micros(1));
+        assert!(verifier.verify_deterministic_execution(&divergent).is_err());
     }
 }

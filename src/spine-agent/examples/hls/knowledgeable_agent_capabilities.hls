@@ -1,0 +1,8 @@
+capability network
+capability storage
+
+navigate "https://example.com"
+
+element App {
+    text "Knowledgeable Agent UI"
+}

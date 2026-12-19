@@ -127,6 +127,11 @@ pub struct SignedCertificateTimestamp {
     pub signature: Vec<u8>,
 }
 
+/// The error of an SCT that passed the structural checks: the signature is
+/// the check that makes an SCT valid, and it is not implemented.
+const SCT_SIGNATURE_NOT_VERIFIED: &str =
+    "SCT signature verification is not implemented; the SCT is not accepted";
+
 /// Result of SCT verification
 #[derive(Debug, Clone)]
 pub struct SctVerificationResult {
@@ -314,11 +319,47 @@ impl CtPolicy {
         })
     }
 
-    /// Verify a list of SCTs against trusted logs
+    /// Always reports every SCT as not valid: **SCT signature verification is
+    /// not implemented**, so no SCT can be accepted.
+    ///
+    /// The structural checks of `CtPolicy::check_sct_structure` still run, and
+    /// an SCT that fails one keeps that error (unknown log, future or old
+    /// timestamp, unsupported version). An SCT that passes them is reported
+    /// with `valid: false` and an error saying the signature was not verified.
+    /// Verifying it (RFC 6962 section 3.2, against the log's public key) is
+    /// new cryptography and is left to a reviewed change. Nothing in the
+    /// daemon calls this module (it is compiled with `allow(dead_code)`); under
+    /// `Enforced`, [`CtPolicy::check_certificate`] therefore refuses any
+    /// certificate that has SCTs.
     pub fn verify_scts(
         &self,
         scts: &[SignedCertificateTimestamp],
         _certificate_der: &[u8],
+    ) -> Vec<SctVerificationResult> {
+        self.check_sct_structure(scts)
+            .into_iter()
+            .map(|mut result| {
+                if result.valid {
+                    result.valid = false;
+                    result.error = Some(SCT_SIGNATURE_NOT_VERIFIED.to_string());
+                }
+                result
+            })
+            .collect()
+    }
+
+    /// Checks the structure of SCTs against the trusted logs: the log is
+    /// known, the timestamp is neither in the future nor too old and the
+    /// version is 0.
+    ///
+    /// **The SCT signature is not verified**: `valid: true` in a result means
+    /// those checks passed and nothing more, so it is not a statement that the
+    /// log signed anything. It is private so that nothing can mistake it for
+    /// verification; [`CtPolicy::verify_scts`] is the public entry and fails
+    /// closed.
+    fn check_sct_structure(
+        &self,
+        scts: &[SignedCertificateTimestamp],
     ) -> Vec<SctVerificationResult> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -380,9 +421,8 @@ impl CtPolicy {
                 // timestamp || entry_type || certificate || extensions) and
                 // verifying against log.public_key_der.
                 //
-                // For now, we verify structural validity and log trust.
-                // Full cryptographic verification is deferred to when real
-                // CT log public keys are loaded from the official log list.
+                // Only structural validity and log trust are checked here;
+                // `verify_scts` turns this result into a refusal.
 
                 SctVerificationResult {
                     valid: true,
@@ -716,9 +756,22 @@ mod tests {
             signature: vec![0x42; 64],
         }];
 
+        // The structural check passes, which is not a verification.
+        let structure = policy.check_sct_structure(&scts);
+        assert!(structure[0].valid);
+        assert!(structure[0].log_name.is_some());
+
+        // `verify_scts` fails closed: no signature is verified, so no SCT is
+        // valid, and the error says why.
         let results = policy.verify_scts(&scts, &[]);
-        assert!(results[0].valid);
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].valid);
         assert!(results[0].log_name.is_some());
+        assert!(results[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("signature verification is not implemented"));
     }
 
     #[test]

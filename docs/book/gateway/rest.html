@@ -35,10 +35,10 @@
             const path_to_root = "../";
             const default_light_theme = "navy";
             const default_dark_theme = "coal";
-            window.path_to_searchindex_js = "../searchindex-e9d9344b.js";
+            window.path_to_searchindex_js = "../searchindex-ae335d4d.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-476c3948.js"></script>
+        <script src="../toc-b76612a0.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -185,7 +185,11 @@
 <h2 id="starting-the-gateway"><a class="header" href="#starting-the-gateway">Starting the Gateway</a></h2>
 <pre><code class="language-bash">cargo run -p spine-gateway
 </code></pre>
-<p>Swagger UI available at <code>http://localhost:9091/swagger-ui/</code></p>
+<p>The gateway reads the same configuration as the daemon (<code>spine.toml</code>, <code>SPINE_CONFIG_PATH</code>, environment overrides) for the backend <code>server.host</code> and <code>server.port</code>, and listens on <code>server.metrics_port + 1</code> (9091 by default). Swagger UI is at <code>http://localhost:9091/swagger-ui/</code>.</p>
+<p>It refuses to start unless <code>SPINE_GATEWAY_BEARER_TOKEN</code> is set or <code>SPINE_GATEWAY_ALLOW_UNAUTH=1</code> is (a development override); every route then needs the bearer token.</p>
+<h3 id="credentials-for-a-node-in-mode-required"><a class="header" href="#credentials-for-a-node-in-mode-required">Credentials for a node in mode <code>required</code></a></h3>
+<p>By default the gateway attaches no authority credentials, so a node in <code>[authority] mode = "required"</code> refuses everything it sends. The gateway can hold credentials of its own, opt-in (decision P67 of <code>docs/spec/03-authority.md</code>): set all three of <code>SPINE_GATEWAY_AUTH_CHAIN</code> (a chain file), <code>SPINE_GATEWAY_AUTH_KEY</code> (the key file of the chain’s last audience; a path, not the key) and <code>SPINE_GATEWAY_AUTH_NODE_KEY</code> (the node’s public key, as 64 hex characters or a file), or none. With only some set the gateway does not start. With all three set it signs every command it sends to the backend, and refuses a node whose mode is not <code>required</code>. The bearer token is still the only thing that authenticates an HTTP caller, so whoever holds it can do everything the gateway’s chain grants; per-caller authority is not implemented. Issue the chain narrow and short-lived. The gateway reads the chain’s validity window at start (the tightest across its grants): it refuses to start on an expired chain, warns when the chain expires within 24 hours or is not valid yet, and reports the expiry as <code>credentials_expires_at</code> (Unix seconds) in <code>GET /health</code>. After that time the node’s refusals are answered 403 and the gateway has to be restarted with a fresh chain. While credentials are set a session may name only the configured backend address.</p>
+<p><code>POST /api/sessions</code> with a <code>backend_addr</code> other than the configured one is refused unless <code>SPINE_GATEWAY_ALLOW_BACKEND_OVERRIDE=1</code>.</p>
 <h2 id="endpoints"><a class="header" href="#endpoints">Endpoints</a></h2>
 <h3 id="sessions"><a class="header" href="#sessions">Sessions</a></h3>
 <h4 id="post-apisessions--create-session"><a class="header" href="#post-apisessions--create-session"><code>POST /api/sessions</code> — Create session</a></h4>
@@ -210,21 +214,18 @@
 }
 </code></pre>
 <h4 id="get-apisessionsidhtml--get-raw-html"><a class="header" href="#get-apisessionsidhtml--get-raw-html"><code>GET /api/sessions/{id}/html</code> — Get raw HTML</a></h4>
-<h4 id="post-apisessionsidsearch--search"><a class="header" href="#post-apisessionsidsearch--search"><code>POST /api/sessions/{id}/search</code> — Search</a></h4>
-<pre><code class="language-json">{ "query": "rust programming" }
-</code></pre>
 <h4 id="get-apisessionsidping--ping"><a class="header" href="#get-apisessionsidping--ping"><code>GET /api/sessions/{id}/ping</code> — Ping</a></h4>
 <p>Response: <code>{ "round_trip_ms": 2 }</code></p>
 <h3 id="compute"><a class="header" href="#compute">Compute</a></h3>
 <h4 id="post-apisessionsidexecute--execute-hls"><a class="header" href="#post-apisessionsidexecute--execute-hls"><code>POST /api/sessions/{id}/execute</code> — Execute HLS</a></h4>
-<pre><code class="language-json">{ "script": "let x = 42 * 2; x" }
+<pre><code class="language-json">{ "script": "let x = 42 * 2\nreturn x" }
 </code></pre>
-<p>Response: <code>{ "result": 84 }</code></p>
+<p>Response: <code>{ "result": { ... } }</code>, where the object is the serialised execution result: <code>elements</code>, <code>events</code>, <code>latent_streams</code>, <code>actions</code>, <code>stats</code> and <code>value</code>. <code>value</code> is the program’s top-level <code>return</code> (here <code>84</code>), or <code>null</code>. The HLS grammar is in <a href="../sdk/hls.html">HLS Scripting</a>.</p>
 <h4 id="post-apiparse--parse-html-stateless"><a class="header" href="#post-apiparse--parse-html-stateless"><code>POST /api/parse</code> — Parse HTML (stateless)</a></h4>
 <pre><code class="language-json">{ "html": "&lt;html&gt;&lt;head&gt;&lt;title&gt;Test&lt;/title&gt;&lt;/head&gt;&lt;body&gt;Hello&lt;/body&gt;&lt;/html&gt;" }
 </code></pre>
 <h4 id="post-apicompile--compile-hls-stateless"><a class="header" href="#post-apicompile--compile-hls-stateless"><code>POST /api/compile</code> — Compile HLS (stateless)</a></h4>
-<pre><code class="language-json">{ "source": "let x = 1 + 2; x" }
+<pre><code class="language-json">{ "source": "let x = 1 + 2\nreturn x" }
 </code></pre>
 <p>Response:</p>
 <pre><code class="language-json">{
@@ -234,13 +235,47 @@
   "capabilities": []
 }
 </code></pre>
+<h3 id="namespace-and-agentic-routes"><a class="header" href="#namespace-and-agentic-routes">Namespace and agentic routes</a></h3>
+<p>Beyond the session API above, the gateway also serves (see Swagger UI for schemas):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Route</th><th>Purpose</th></tr>
+</thead>
+<tbody>
+<tr><td><code>POST /v1/chat/completions</code></td><td>OpenAI-compatible chat completions, streamed as SSE</td></tr>
+<tr><td><code>GET /v1/agentic/capabilities</code></td><td>Capability discovery</td></tr>
+<tr><td><code>POST /v1/embeddings</code>, <code>GET /v1/agentic/codecs</code></td><td>Answer <code>503</code> unless the gateway is built with the <code>research</code> feature (the codecs live in <code>spine-protocol-research</code>)</td></tr>
+<tr><td><code>GET</code>/<code>POST /v1/names/resolve</code></td><td>Resolve one name or a batch</td></tr>
+<tr><td><code>GET /v1/names/providers</code></td><td>Find providers of a capability</td></tr>
+<tr><td><code>POST /v1/names/publish</code></td><td>Publish a signed name record</td></tr>
+<tr><td><code>GET /v1/names/endpoints</code></td><td>Fetch a name’s endpoints</td></tr>
+<tr><td><code>GET /v1/names/crawl</code></td><td>Crawl names from a seed</td></tr>
+<tr><td><code>GET</code>/<code>POST /v1/resources</code></td><td>Download or upload a signed resource</td></tr>
+</tbody>
+</table>
+</div>
+<p>A resource upload is refused with <code>400</code> when the record’s <code>ttl_secs</code> exceeds
+604800 (7 days) or its <code>published_at</code> is more than 300 seconds ahead of the
+gateway’s clock; name publication is refused the same way by the origin. A resolve
+answer carries the name’s succession log (<code>log</code>), which a client verifies from the
+name’s key. A retired or revoked name is <code>410</code> and a name with two conflicting
+logs is <code>409</code>, each with the evidence (<code>x-spine-outcome</code>, <code>logs</code>, and for a
+revoked name the tombstone in <code>record</code>); none is reported as invalid or missing.
+A resource download verifies the log the same way, so a rotated name’s resource is
+served; an upload still refuses a rotated name’s record, because it carries no log.</p>
+<p>The gateway reaches a daemon over the native wire (spine-wire v1) through
+<code>spine-agent</code>; the REST side is plain HTTP unless you terminate TLS in front of it.</p>
 <h3 id="operations"><a class="header" href="#operations">Operations</a></h3>
 <h4 id="get-health"><a class="header" href="#get-health"><code>GET /health</code></a></h4>
 <pre><code class="language-json">{ "status": "ok", "uptime_secs": 3600, "active_sessions": 12 }
 </code></pre>
+<p><code>credentials_expires_at</code> is added when the gateway holds authority credentials.</p>
 <h4 id="get-ready"><a class="header" href="#get-ready"><code>GET /ready</code></a></h4>
 <pre><code class="language-json">{ "ready": true, "available_slots": 988 }
 </code></pre>
+<h4 id="get-metrics"><a class="header" href="#get-metrics"><code>GET /metrics</code></a></h4>
+<p>Prometheus text with <code>spine_gateway_uptime_seconds</code>, <code>spine_gateway_active_sessions</code>, <code>spine_gateway_requests_total</code>, <code>spine_gateway_errors_total</code> and <code>spine_gateway_idle_origin_connections</code>.</p>
 
                     </main>
 

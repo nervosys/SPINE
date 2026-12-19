@@ -157,10 +157,10 @@ pub struct LocalShmRdma {
     completions: parking_lot::Mutex<std::collections::VecDeque<Completion>>,
     completions_avail: AtomicU64,
     next_rkey: AtomicU64,
-    /// Map of rkey -> buffer pointer/len so post_write/post_read can locate
-    /// the remote registration. In a real backend this lives on the remote
-    /// side; for loopback we keep one shared registry.
-    registry: parking_lot::Mutex<std::collections::HashMap<u32, (usize, usize)>>,
+    /// Map of rkey -> (base address, Weak<ShmRegBuffer>) so post_write/post_read
+    /// validate buffer liveness safely without raw pointer dereferences.
+    registry:
+        parking_lot::Mutex<std::collections::HashMap<u32, (usize, std::sync::Weak<ShmRegBuffer>)>>,
 }
 
 impl Default for LocalShmRdma {
@@ -221,7 +221,9 @@ impl RdmaTransport for LocalShmRdma {
         // the buffer by rkey. In real RDMA the rkey is exchanged out of
         // band (e.g., via the SPINE control plane).
         let ptr = buf.bytes.read().as_ptr() as usize;
-        self.registry.lock().insert(rkey, (ptr, size));
+        self.registry
+            .lock()
+            .insert(rkey, (ptr, Arc::downgrade(&buf)));
         Ok(buf)
     }
 
@@ -234,30 +236,47 @@ impl RdmaTransport for LocalShmRdma {
         len: usize,
         wr_id: u64,
     ) -> Result<(), RdmaError> {
-        let registry = self.registry.lock();
-        let &(remote_base, remote_size) = registry
-            .get(&rkey)
-            .ok_or(RdmaError::InvalidArgument("unknown rkey"))?;
+        let (remote_base, remote_buf) = {
+            let registry = self.registry.lock();
+            let (base, weak) = registry
+                .get(&rkey)
+                .ok_or(RdmaError::InvalidArgument("unknown rkey"))?;
+            let buf = weak
+                .upgrade()
+                .ok_or(RdmaError::InvalidArgument("remote buffer dropped"))?;
+            (*base, buf)
+        };
         let remote_off = (remote_addr as usize)
             .checked_sub(remote_base)
             .ok_or(RdmaError::InvalidArgument("remote_addr out of range"))?;
-        if remote_off + len > remote_size {
-            return Err(RdmaError::InvalidArgument("write would overflow remote"));
+        let remote_end = remote_off
+            .checked_add(len)
+            .ok_or(RdmaError::InvalidArgument("write length overflow"))?;
+        let local_end = local_off
+            .checked_add(len)
+            .ok_or(RdmaError::InvalidArgument("local length overflow"))?;
+
+        if std::ptr::eq(local as *const ShmRegBuffer, Arc::as_ptr(&remote_buf)) {
+            let mut bytes = remote_buf.bytes.write();
+            if remote_end > bytes.len() {
+                return Err(RdmaError::InvalidArgument("write would overflow remote"));
+            }
+            if local_end > bytes.len() {
+                return Err(RdmaError::InvalidArgument("local buffer overflow"));
+            }
+            bytes.copy_within(local_off..local_end, remote_off);
+        } else {
+            let local_bytes = local.bytes.read();
+            if local_end > local_bytes.len() {
+                return Err(RdmaError::InvalidArgument("local buffer overflow"));
+            }
+            let mut remote_bytes = remote_buf.bytes.write();
+            if remote_end > remote_bytes.len() {
+                return Err(RdmaError::InvalidArgument("write would overflow remote"));
+            }
+            remote_bytes[remote_off..remote_end]
+                .copy_from_slice(&local_bytes[local_off..local_end]);
         }
-        // Copy local[local_off..local_off+len] to remote[remote_off..].
-        let local_bytes = local.bytes.read();
-        if local_off + len > local_bytes.len() {
-            return Err(RdmaError::InvalidArgument("local buffer overflow"));
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                local_bytes.as_ptr().add(local_off),
-                remote_base as *mut u8,
-                len,
-            );
-        }
-        drop(local_bytes);
-        drop(registry);
         self.enqueue_completion(Completion {
             wr_id,
             bytes: len,
@@ -275,29 +294,47 @@ impl RdmaTransport for LocalShmRdma {
         len: usize,
         wr_id: u64,
     ) -> Result<(), RdmaError> {
-        let registry = self.registry.lock();
-        let &(remote_base, remote_size) = registry
-            .get(&rkey)
-            .ok_or(RdmaError::InvalidArgument("unknown rkey"))?;
+        let (remote_base, remote_buf) = {
+            let registry = self.registry.lock();
+            let (base, weak) = registry
+                .get(&rkey)
+                .ok_or(RdmaError::InvalidArgument("unknown rkey"))?;
+            let buf = weak
+                .upgrade()
+                .ok_or(RdmaError::InvalidArgument("remote buffer dropped"))?;
+            (*base, buf)
+        };
         let remote_off = (remote_addr as usize)
             .checked_sub(remote_base)
             .ok_or(RdmaError::InvalidArgument("remote_addr out of range"))?;
-        if remote_off + len > remote_size {
-            return Err(RdmaError::InvalidArgument("read would overflow remote"));
+        let remote_end = remote_off
+            .checked_add(len)
+            .ok_or(RdmaError::InvalidArgument("read length overflow"))?;
+        let local_end = local_off
+            .checked_add(len)
+            .ok_or(RdmaError::InvalidArgument("local length overflow"))?;
+
+        if std::ptr::eq(local as *const ShmRegBuffer, Arc::as_ptr(&remote_buf)) {
+            let mut bytes = remote_buf.bytes.write();
+            if remote_end > bytes.len() {
+                return Err(RdmaError::InvalidArgument("read would overflow remote"));
+            }
+            if local_end > bytes.len() {
+                return Err(RdmaError::InvalidArgument("local buffer overflow"));
+            }
+            bytes.copy_within(remote_off..remote_end, local_off);
+        } else {
+            let remote_bytes = remote_buf.bytes.read();
+            if remote_end > remote_bytes.len() {
+                return Err(RdmaError::InvalidArgument("read would overflow remote"));
+            }
+            let mut local_bytes = local.bytes.write();
+            if local_end > local_bytes.len() {
+                return Err(RdmaError::InvalidArgument("local buffer overflow"));
+            }
+            local_bytes[local_off..local_end]
+                .copy_from_slice(&remote_bytes[remote_off..remote_end]);
         }
-        let mut local_bytes = local.bytes.write();
-        if local_off + len > local_bytes.len() {
-            return Err(RdmaError::InvalidArgument("local buffer overflow"));
-        }
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                remote_base as *const u8,
-                local_bytes.as_mut_ptr().add(local_off),
-                len,
-            );
-        }
-        drop(local_bytes);
-        drop(registry);
         self.enqueue_completion(Completion {
             wr_id,
             bytes: len,
