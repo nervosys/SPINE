@@ -263,6 +263,11 @@ This section describes `spine_core::authority` (`src/spine-core/src/authority.rs
 
 In `required` (stage 5) the daemon **enforces**: a plain `REQUEST` is answered `authority_required` before its body is read, so it has no effect at all; an `AUTH_REQUEST` runs only if the gate authorised exactly that command, and is otherwise answered `authority_step_N` and does not run. `required` is not the default: the default mode is `off`, in which every client that can connect has operator-level access. `required` enforces but should not yet be relied on: `HELLO_ACK` is unsigned, there is no channel binding between a grant and the transport, and an invocation's `cost` and `bytes` are declared by the invoker, not measured. `required` is refused at start-up when the node cannot honour it (see "Configuration").
 
+> Note 2026-12-18: two clauses of the paragraph above are out of date.
+>
+> - **Cost and bytes are no longer only declared.** `measured_command_cost` in `src/spine-core/src/authority.rs` gives a floor, taken before the command runs. `cost` is a fixed amount per command: `execute_binary` 5 plus one per 64 instructions of the program, `navigate` and `tool_call` 5, `store_knowledge`, `delete_knowledge`, `publish_name`, `publish_resource`, `delete_resource` and `mesh_call` 2, every other command 1. `bytes` is the length in bytes of the command body as received. The gate charges the larger of the declared and the measured amount against every limited grant and records that amount in the receipt (P70). Response bytes are not charged.
+> - **Channel binding.** `IDENTIFY` can carry an RFC 5705 exporter on TLS, WSS and QUIC accepts (`00-wire.md` 6.6). That binds the proven key to the transport. An invocation's `session` is still the `HELLO_ACK` `binding`, not an exporter, and `HELLO_ACK` is still unsigned, so a grant or an invocation is not itself channel-bound.
+
 ### What is mediated
 
 Every path by which a client action reaches an effect, in the build as implemented. "Gate" means: in `required` the command runs only after `AuthorityNode::admit_auth` returned an authorisation for exactly that command (the operation hash is taken from the same bytes that are decoded and run).
@@ -282,6 +287,8 @@ Every path by which a client action reaches an effect, in the build as implement
 | `spine-gateway` | A separate process and a separate client. By default it connects with `AgentClient::connect` and attaches no credentials, so against a node in `required` every request it forwards is refused `authority_required`. With `SPINE_GATEWAY_AUTH_*` set (P67, "The gateway and authority") it attaches credentials of its own and the gate treats it as any other holder of that chain; it holds that authority for all of its callers, and callers cannot present chains of their own through it. There is no bypass: the node refuses it like any other client. |
 
 Residual: the gate decides per command, not per argument (see "What is not done"). The node's own background work (renewal of names it owns, persistence, the revocation reload) is not a client action and is not gated.
+
+> Note 2026-12-18 on the row "Mesh application RPC". With `namespace.tasks_enabled = false`, the default, the node serves no application and the mesh answers `unsupported`. With `tasks_enabled = true` (which needs an enabled namespace and explicit `namespace.task_peers`) the node serves its durable task and knowledge RPC to those keys, and `required` accepts that configuration: `AuthorityConfig::validate_for_node` in `config.rs` permits it, because each inbound task request carries a `TaskAuth` and is verified through the same `AuthorityGate` (`namespace.rs` `task_application` passes the authority node to `TaskService::with_authority`, `src/spine-core/src/tasks.rs`). In `required` the start-up line says unauthenticated mesh task calls are refused. Ownership of tasks and knowledge follows the root grant principal. The earlier text, that the mesh application is refused entirely and `tasks_enabled = true` is refused at start-up, no longer holds.
 
 ### The gateway and authority
 
@@ -315,6 +322,8 @@ A client holds a chain file, its own key file and the node's public key, and pas
 - Whether the signer may revoke a given grant is decided per chain at step 8 (the signer must be the issuer of the grant or of one above it); a record by anyone else is held and has no effect.
 - Staleness: the data is as old as the last load that succeeded. `revocations_max_age_secs` (default 120, at least the reload interval, at most 86400) is the bound for all three effect classes; past it every command is refused at step 8 until a load succeeds. A revocation file written at time T is therefore effective on the node at most `revocations_reload_secs` after it appears. The gauge `spine_authority_revocations_as_of_seconds` shows the time of the last good load.
 - No network feed in this stage. A revocation by an intermediate issuer reaches a node only if its file is placed in the node's source. Distribution of those files is the operator's.
+
+> Note 2026-12-18 on the last two bullets and the staleness bullet above. (1) `revocations_max_age_secs` is now the default bound, not the only one. Three optional keys set a bound per effect class: `revocations_read_max_age_secs`, `revocations_reversible_max_age_secs` and `revocations_irreversible_max_age_secs`. Each falls back to `revocations_max_age_secs` when unset, and each, when set, must be at least `revocations_reload_secs` and at most 86400 (`AuthorityConfig::revocation_bounds` and `validate`, `config.rs`). Step 8 uses the bound of the invocation's declared effect class. (2) A network source now exists as an option. `revocations_feed_name` names a self-certifying `did:` name whose signed resource holds a CBOR revocation feed bundle (a feed head and signed revocations). The daemon resolves and fetches it at start-up and on every `revocations_reload_secs` tick (`main.rs` `sync_revocation_feed`), and `required` accepts either `revocations_path` or `revocations_feed_name` as its revocation source. "No network feed in this stage" and "No signed feed is fetched" describe the file-only stage.
 
 ### Concurrency and the ledger
 
@@ -362,6 +371,8 @@ Anything that makes the node send traffic, sign, execute or store is not the act
 | `delete_resource` | `publish` | `irreversible` | `node/resources` | Removes a blob's bytes on the owner's proof; the bytes cannot be recovered from the node. The owner's proof is a second, independent check (P44). |
 | `delete_knowledge` | `invoke` | `reversible` | `node/knowledge` | Removes this session's entries with a key; storing the value again restores the state. |
 
+> Note 2026-12-18 on the row for `tool_call`, "The two tools that exist are pure". `tools.rs` (`capabilities`, `invoke`) now offers three: `spine.html/parse` and `spine.content/hash`, which are pure functions of the supplied text (at most 1 MiB), and `spine.wasm/execute`, which runs a caller-supplied compiled `SpineBinary` in the fuel-, memory- and capability-confined WASM sandbox (`execute_confined`; a dry-run call validates and estimates only). All three advertise the effect `read`. The gate still classifies `tool_call` as `irreversible` whatever the tool, so the third tool is not pure and the class is no longer only a precaution for tools added later.
+
 ### The gate
 
 `AuthorityGate` holds the node's public key (the recipient), the trusted roots, the verification settings (skew, maximum invocation age, revocation staleness bounds), one usage ledger shared by all callers and one revocation set. `authorize` takes the encoded chain, the encoded invocation, the command about to run, the hash of the command body, the session value and the time. It refuses unless all of these hold, in this order:
@@ -401,6 +412,14 @@ The `[authority]` section of the node's configuration is parsed and validated. `
 
 An unknown key in the section is refused.
 
+> Note 2026-12-18: the table above is incomplete, and one row is out of date. Keys of `AuthorityConfig` (`config.rs`) that the table omits:
+>
+> - `revocations_read_max_age_secs`, `revocations_reversible_max_age_secs`, `revocations_irreversible_max_age_secs`: unset by default. Optional per-effect-class staleness bounds; an unset key falls back to `revocations_max_age_secs`. When set, each is at least `revocations_reload_secs` and at most 86400.
+> - `revocations_feed_name`: `""` by default. An optional self-certifying `did:` `spine://` name whose signed resource holds a CBOR revocation feed bundle. A value that does not parse, or is not a `did:` name, is refused at validation.
+> - `self_root_path`: `""` by default. When set in mode `audit` or `required` and the file does not exist, the daemon issues a single-user self-root grant for the node's own key (`AuthorityGate::issue_self_root`, the default lifetime of `authority_files::DEFAULT_TTL_SECS`) and writes it with owner-only permissions (`0600` on Unix). An existing file is left alone (P72).
+>
+> The `mode` row lists `namespace.tasks_enabled` and "no `revocations_path`" among the reasons to refuse `required`. Neither is exact now: `tasks_enabled` is accepted (see the note under "What is mediated"), and the revocation source may be `revocations_path` or `revocations_feed_name`; `validate_for_node` refuses `required` for want of a revocation source only when both are empty.
+
 ### What is not done
 
 - **Enforcement by default.** Enforcement exists in mode `required` only. The default is `off`.
@@ -413,6 +432,8 @@ An unknown key in the section is refused.
 - **Mediation outside the 21 commands.** See "What is mediated": the mesh name protocol and the metrics listener are not gated; the gateway can use `required` only with a chain of its own, never per caller (P67); a `research` build cannot.
 - **Per-argument resources.** The resource does not depend on the command's arguments: a grant cannot say which URLs, which tools or which names.
 - **Fixed: the invocation was decoded twice.** `verify_encoded` discarded the invocation it decoded and the gate decoded it again. `verify_encoded_with_invocation` returns it with the `Decision`, the gate uses it, and `verify_encoded` is a wrapper over it.
+
+> Note 2026-12-18 on three bullets above. "Revocation feeds: No signed feed is fetched": an optional feed is fetched when `revocations_feed_name` is set (see the note under "Revocation source"). "Receipt distribution: ... it stores none": when a storage backend is configured, which `required` demands through `namespace.records_path`, the node keeps receipts in `ReceiptStore` (`src/spine-core/src/authority_ledger.rs`, namespace `spine-authority-receipts-v1`). It is a ring of at most 4,096 receipts (`MAX_STORED_RECEIPTS`) keyed by invocation id; when it is full the oldest is evicted first, and it is reloaded at start-up. A receipt is written after the command has run and been answered, and a failed write is logged while the client still gets its receipt. Without a backend, as in `audit` with no `records_path`, nothing is stored. This is retention of the most recent receipts. It is not a durable audit log: older receipts are evicted, a refusal produces no receipt, and nothing makes the set complete. `spine authority list-receipts` reads the ring. Cost and bytes: see the note under "Node enforcement".
 
 ## Data cannot grant
 
