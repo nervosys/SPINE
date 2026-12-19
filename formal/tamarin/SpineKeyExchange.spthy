@@ -1,17 +1,29 @@
 /*
  * Tamarin Prover Model: SPINE Layer 1 Hybrid Session Handshake
- * (`spine-mesh-noise-v2\0` — Noise_XX_X25519_MLKEM768_AESGCM_SHA256)
+ * (`spine-mesh-noise-v2\0`)
  *
- * Models the deployed 3-message Noise XX-style hybrid handshake in
- * `src/spine-session/src/handshake.rs`:
+ * Naming note (2026-12-18): earlier versions of this comment named the suite
+ * Noise_XX_X25519_MLKEM768_AESGCM_SHA256 and called the protocol Noise XX.
+ * That is wrong. The handshake has no static Diffie-Hellman key and no s, es
+ * or se token. It is a SIGMA-I style signed exchange: a hybrid ephemeral
+ * exchange (X25519 and ML-KEM-768), an Ed25519 signature over the transcript
+ * hash carried inside an AEAD payload, and a Noise-like symmetric state. It is
+ * not the Noise XX pattern, and published analyses of Noise XX do not transfer
+ * to it. The theory name below is kept unchanged.
+ *
+ * Models the 3-message hybrid handshake in
+ * `src/spine-session/src/handshake.rs`, with the abstractions and the
+ * differences from the Rust code listed in formal/tamarin/README.md:
  *   - Ephemeral classical X25519 Diffie-Hellman (RFC 7748)
  *   - Ephemeral post-quantum ML-KEM-768 KEM (FIPS 203)
  *   - Long-term Ed25519 identity authentication (strict verification,
  *     identities encrypted under the hybrid ephemeral secret with AES-256-GCM)
  *   - Optional outer transport channel binding prologue (RFC 5705 TLS 1.3
  *     exporter for QUIC / TLS deployments)
- *   - Message 3 mutual key confirmation tag (closes Msg 1 replay)
- *   - Deterministic one-way HKDF key ratcheting per epoch (forward secrecy)
+ *   - Message 3 initiator key confirmation tag (the responder's confirmation
+ *     to the initiator is implicit)
+ *   - Deterministic one-way HKDF ratcheting of the initiator-to-responder key
+ *     per epoch (the epoch is a public variable)
  *
  * Modeling note: in the symbolic Dolev-Yao abstraction, AEAD ciphertexts
  * (`enc_r`, `enc_i`) are modeled via authenticated `senc` pattern matching,
@@ -19,25 +31,46 @@
  * message fields `(id_r, sig_r)` and `(id_i, sig_i)` rather than re-embedding
  * the `senc(..., k2)` / `senc(..., k3)` terms inside `h(...)`. Because `k2`
  * and `k3` are already committed via `ck1`/`ck2` in HKDF key confirmation and
- * final split, this avoids exponential Maude AC-variant duplication while
- * preserving exact transcript binding and identity hiding on the wire.
+ * final split, this avoids exponential Maude AC-variant duplication.
+ * Difference from the code (2026-12-18): `handshake.rs` hashes the AEAD
+ * ciphertexts (`MixHash(enc_r)`, `MixHash(enc_i)`), the model hashes the
+ * plaintext fields, and the model's `h4` omits the confirmation tag. The
+ * model does not prove identity hiding. See formal/tamarin/README.md.
  *
- * Security properties machine-checked by Tamarin Prover:
- *   1. `executable` — honest 3-message handshake completes with matching
- *      transcript hash and directional keys
- *   2. `session_key_pfs` — perfect forward secrecy even if both long-term
- *      Ed25519 signing keys are compromised after the handshake completes
- *   3. `hybrid_classical_compromise_secrecy` — session keys remain secret even
- *      when both ephemeral X25519 scalars are leaked (post-quantum ML-KEM holds)
- *   4. `hybrid_pq_compromise_secrecy` — session keys remain secret even when
- *      the ML-KEM-768 secret is leaked (classical X25519 holds)
- *   5. `initiator_agreement_on_responder` — Initiator authenticates Responder
- *      with exact channel binding and Msg 2 transcript
- *   6. `responder_injective_agreement` — Responder injectively authenticates
- *      Initiator with exact channel binding, full transcript, and directional
- *      keys (prevents Msg 1/Msg 3 replay and TLS/QUIC relay splicing)
- *   7. `ratchet_key_secrecy` — forward-secret secrecy across arbitrary one-way
- *      HKDF key-ratcheting epochs (proved by induction)
+ * Lemmas machine-checked by Tamarin Prover (all 8 verify for this model; each
+ * reveal exclusion below is part of the lemma; the model has no rule that
+ * reveals a session key or a ratcheted key):
+ *   1. `executable` — an honest 3-message run completes with matching
+ *      transcript hash and directional keys, with no reveal event
+ *   2. `initiator_agreement_on_responder` — if the initiator commits to a
+ *      responder with channel and Msg 2 transcript hash, a responder run with
+ *      that channel and hash started earlier. Non-injective, over the hash
+ *      and channel only (not the keys). Excludes: responder signing key
+ *      revealed before the commit. DH and KEM reveals are allowed.
+ *   3. `responder_injective_agreement` — if the responder commits to an
+ *      initiator with channel, final hash and directional keys, an initiator
+ *      run with that tuple started earlier and no second commit has it.
+ *      Excludes: either signing key revealed before the commit. DH and KEM
+ *      reveals are allowed.
+ *   4. `session_key_pfs` — session keys stay secret when both signing keys
+ *      are compromised only after the key is established. Excludes: signing
+ *      key reveal before establishment, and all DH and KEM reveals.
+ *   5. `hybrid_classical_compromise_secrecy` — session keys stay secret when
+ *      the X25519 ephemerals are revealed. Excludes: signing key reveal before
+ *      establishment, and all KEM reveals.
+ *   6. `hybrid_pq_compromise_secrecy` — session keys stay secret when the
+ *      ML-KEM secret is revealed. Excludes: signing key reveal before
+ *      establishment, and all DH reveals.
+ *   7. `ratchet_origin` — helper: every ratcheted key has an earlier active
+ *      key of the same pair.
+ *   8. `ratchet_key_secrecy` — if the adversary knows an active key (initial
+ *      or ratcheted) of a pair, it knows some initial session key of that
+ *      pair. No reveal exclusions. This does NOT state that compromise of a
+ *      later epoch leaves earlier epochs secret.
+ *
+ * Not proven: identity hiding, exporter secrecy (no exporter in the model),
+ * key independence (no session-key reveal rule), ratchet forward secrecy, and
+ * the composition with QUIC/TLS (the channel context is a public name here).
  *
  * Usage:
  *   tamarin-prover --prove formal/tamarin/SpineKeyExchange.spthy
@@ -100,7 +133,8 @@ rule Reveal_KEM_Secret:
     [ Out(~s) ]
 
 /* ========================================================================
- * 3-MESSAGE NOISE XX HYBRID HANDSHAKE (spine-mesh-noise-v2\0)
+ * 3-MESSAGE SIGNED HYBRID HANDSHAKE (spine-mesh-noise-v2\0), SIGMA-I style,
+ * not the Noise XX pattern
  * ======================================================================== */
 
 /* Message 1: Initiator -> Responder: [label, E_i, ek] */
@@ -211,7 +245,8 @@ rule Resp_Recv_Msg3_Finish:
         RespEstablished($R, $I, $chan, h4, key_i2r, key_r2i) ]->
     [ SessionKey($R, $I, key_i2r) ]
 
-/* Forward-secret one-way HKDF key ratcheting */
+/* One-way HKDF key ratcheting. Only the initiator-to-responder key is
+ * ratcheted, and the epoch is a public name, not a frame counter. */
 rule Ratchet_Traffic_Key:
     let
         next_k = ratchet(k, $epoch)
@@ -304,10 +339,13 @@ lemma ratchet_origin [reuse, use_induction]:
         Ratcheted(A, B, k, next_k) @ #i
       ==> (Ex #j. KeyActive(A, B, k) @ #j & #j < #i)"
 
-/* 7. Forward-secret traffic key secrecy across arbitrary HKDF ratcheting epochs
- * (proved by induction over epoch 0 and Ratchet_Traffic_Key). Transfers all
- * three initial-key secrecy guarantees (session_key_pfs, classical-compromise
- * hybrid, and PQ-compromise hybrid) to every subsequent ratcheted epoch. */
+/* 7. Ratcheted-key secrecy relative to the initial session key (proved by
+ * induction over epoch 0 and Ratchet_Traffic_Key). As stated, the lemma says:
+ * if the adversary knows an active key of a pair, it knows an initial session
+ * key of that pair. It carries no reveal conditions and does not express that
+ * compromise of a later epoch leaves earlier epochs secret; no rule reveals a
+ * ratcheted key. Reading it together with session_key_pfs and the two hybrid
+ * lemmas as protection for later epochs is informal. */
 tactic: crack_ratchet
 presort: S
 prio:
