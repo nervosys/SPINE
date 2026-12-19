@@ -1,6 +1,6 @@
 # Security Policy
 
-> **Status, 2026-11-24 (wire stage 5).** With the default `[authority] mode = "off"`, any client that can connect to the native port has operator-level access to all 21 commands. With `mode = "audit"` the authority gate runs for an `AUTH_REQUEST` and enforces nothing. With `mode = "required"` a command runs only with a grant chain and invocation the gate accepts; the residual risks (the node key file is the root of authority, revocation lag, unmediated metrics listener and mesh name protocol, plain-text transport, a process-wide ledger lock, no `research` build, no gateway, clock dependence, no external review) are listed in [`THREAT_MODEL.md`](THREAT_MODEL.md) N1. `required` enforces but should not yet be relied on: `HELLO_ACK` is unsigned, there is no channel binding between a grant and the transport, and an invocation's `cost` and `bytes` are declared by the invoker, not measured. The threat-model table, hardening boundaries, gateway and key-memory sections below were corrected against the code. The mesh handshake has had no external review. See [`THREAT_MODEL.md`](THREAT_MODEL.md) and [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
+> **Status, 2026-12-18 (`3.0.0` release candidate).** With the default `[authority] mode = "off"`, any client that can connect to the native port has operator-level access to all 21 commands. With `mode = "audit"` the authority gate runs for an `AUTH_REQUEST` and enforces nothing. With `mode = "required"` a command runs only with a grant chain and invocation the gate accepts, enforcing server-measured `cost`/`bytes` floors, `TaskAuth` with `root_principal` ownership, Layer 2 `RevocationFeedBundle` sync with per-effect staleness bounds, durable `ReceiptStore`, opt-in gateway credentials (`SPINE_GATEWAY_AUTH_*`), and RFC 5705 `EXPORTER-spine-wire-v1` TLS/QUIC channel binding on `IDENTIFY`. By owner decision (2026-12-18), default `[authority] mode = "off"` and unsigned `HELLO_ACK` remain in place until independent external cryptographic review of the Rust `spine-mesh-noise-v2\0` implementation completes (its symbolic model is machine-checked by Tamarin Prover 1.12.0 with 8/8 verified lemmas in CI `formal-tamarin`). See [`THREAT_MODEL.md`](THREAT_MODEL.md), [`HANDSHAKE-REVIEW.md`](HANDSHAKE-REVIEW.md), [`docs/CRYPTO_REVIEW_PACKET.md`](docs/CRYPTO_REVIEW_PACKET.md), and [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md).
 
 ## Local implementation verification
 
@@ -12,9 +12,9 @@ The development task service additionally requires encrypted TCP, pins the recip
 
 | Version | Status        | Receives security fixes |
 |---------|---------------|-------------------------|
-| 2.0.x   | Current       | Yes (2.0.1 is the published release) |
-| 1.9.x   | Previous      | Yes (critical only)     |
-| < 1.9   | EOL           | No (please upgrade)     |
+| 3.0.x   | Release candidate (`completion/agent-web`) | Yes (active branch; GitHub Release archives first) |
+| 2.0.x   | Historical    | Critical security fixes only (`2.0.1` crates.io / `v2.0.2` GitHub tag) |
+| < 2.0   | EOL           | No (please upgrade)     |
 
 2.0.0 carries fixes for four cryptographic defects found during an internal
 audit — see [`SECURITY_AUDIT.md`](SECURITY_AUDIT.md). Three of them (ephemeral
@@ -26,7 +26,7 @@ or not at all. (Historical: the Chameleon layer is no longer on the native wire;
 
 The native origin TLS configuration now applies to TCP and WSS, including explicitly required client certificates and revocation lists. Transport admission, complete-message deadlines, bounded decompression, and cancelled mesh-write retirement reduce resource growth; they do not establish a process-wide memory budget. The legacy cluster and diagnostics remain trusted-network interfaces. Native origin clients have operator access; neither mTLS nor the HTTP gateway token defines per-user roles. See [the connection policy](docs/NATIVE_OPERATIONS.md#connection-and-tls-policy) for concrete limits and unsupported modes.
 
-Mesh authentication (2026-11-21): the sender of a mesh envelope is established by a signature check against a key this node recorded for it, and by the connection's authenticated key where there is one, for name-resolution responses, hellos, acks and application calls; `envelope.from` alone is never trusted for those. `AgentId` is not derived from the key, and no variant other than name resolution and application RPC is handled at all. Pinning (2026-11-21): every authenticated dial expects the key its introduction named (a node id is the peer's Ed25519 key) and a mismatch fails the dial; a bare seed address is trusted on first contact only, then pinned in memory for the life of the process, and `namespace.seed_keys` configures a seed's key from the first dial. QUIC: the client verifies the server certificate against an explicit trusted set, the first-stream mesh handshake's key is kept for every stream of the connection, and `Application` RPC works over it; the handshake is not bound to the TLS channel (`spine-session` has no input for channel context), so a party able to terminate TLS with a certificate the client trusts can relay a genuine peer's handshake. The full table is in [the `spine-mesh` README](src/spine-mesh/README.md#trust-model).
+Mesh authentication (updated 2026-12-18): `AgentId` is derived from the public key (`SHA-256("spine-agent-id-v1\0" || pk)[..16]`), and every handler that learns or uses an `(id, key)` pair refuses non-derived pairs. The sender of a mesh envelope (`spine-mesh-envelope-v3\0` over deterministic CBOR with CBOR `bstr` for `[u8; 32]` fields) is verified against a recorded key and the connection's authenticated session key. Every authenticated dial expects the pinned key (`PinBook` / `[namespace.seed_keys]`, failing closed with `PinMismatch`); only a bare unconfigured seed uses first-contact TOFU once per process. Over QUIC, `QuicNameTransport` binds the `spine-mesh-noise-v2\0` handshake prologue to TLS 1.3 via RFC 5705 exporter `EXPORTER-spine-mesh-v2`, keeps the authenticated key across all streams, supports CA-free `connect_to_key`, and evicts pooled connections on `set_identity` (as does `WsNameTransport` for encrypted key-pinned `Application` RPC). The full table is in [the `spine-mesh` README](src/spine-mesh/README.md#trust-model).
 
 ## Reporting a Vulnerability
 
@@ -60,7 +60,7 @@ shipped components target these properties:
 
 | Asset                            | Property protected             | Mechanism                                  |
 |----------------------------------|--------------------------------|--------------------------------------------|
-| Message payloads on the wire     | Confidentiality                | Native wire: rustls 0.23 TLS, off by default; the native QUIC listener (non-default `quic` feature) refuses to start with TLS configured. Mesh: AES-256-GCM over the handshake, always. The native frame itself does no sealing |
+| Message payloads on the wire     | Confidentiality                | Native wire: rustls 0.23 TLS 1.3, off by default; optional native QUIC (`--features quic`) presents configured server-auth TLS cert chains and refuses `mutual_tls`. Mesh: AES-256-GCM over `spine-mesh-noise-v2\0` hybrid X25519 + ML-KEM-768 handshake with `2^20`-frame HKDF rekeying, always. The native frame itself does no sealing |
 | Long-lived agent identity        | Authenticity                   | Ed25519 in `spine-mesh` (`identity.rs`) and `spine-name` |
 | Cross-tenant embeddings          | Isolation                      | Only in a gateway `research` build: stateless `TitansLatentCodec`. The default gateway answers `/v1/embeddings` with 503 |
 | Certificate Transparency proofs  | Integrity                      | None. `spine-core/src/ct.rs` is compiled but unused (`#[allow(dead_code)]`); no connection is checked against it |
@@ -69,9 +69,11 @@ shipped components target these properties:
 
 ### What is **not** in scope
 
-- **Confidentiality of metadata**: timing, message sizes, peer
-  identities, and codec advertisements are intentionally visible to
-  network observers. SPINE is not a metadata-private overlay.
+- **Confidentiality of metadata**: IP addresses, timing, and message sizes
+  remain visible to network observers. Under `spine-mesh-noise-v2\0`, peer
+  Ed25519 identities and signatures are encrypted against passive wire
+  observers (not against active initiators); SPINE is not a traffic-analysis-
+  resistant or anonymous overlay.
 - **GPU memory side channels**: `spine-gpu` shaders use the standard
   wgpu/Vulkan/DX12 path; we assume the GPU and its driver are trusted.
 - **Hardware backends with HardwareUnavailable stubs**
@@ -85,25 +87,28 @@ shipped components target these properties:
 
 ## Cryptographic Choices
 
-- **TLS**: rustls 0.23 with the ring backend; webpki via rustls-webpki
-  ≥ 0.103.13 (clears the 2026 CRL / name-constraint advisories).
-- **AEAD**: AES-256-GCM via `aes-gcm = "0.10"`. Nonces are 96-bit
-  random; never reuse a (key, nonce) pair.
-- **Signing**: Ed25519 via `ed25519-dalek = "2"` with `rand_core`.
-- **Hashing**: SHA-256 via `sha2 = "0.10"`. `source_hash` in
-  `EncodedMetadata` is optional — turn it off if your input contents
-  must not be guessable by hash collision.
-- **Post-quantum**: lattice primitives in `spine-crypto` are research
-  quality, **not** production. Do not deploy `SecurityLevel::PostQuantum`
-  against a real adversary without an independent review.
+- **TLS**: rustls 0.23 with the ring backend; `rustls-webpki` 0.103.17.
+- **Mesh key exchange**: hybrid ephemeral X25519 (`curve25519-dalek` 5,
+  rejecting small-order zero outputs) + ephemeral ML-KEM-768 (`ml-kem` 0.2
+  with `zeroize` enabled) in `spine-session` (`spine-mesh-noise-v2\0`).
+- **AEAD**: AES-256-GCM via `aes-gcm = "0.10"`. Mesh frames use directional
+  keys with strict sequential 96-bit counter nonces (`0^32 || u64_be(counter)`)
+  and `2^20`-frame HKDF ratcheting; encrypted storage backups
+  (`spine-storage-backup-v1\0`) use fresh 96-bit `OsRng` nonces.
+- **Signing**: Ed25519 via `ed25519-dalek = "3"` with `verify_strict` and
+  RFC 8032 §5.1.3 canonical `y < 2^255 - 19` checks.
+- **Hashing**: SHA-256 via `sha2 = "0.10"`.
+- **Post-quantum research code**: RLWE lattice primitives in
+  `research/spine-crypto` are experimental, not compiled into default `3.0.0`
+  builds, and make no security claims.
 
 ## Known Hardening Boundaries
 
-- **Audit warnings (unmaintained transitive crates)**: `cargo audit`
-  reports 0 vulnerabilities but ~10 unmaintained-crate warnings for
-  transitives under `kube`, `eframe`, `wgpu`, `utoipa`, and
-  `scraper`. None has a known exploit at the time of release; we track
-  upstream and will bump when patched lines become available.
+- **Audit warnings (unmaintained transitive crates)**: as of 2026-12-18
+  (`0a38144`, `wasmtime 36.0.25`), `cargo audit` reports **0 vulnerabilities**,
+  `0` yanked, `0` unsound, and 3 documented lockfile unmaintained warnings
+  (`bincode 1.3.3`, `chrono 0.4.45`, and transitive `fxhash 0.2.1`); see
+  [`docs/DEPENDENCY_EXCEPTIONS.md`](docs/DEPENDENCY_EXCEPTIONS.md).
 - **Certificate Transparency**: `CtPolicy` exists in `spine-core/src/ct.rs`
   and nothing calls it; no connection is checked against CT logs.
 - **Stateful Titans codec**: `spine_protocol_research::TitansLatentCodec::stateful(...)` is

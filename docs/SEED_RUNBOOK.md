@@ -40,10 +40,10 @@ To read a seed's public key: `spine authority pubkey --signing-key spine-node.ke
 
 | Listener | Default port | Seed role | Protection |
 | --- | --- | --- | --- |
-| Mesh (`namespace.port`) | 9440 | Must be reachable by peers | The `spine-session` handshake (ML-KEM-768, Ed25519, AES-256-GCM); custom cryptography with no independent review (`HANDSHAKE-REVIEW.md`) |
+| Mesh (`namespace.port`) | 9440 | Must be reachable by peers | The `spine-session` Noise XX hybrid handshake (`spine-mesh-noise-v2\0`: X25519 + ML-KEM-768 + Ed25519, AES-256-GCM with `2^20`-frame HKDF rekeying); symbolically verified in Tamarin Prover 1.12.0 (`8/8` lemmas), awaiting independent external cryptographic review (`HANDSHAKE-REVIEW.md`) |
 | Native TCP (`server.port`) | 8080 | Not needed by peers | TLS if enabled; otherwise none. With `[authority] mode = "off"` any client that reaches it has operator-level access to all 21 commands |
 | Native WebSocket | 8081 (`port + ws_port_offset`) | Not needed | As above |
-| Native QUIC | 8082 | Only in a `--features quic` build | Refuses start with TLS configured |
+| Native QUIC | 8082 | Only in a `--features quic` build | Presents configured server-auth TLS cert chain (`tls.enabled && !tls.mutual_tls`); refuses `mutual_tls` |
 | Metrics, `/health`, `/ready`, `/dashboard` | 9090 (`metrics_port`) | Internal monitoring only | None: no authentication of its own, and not mediated by authority mode `required` |
 | Cluster listener | `port + cluster.port_offset` | Only in a `research` build | None; do not run a `research` build as a seed |
 
@@ -62,7 +62,7 @@ A `server.host` that is not loopback is refused at start unless `tls.mutual_tls`
 
 ## Start, stop, upgrade, back up, restore
 
-Follow [native operations](NATIVE_OPERATIONS.md): [monitor and stop](NATIVE_OPERATIONS.md#monitor-and-stop) (Ctrl+C refuses new sessions, persists sessions and drains for up to `shutdown_timeout_secs`; `/health` and `/ready` report 503 while draining), [back up and recover](NATIVE_OPERATIONS.md#back-up-and-recover) (stop the node, copy the whole state directory, use the SQLite online backup for a live copy; learned contacts, caches and remote replicas are rebuilt rather than restored) and its upgrade paragraph (back up first; upgrade all nodes and clients together; mixed old and new versions are not supported). Restore into an empty directory with the same configuration and key, then confirm the public key with `spine name status`.
+Follow [native operations](NATIVE_OPERATIONS.md): [monitor and stop](NATIVE_OPERATIONS.md#monitor-and-stop) (Ctrl+C refuses new sessions, persists sessions and drains for up to `shutdown_timeout_secs`; `/health` and `/ready` report 503 while draining), [back up and recover](NATIVE_OPERATIONS.md#back-up-and-recover) (stop the node, copy the whole state directory, or export an AES-256-GCM authenticated backup via `spine_core::backup::export_encrypted_backup`; replicated records and tombstones persist in `spine-mesh-replicas-v1` when `records_path` is set, while learned contacts and resolution caches are rebuilt after restart) and its upgrade paragraph (back up first; upgrade all nodes and clients together; mixed old and new versions are not supported). Restore into an empty directory with the same configuration and key, then confirm the public key with `spine name status`.
 
 ## What to monitor
 

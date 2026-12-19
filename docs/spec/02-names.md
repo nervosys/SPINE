@@ -704,7 +704,7 @@ Each item was checked against the source when this section was written.
 16. Succession: a log is at most 64 entries (decision 16); a name that rotates more often than that over its life has no way to compact the log.
 17. Succession: a holder of a superseded key can mint fresh records for any verifier that lacks the superseding entry, for as long as it lacks it; the 7-day bound covers only records signed before the rotation (10.8). Until logs are gossiped (10.11, step 5) nothing makes a verifier find out.
 18. Succession: equivocation at index 1 needs only the inception key and costs the owner the name at every verifier that sees both logs (10.5); this is a denial of service, accepted as the price of failing closed.
-19. Succession: `NameRecord::sign` still accepts only the name's own key, so no code path signs a record with a rotated key yet (10.11, step 4).
+19. Resolved (`8594bdd`, `0cfbcbe`): `NameRecord::sign_current(key, state)` signs a record with a rotated current key and attaches the `spine.succession` head claim; wired into `spine name renew`, `renewed_current`, and daemon owner renewal (10.11). `NameRecord::sign` stays restricted to the inception key.
 
 ## 10. Key succession (normative; wired into the store, the resolver, the mesh and the CLI, not yet into the daemon)
 
