@@ -5,9 +5,23 @@ written so an independent cryptographer can audit the construction and compare
 it line-by-line against `src/spine-session/src/handshake.rs` (3.0.0 release
 candidate, branch `completion/agent-web`).
 
-Updated 2026-12-18 against `src/spine-session/src/handshake.rs` at `babffca`
-(replacing the earlier `spine-mesh-hs-v1` 2-message ML-KEM-only description;
-legacy `v1` peers are rejected with `HandshakeError::WrongProtocol`).
+Updated 2026-12-18 against `src/spine-session/src/handshake.rs` as last
+changed in `2c2f9df` (the file is unchanged at `77f5c57`; the earlier commit
+`babffca`, which this line used to cite, does not contain the changes that
+section 5 item 7 describes). It replaces the earlier `spine-mesh-hs-v1`
+2-message ML-KEM-only description; legacy `v1` peers are rejected with
+`HandshakeError::WrongProtocol`.
+
+**Naming (note of 2026-12-18).** Earlier text called this handshake "Noise XX"
+or "Noise XX-style". It is not the Noise XX pattern. `handshake.rs` has no
+static Diffie-Hellman key and no `s`, `es` or `se` token. Authentication is an
+Ed25519 signature over the transcript hash, carried inside an AEAD payload, on
+top of a hybrid ephemeral exchange (X25519 and ML-KEM-768) and a Noise-like
+symmetric state (chaining key, transcript hash, `MixKey`, `MixHash`). That is a
+SIGMA-I style signed exchange. Published analyses of Noise XX do not transfer to
+it, and a proof about SIGMA-I does not transfer directly either. Where this
+document or the code still says "Noise XX-style", read it as this description.
+The protocol label `spine-mesh-noise-v2\0` is on the wire and is unchanged.
 
 **What is being asked:** whether the construction below delivers the properties
 claimed in §4, whether the concessions and subtle implementation points in §5
@@ -43,6 +57,11 @@ Assumed adversary:
   points / non-canonical encodings.
 - **Not assumed**: compromise of a live endpoint's memory, or of the OS CSPRNG.
 
+Scope (note of 2026-12-18): the passive, harvest-now-decrypt-later
+confidentiality goal above applies to traffic carried under the session keys of
+this handshake, which is the TCP and WebSocket mesh paths. It does not apply to
+QUIC; see "Scope of the hybrid-confidentiality claim" in section 4.
+
 Each node holds one long-term Ed25519 keypair. That key is simultaneously the
 node's transport authentication key, its 256-bit DHT keyspace position, the
 input to its derived `AgentId` (`SHA-256("spine-agent-id-v1\0" || pk)[..16]`),
@@ -65,7 +84,8 @@ Authentication is classical Ed25519 only (see §5).
 
 ## 3. The protocol (`spine-mesh-noise-v2\0`)
 
-Three messages (Noise XX-style transcript pattern). `‖` is concatenation. Every
+Three messages (a SIGMA-I style signed exchange over a Noise-like symmetric
+state; see the naming note at the top). `‖` is concatenation. Every
 wire field is prefixed with a `u16` big-endian length; every handshake message
 is capped at `MAX_HANDSHAKE_BYTES = 4096` bytes before field parsing. Every
 `MixHash(x)` hashes `h ‖ u32_be(|x|) ‖ x`.
@@ -97,7 +117,7 @@ RFC 5705 TLS 1.3 exporter "EXPORTER-spine-mesh-v2" over QUIC, or "" on TCP/WS):
 Initiator I (long-term signing key sk_I, public id_I)
 Responder R (long-term signing key sk_R, public id_R)
 
---- Message 1 (1,243 bytes; carries NO initiator identity) ---
+--- Message 1 (1,242 bytes; carries NO initiator identity) ---
 I: e_i ← OsRng(32);  E_i = X25519(e_i, basepoint)         [32 B]
    (dk, ek) ← ML-KEM-768.KeyGen(OsRng)                    [ek: 1184 B]
    msg1 = field(PROTOCOL_LABEL) ‖ field(E_i) ‖ field(ek)
@@ -123,7 +143,7 @@ R: parse msg1; require label = PROTOCOL_LABEL, |E_i| = 32, |ek| = 1184, no trail
    msg2 = field(PROTOCOL_LABEL) ‖ field(E_r) ‖ field(ct) ‖ field(enc_r)
    R → I: msg2
 
---- Message 3 (167 bytes; hides initiator identity, signature & confirmation tag) ---
+--- Message 3 (168 bytes; hides initiator identity, signature & confirmation tag) ---
 I: parse msg2; require label = PROTOCOL_LABEL, |E_r| = 32, |ct| = 1088, |enc_r| = 112
    h ← MixHash(E_r);  h ← MixHash(ct)
    x_ss = X25519(e_i, E_r)
@@ -158,8 +178,13 @@ R: parse msg3; require label = PROTOCOL_LABEL, |enc_i| = 144, no trailing bytes
    exporter_secret = HKDF-Expand(PRK, DOMAIN_INFO_EXPORTER, 32)
 ```
 
-Total handshake bytes on the wire: `1,243 + 1,260 + 167 = 2,670` bytes across 3
-messages (1.5 RTT before initiator's first encrypted frame).
+Total handshake bytes on the wire: `1,242 + 1,260 + 168 = 2,670` bytes across 3
+messages (1.5 RTT before initiator's first encrypted frame). The sizes follow
+from the constants in `handshake.rs` (a 22-byte label field, `EK_LEN` 1,184,
+`CT_LEN` 1,088, `ENC_RESP_LEN` 112, `ENC_INIT_LEN` 144, two-byte field prefixes)
+and match `msg1_len`, `msg2_len` and `msg3_len` in
+`docs/spec/01-session.vectors.json`. An earlier version of this section gave
+1,243 and 167; those were wrong (note of 2026-12-18).
 
 ### Record layer and forward-secret ratcheting (`Session::seal`, `Session::open`)
 
@@ -183,38 +208,143 @@ messages (1.5 RTT before initiator's first encrypted frame).
 1. **Hybrid confidentiality & forward secrecy**: traffic remains confidential
    against a passive or active adversary even if both long-term Ed25519 keys are
    later compromised, and even if **either** classical X25519 **or** ML-KEM-768
-   is broken (as long as the other holds).
+   is broken (as long as the other holds). This applies to traffic carried under
+   this handshake's session keys (TCP and WebSocket), not to QUIC; see the scope
+   statement below. The Tamarin model checks this for the model (lemmas
+   `session_key_pfs`, `hybrid_classical_compromise_secrecy`,
+   `hybrid_pq_compromise_secrecy`), with the reveal exclusions given below.
 2. **Mutual authentication & injective agreement**: `sig_r` commits to `E_i`,
    `ek`, `E_r`, `ct`, and `channel_context`; `sig_i` and `confirm_i` commit to
    the full transcript including `enc_r`. Replaying `msg1` cannot complete a
-   session without holding `e_i` and `dk`.
+   session without holding `e_i` and `dk`. Key confirmation is asymmetric
+   (note of 2026-12-18): the initiator's proof is explicit (`confirm_i`, checked
+   by the responder in constant time, plus `sig_i`). The responder's
+   confirmation to the initiator is implicit: the initiator can open `enc_r`
+   only with the hybrid secret and then verifies `sig_r`, but the responder
+   sends no confirmation tag. "Mutual key confirmation" in the code's module
+   comment should be read this way. In the model, `initiator_agreement_on_responder`
+   is non-injective and covers the transcript hash, not the keys;
+   `responder_injective_agreement` is injective and covers the keys.
 3. **Peer identity hiding**: neither `id_I` nor `id_R` (nor their signatures)
    appears in cleartext on the wire; a passive observer cannot identify either
-   peer from handshake messages.
+   peer from handshake messages. This is a design claim. It is **not** proved:
+   the Tamarin model has no identity-hiding lemma or equivalence query.
 4. **Channel binding**: over QUIC (`mesh_quic.rs`), both sides supply the
    32-byte RFC 5705 TLS 1.3 exporter (`EXPORTER-spine-mesh-v2`) as
    `channel_context`, preventing cross-channel handshake splicing by a TLS
-   interceptor.
+   interceptor. This composition is **not modelled** (the model's channel
+   context is a public name) and has no test that places a TLS-terminating
+   relay between two QUIC endpoints; see the scope statement below.
 5. **Post-ratchet forward secrecy**: compromising a ratcheted directional key at
-   epoch `n` does not reveal keys from prior epochs `< n`.
+   epoch `n` does not reveal keys from prior epochs `< n`. This follows from the
+   one-way HKDF step in `ratchet_key`, but it is a design claim: the Tamarin
+   lemma `ratchet_key_secrecy` does not state it (see below).
 6. **Strict canonical signature & key validation**: `is_canonical_ed25519`
    rejects non-canonical `y >= 2^255 - 19` encodings; `verify_strict` rejects
    small-order keys and malleable signatures; `is_all_zero_ct` rejects
    small-order X25519 points.
 
+### Scope of the hybrid-confidentiality claim (note of 2026-12-18)
+
+Property 1 holds for traffic that is encrypted under the session keys this
+handshake derives. That is the TCP mesh path (`mesh_tcp.rs`) and the WebSocket
+mesh path (`mesh_ws.rs`, `attach_secure`). It does not hold for QUIC.
+
+- **QUIC.** In `src/spine-mesh/src/mesh_quic.rs` the handshake runs once, on the
+  first stream, for identity only. The session keys are dropped, and the
+  connection's traffic is protected by QUIC's TLS 1.3 alone. The hybrid and
+  harvest-now-decrypt-later claim therefore does not cover QUIC traffic. Whether
+  the TLS layer offers any post-quantum key exchange is a property of the
+  rustls provider. The code selects the `ring` provider explicitly
+  (`install_crypto_provider` in `mesh_quic.rs`; `QuicEndpointBuilder::client_config_with_roots`
+  and `client_config_for_key_pinned` in `spine-protocol`), and the workspace
+  `Cargo.toml` enables rustls with features `ring` and `std` only. No code in the
+  repository selects a post-quantum group. The `ring` provider source I could read
+  here (rustls 0.23.37 in the local cargo registry) lists X25519, secp256r1 and
+  secp384r1; `Cargo.lock` resolves rustls 0.23.46, whose source is not
+  available here, and it also lists `aws-lc-rs` as a dependency of rustls, which I
+  did not trace. What groups the locked build offers is **not established here**.
+- **Authentication on QUIC.** The connect-to-a-key dial
+  (`QuicNameTransport::connect_to_key`) uses `KeyPinnedQuicVerifier`, which
+  accepts any non-empty server certificate and checks only the TLS handshake
+  signature. The identity of the peer rests on the handshake's signature and on
+  the TLS exporter being bound into it as `channel_context`. That composition is
+  not in the Tamarin model, and no test relays or terminates TLS between a client
+  and a server. The tests cover a correct key and a wrong key
+  (`connect_to_a_key_over_quic_works_without_ca_and_rejects_wrong_key`) and, in
+  `spine-session`, a mismatched context value
+  (`mismatched_channel_binding_context_fails_handshake`).
+- **What the daemon uses.** `src/spine-core/src/namespace.rs` builds a
+  `TcpNameTransport` with `Security::Encrypted`. No code in `spine-core`
+  constructs `QuicNameTransport` or `WsNameTransport`. The QUIC and WebSocket
+  mesh transports are library code and tests.
+
 **Symbolic proof (`formal/tamarin/SpineKeyExchange.spthy`):** machine-checked
 with **Tamarin Prover 1.12.0 + Maude 3.4** (`0` wellformedness warnings, **8/8
-lemmas verified**: `executable`, `initiator_agreement_on_responder`,
-`responder_injective_agreement`, `session_key_pfs`,
-`hybrid_classical_compromise_secrecy`, `hybrid_pq_compromise_secrecy`,
-`ratchet_origin`, `ratchet_key_secrecy`), enforced on every PR in CI job
+lemmas verified for the model**), enforced on every PR in CI job
 `formal-tamarin`. Symbolic verification checks the abstract Dolev-Yao protocol
 logic and does **not** prove side-channel resistance, computational tightness,
-or bug-free Rust implementation.
+or bug-free Rust implementation. What each lemma states, as written (note of
+2026-12-18; the full table with reveal exclusions is in
+`formal/tamarin/README.md`):
+
+1. `executable`: an honest run completes with matching hash and keys.
+2. `initiator_agreement_on_responder`: a committed initiator's transcript hash
+   and channel were produced by an earlier responder run. Non-injective, over
+   the hash and channel only (not the keys). Excludes a revealed responder
+   signing key before the commit; DH and KEM reveals are allowed.
+3. `responder_injective_agreement`: a committed responder's tuple (channel,
+   final hash, both keys) was produced by an earlier initiator run, and is
+   committed once. Excludes a revealed signing key of either party before the
+   commit; DH and KEM reveals are allowed.
+4. `session_key_pfs`: session keys stay secret if signing keys are revealed only
+   after establishment. Excludes all DH and KEM reveals.
+5. `hybrid_classical_compromise_secrecy`: as 4, with X25519 ephemerals revealed.
+   Excludes all KEM reveals.
+6. `hybrid_pq_compromise_secrecy`: as 4, with the ML-KEM secret revealed.
+   Excludes all DH reveals.
+7. `ratchet_origin`: helper; every ratcheted key has an earlier active key.
+8. `ratchet_key_secrecy`: if the adversary knows an active key of a pair, it
+   knows an initial session key of that pair. It does **not** state that
+   compromise of a later epoch leaves earlier epochs secret, and no model rule
+   reveals a ratcheted key. Earlier text called this "ratchet forward secrecy";
+   that claim is not proved.
+
+**Not proven:** identity hiding, exporter secrecy (the model has no exporter),
+key independence (no rule reveals a session key), ratchet forward secrecy, and
+the QUIC composition.
+
+**What the CI job says.** `formal-tamarin` requires the wellformedness message,
+no `falsified`, `analysis incomplete` or `WARNING:`, and exactly eight
+`verified (` lines. That means the eight lemmas verify for the model. It does
+not say the Rust code implements the model, and it does not check what a lemma
+states.
+
+**Differences between the model and the code** (each checked against
+`handshake.rs`; the full table is in `formal/tamarin/README.md`):
+
+| Model | Rust code |
+| --- | --- |
+| `h3` hashes the responder's plaintext identity and signature | `MixHash(enc_r)`: the AEAD ciphertext |
+| `h4` omits the confirmation tag | `MixHash(enc_i)`, which contains the tag |
+| `senc` has no associated data | AES-256-GCM with `aad = h` |
+| No exporter | `exporter_secret` and `export_keying_material` |
+| Only the initiator-to-responder key is ratcheted; the epoch is a public variable | Both directions ratchet, with per-direction epoch counters tied to the frame counter |
+| KEM is abstract: no implicit rejection, no key validation | ML-KEM-768 through the `ml-kem` crate; only the key length is checked in `handshake.rs` |
+| Prime-order group: no clamping, no all-zero check, no small-order points | X25519 with clamping and an all-zero shared-secret check |
+| Peer public key taken from a `!Pk` fact (an expected key is assumed) | `expected_peer` is optional; `None` accepts any canonical signing key; pinning policy is outside the handshake |
+| Channel context is a public name | Empty on TCP and WebSocket; a TLS exporter on QUIC, where the session keys are then discarded |
+| Tuples inside `h(...)`; length prefixes and the label in `h1` abstracted | `MixHash` hashes a four-byte length and the data; fields have two-byte prefixes |
 
 **Deterministic golden vectors:** `docs/spec/01-session.vectors.json` pins
-`msg1`/`msg2`/`msg3` SHA-256 digests, `handshake_hash`, exporter output, and
-`frame0` ciphertext (`handshake.rs::tests::deterministic_handshake_matches_pinned_vector`).
+`msg1`/`msg2`/`msg3` SHA-256 digests, their lengths, `handshake_hash`, exporter
+output, and `frame0` ciphertext
+(`handshake.rs::tests::deterministic_handshake_matches_pinned_vector`). Note of
+2026-12-18: these are a regression pin. The same test produces the file (with
+`SPINE_WRITE_SESSION_VECTOR=1`) and checks it. The file holds digests, not the
+message bytes. It has no negative cases, and unlike the wire, names, authority
+and objects vectors it has no independent checker under `scripts/`. It does
+not show that another implementation agrees.
 
 ## 5. Known concessions and review questions
 
@@ -230,7 +360,7 @@ or bug-free Rust implementation.
    handshake deadlines bound concurrency (`mesh_tcp.rs` / `mesh_ws.rs` /
    `mesh_quic.rs`). **Review question:** is a stateless cookie or puzzle needed
    under Internet-exposed deployments?
-3. **Active identity disclosure to responder / initiator.** Noise XX hides
+3. **Active identity disclosure to responder / initiator.** This handshake hides
    `id_R` from passive observers, not from an active initiator (who receives
    `enc_r` before proving `id_I`). Conversely, `id_I` is hidden from both
    passive observers and unauthenticated active responders (only the peer holding
@@ -289,7 +419,7 @@ inputs, zeroization boundaries, and transport-level pin/channel-binding wiring.
 
 | Concern | Location |
 | --- | --- |
-| Noise XX hybrid state machine, domain labels, AEAD & ratcheting | `src/spine-session/src/handshake.rs` |
+| Hybrid signed-exchange state machine (SIGMA-I style), domain labels, AEAD & ratcheting | `src/spine-session/src/handshake.rs` |
 | Deterministic golden vectors | `docs/spec/01-session.vectors.json`, `handshake.rs` (`deterministic_handshake_matches_pinned_vector`) |
 | Machine-checked Tamarin Prover 1.12.0 model | `formal/tamarin/SpineKeyExchange.spthy`, `formal/tamarin/README.md` |
 | TCP / WS / QUIC transport integration, `PinBook`, `EXPORTER-spine-mesh-v2` | `src/spine-mesh/src/mesh_tcp.rs`, `mesh_ws.rs`, `mesh_quic.rs` |
@@ -299,8 +429,8 @@ inputs, zeroization boundaries, and transport-level pin/channel-binding wiring.
 
 ## 8. Status
 
-Symbolically verified in Tamarin Prover 1.12.0 (`8/8` lemmas, gated in CI
-`formal-tamarin`), **not yet independently reviewed by an external
+Symbolically verified for the model in Tamarin Prover 1.12.0 (`8/8` lemmas,
+gated in CI `formal-tamarin`; section 4 says what they state), **not yet independently reviewed by an external
 cryptographer**. By owner policy, `[authority] mode = "off"` remains the
 default and `HELLO_ACK` remains unsigned until external cryptographic review of
 this implementation completes.
