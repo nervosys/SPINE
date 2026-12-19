@@ -319,21 +319,24 @@ impl SymmetricState {
 
     fn split(&self, peer: [u8; 32], role: Role) -> Session {
         let hk = Hkdf::<Sha256>::new(Some(&self.h), &self.ck);
-        let mut i2r = [0u8; 32];
-        let mut r2i = [0u8; 32];
-        let mut exporter_secret = [0u8; 32];
-        hk.expand(DOMAIN_INFO_I2R, &mut i2r).expect("HKDF expand");
-        hk.expand(DOMAIN_INFO_R2I, &mut r2i).expect("HKDF expand");
-        hk.expand(DOMAIN_INFO_EXPORTER, &mut exporter_secret)
+        // The local copies are wiped on drop; the `Session` owns its own.
+        let mut i2r = Zeroizing::new([0u8; 32]);
+        let mut r2i = Zeroizing::new([0u8; 32]);
+        let mut exporter_secret = Zeroizing::new([0u8; 32]);
+        hk.expand(DOMAIN_INFO_I2R, &mut i2r[..])
+            .expect("HKDF expand");
+        hk.expand(DOMAIN_INFO_R2I, &mut r2i[..])
+            .expect("HKDF expand");
+        hk.expand(DOMAIN_INFO_EXPORTER, &mut exporter_secret[..])
             .expect("HKDF expand");
         let (tx_key, rx_key) = match role {
-            Role::Initiator => (i2r, r2i),
-            Role::Responder => (r2i, i2r),
+            Role::Initiator => (*i2r, *r2i),
+            Role::Responder => (*r2i, *i2r),
         };
         Session {
             tx_key,
             rx_key,
-            exporter_secret,
+            exporter_secret: *exporter_secret,
             handshake_hash: self.h,
             tx_counter: 0,
             rx_counter: 0,
@@ -515,18 +518,22 @@ impl Initiator {
         let peer_point: [u8; 32] = resp_x25519
             .try_into()
             .map_err(|_| HandshakeError::Malformed)?;
-        let mut x25519_ss = MontgomeryPoint(peer_point)
-            .mul_clamped(self.x25519_secret)
-            .to_bytes();
+        // Held in `Zeroizing` so every return path wipes it.
+        let x25519_ss = Zeroizing::new(
+            MontgomeryPoint(peer_point)
+                .mul_clamped(self.x25519_secret)
+                .to_bytes(),
+        );
         if is_all_zero_ct(&x25519_ss) {
-            x25519_ss.zeroize();
             return Err(HandshakeError::WeakKey);
         }
 
-        let dk_encoded =
+        let mut dk_encoded =
             <Encoded<DecapsulationKey<MlKem768Params>>>::try_from(self.dk_bytes.as_slice())
                 .map_err(|_| HandshakeError::KemFailure)?;
         let dk = DecapsulationKey::<MlKem768Params>::from_bytes(&dk_encoded);
+        // The encoded copy is no longer needed once `dk` exists.
+        dk_encoded.zeroize();
         let ct_typed =
             <ml_kem::Ciphertext<MlKem768>>::try_from(ct).map_err(|_| HandshakeError::Malformed)?;
         let mut mlkem_ss = dk
@@ -534,17 +541,17 @@ impl Initiator {
             .map_err(|_| HandshakeError::KemFailure)?;
 
         let mut hybrid_ikm = [0u8; 64];
-        hybrid_ikm[..32].copy_from_slice(&x25519_ss);
+        hybrid_ikm[..32].copy_from_slice(&x25519_ss[..]);
         hybrid_ikm[32..].copy_from_slice(mlkem_ss.as_slice());
-        x25519_ss.zeroize();
+        drop(x25519_ss);
         mlkem_ss.zeroize();
 
-        let mut k2 = self.state.mix_key(&hybrid_ikm);
+        let k2 = Zeroizing::new(self.state.mix_key(&hybrid_ikm));
         hybrid_ikm.zeroize();
 
         let h_before_resp = self.state.h;
         let resp_plain = Zeroizing::new(self.state.decrypt_and_hash(&k2, enc_resp)?);
-        k2.zeroize();
+        drop(k2);
         if resp_plain.len() != ED25519_PUB + ED25519_SIG {
             return Err(HandshakeError::Malformed);
         }
@@ -676,19 +683,20 @@ impl Responder {
         let mut state = SymmetricState::initialize(channel_context);
         state.mix_hash(msg1);
 
-        let mut x25519_secret = [0u8; 32];
-        rng.fill_bytes(&mut x25519_secret);
-        let resp_x25519 = X25519_BASEPOINT.mul_clamped(x25519_secret).to_bytes();
+        let mut x25519_secret = Zeroizing::new([0u8; 32]);
+        rng.fill_bytes(&mut x25519_secret[..]);
+        let resp_x25519 = X25519_BASEPOINT.mul_clamped(*x25519_secret).to_bytes();
 
         let peer_point: [u8; 32] = init_x25519
             .try_into()
             .map_err(|_| HandshakeError::Malformed)?;
-        let mut x25519_ss = MontgomeryPoint(peer_point)
-            .mul_clamped(x25519_secret)
-            .to_bytes();
-        x25519_secret.zeroize();
+        let x25519_ss = Zeroizing::new(
+            MontgomeryPoint(peer_point)
+                .mul_clamped(*x25519_secret)
+                .to_bytes(),
+        );
+        drop(x25519_secret);
         if is_all_zero_ct(&x25519_ss) {
-            x25519_ss.zeroize();
             return Err(HandshakeError::WeakKey);
         }
 
@@ -704,12 +712,12 @@ impl Responder {
         state.mix_hash(&ct_bytes);
 
         let mut hybrid_ikm = [0u8; 64];
-        hybrid_ikm[..32].copy_from_slice(&x25519_ss);
+        hybrid_ikm[..32].copy_from_slice(&x25519_ss[..]);
         hybrid_ikm[32..].copy_from_slice(mlkem_ss.as_slice());
-        x25519_ss.zeroize();
+        drop(x25519_ss);
         mlkem_ss.zeroize();
 
-        let mut k2 = state.mix_key(&hybrid_ikm);
+        let k2 = Zeroizing::new(state.mix_key(&hybrid_ikm));
         hybrid_ikm.zeroize();
 
         let our_id = signing.verifying_key().to_bytes();
@@ -718,7 +726,7 @@ impl Responder {
         resp_plain.extend_from_slice(&our_id);
         resp_plain.extend_from_slice(&our_sig);
         let enc_resp = state.encrypt_and_hash(&k2, &resp_plain);
-        k2.zeroize();
+        drop(k2);
         resp_plain.zeroize();
 
         let k3 = state.mix_key(DOMAIN_MSG3_KEY);
