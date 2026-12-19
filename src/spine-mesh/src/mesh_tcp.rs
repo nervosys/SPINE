@@ -494,7 +494,7 @@ pub async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     client_handshake_with_context(stream, signing, expected_peer, &[]).await
 }
 
-/// Like [`client_handshake`], binding the Noise XX hybrid transcript to an
+/// Like [`client_handshake`], binding the hybrid handshake transcript to an
 /// outer transport `channel_context` (for example an RFC 5705 TLS 1.3 exporter
 /// value from QUIC or TLS).
 pub async fn client_handshake_with_context<S: AsyncRead + AsyncWrite + Unpin>(
@@ -664,7 +664,7 @@ pub async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     server_handshake_with_context(stream, signing, &[]).await
 }
 
-/// Like [`server_handshake`], binding the Noise XX hybrid transcript to an
+/// Like [`server_handshake`], binding the hybrid handshake transcript to an
 /// outer transport `channel_context`.
 pub async fn server_handshake_with_context<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,

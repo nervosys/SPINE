@@ -1,11 +1,20 @@
 //! Authenticated, forward-secret hybrid session channel (`spine-mesh-noise-v2`).
 //!
-//! ## Construction: Noise XX-style Hybrid X25519 + ML-KEM-768
+//! ## Construction: signed hybrid X25519 + ML-KEM-768 exchange
 //!
 //! Replaces the earlier 2-message ML-KEM-only handshake (`spine-mesh-hs-v1`)
-//! with a 3-message Noise XX-style transcript construction combining classical
-//! X25519 (RFC 7748) and post-quantum ML-KEM-768 (FIPS 203), authenticated by
-//! strict Ed25519 signatures over canonical public keys:
+//! with a 3-message signed exchange over a Noise-like symmetric state,
+//! combining classical X25519 (RFC 7748) and post-quantum ML-KEM-768
+//! (FIPS 203), authenticated by strict Ed25519 signatures over canonical
+//! public keys.
+//!
+//! Naming: this is not the Noise XX pattern. There is no static
+//! Diffie-Hellman key and no `s`, `es` or `se` token; authentication is an
+//! Ed25519 signature over the transcript hash, carried inside an AEAD payload
+//! (a SIGMA-I style signed exchange). Published analyses of Noise XX do not
+//! transfer to it. The label keeps the word `noise` because it is on the wire.
+//!
+//! Message flow:
 //!
 //! ```text
 //! SymmetricState initialized with:
@@ -53,7 +62,7 @@
 //! - **Channel binding**: callers running over TLS/QUIC supply an RFC 5705
 //!   exporter value as the handshake prologue so a TLS-terminating relay
 //!   cannot splice a handshake across channels.
-//! - **Replay protection & mutual key confirmation**: Msg 3 binds initiator
+//! - **Replay protection & key confirmation**: Msg 3 binds initiator
 //!   identity and a 32-byte key confirmation tag to responder freshness (`E_r`,
 //!   `ct`), so replaying Msg 1 cannot complete a session.
 //! - **Forward-secret key ratcheting**: directional traffic keys ratchet
@@ -77,7 +86,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// Domain separator for the Noise XX hybrid handshake (`v2`).
+/// Domain separator for the hybrid handshake (`v2`).
 pub const PROTOCOL_LABEL: &[u8] = b"spine-mesh-noise-v2\0";
 
 /// Domain separator for HKDF chaining-key mixing.
@@ -373,7 +382,7 @@ fn verify_transcript(
 
 // ──────────────────────────────── Initiator ────────────────────────────────
 
-/// The dialing half of a Noise XX hybrid handshake, awaiting Msg 2.
+/// The dialing half of a hybrid handshake, awaiting Msg 2.
 ///
 /// Holds the ephemeral X25519 secret and ML-KEM-768 decapsulation key, both
 /// wiped on drop.
@@ -606,7 +615,7 @@ impl Initiator {
 
 // ──────────────────────────────── Responder ────────────────────────────────
 
-/// The accepting half of the Noise XX hybrid handshake.
+/// The accepting half of the hybrid handshake.
 pub struct Responder;
 
 /// Intermediate responder state after producing Msg 2, awaiting Msg 3

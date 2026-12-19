@@ -19,7 +19,7 @@
   - Session timing & wire sizes: `cargo run --release --locked`
 - **Security, compression, and concurrency settings:**
   - Wire codec (`hot_path_bench`, `wire_sizes`): plaintext CBOR (default hot path, no compression) vs `serde_json`; `cbor+zstd` opt-in compression reported separately (`wire_sizes` skips compression below 1 KiB).
-  - Session cryptography (`measure_session`): Noise XX hybrid `spine-mesh-noise-v2\0` (ephemeral X25519 + ephemeral ML-KEM-768 + mutual Ed25519 signatures + identity hiding + Msg 3 key confirmation) and directional AES-256-GCM records (`rekey_interval = 2^20`).
+  - Session cryptography (`measure_session`): hybrid signed handshake `spine-mesh-noise-v2\0` (SIGMA-I style, not the Noise XX pattern) (ephemeral X25519 + ephemeral ML-KEM-768 + mutual Ed25519 signatures + identity hiding + Msg 3 key confirmation) and directional AES-256-GCM records (`rekey_interval = 2^20`).
   - Real loopback TCP (`network_realistic`): plaintext `TCP_NODELAY` over `127.0.0.1` ephemeral ports; `concurrent_connections` measures `N = 4, 16, 64` pre-established persistent connections executing parallel 1 KiB roundtrips.
 - **Measurement discipline:**
   - **Token transport speed is strictly separate from LLM model generation speed.** Every streaming metric below measures SPINE wire framing, flow control, cancellation, resumption, and codec serialization — never model inference throughput, which is bounded by external inference servers / accelerators.
@@ -57,7 +57,7 @@ All stream measurements exercise `NativeStreamController` and `StreamResumeToken
 | **Cooperative cancel latency** (`cancel` clearing 8 queued tokens + `STREAM_END`) | **1.31 µs** | `[1.29 µs, 1.40 µs]` | 1.38 µs | 155.8 ns | Drops queued chunks, encodes `StreamEndReason::Cancelled` |
 | **Stream resumption time** (`StreamResumeToken` -> `resume_stream` -> next token) | **1.31 µs** | `[1.30 µs, 1.33 µs]` | 1.37 µs | 139.9 ns | Preserves exact monotonic `seq` and `byte_offset` |
 | **1536-dim f32 tensor roundtrip** (`LatentVector` `to_bytes` + `from_bytes`) | **1.45 µs** | `[1.40 µs, 1.49 µs]` | 1.45 µs | 79.2 ns | **6,156 B** on wire (`4.008 B/f32`; 3.87 GiB/s sustained) |
-| **Noise XX hybrid handshake** (full 3-msg X25519 + ML-KEM-768 + Ed25519, `n=200`) | **384.60 µs** | `p95=450.50 µs`, `p99=567.70 µs` | 374.06 µs | 57.81 µs | **2,670 B total** (`msg1=1,242 B`, `msg2=1,260 B`, `msg3=168 B`); `min=291.60 µs`, `max=612.80 µs` |
+| **Hybrid handshake** (full 3-msg X25519 + ML-KEM-768 + Ed25519, `n=200`) | **384.60 µs** | `p95=450.50 µs`, `p99=567.70 µs` | 374.06 µs | 57.81 µs | **2,670 B total** (`msg1=1,242 B`, `msg2=1,260 B`, `msg3=168 B`); `min=291.60 µs`, `max=612.80 µs` |
 | **AES-256-GCM record `seal` + `open` (64 B)** (`n=10,000`) | **0.60 µs** | `p95=0.60 µs`, `p99=0.70 µs` | 0.57 µs | 0.76 µs | `min=0.50 µs`, `max=74.20 µs` |
 | **AES-256-GCM record `seal` + `open` (1 KiB)** (`n=10,000`) | **1.80 µs** | `p95=2.00 µs`, `p99=2.10 µs` | 1.84 µs | 0.49 µs | `min=1.70 µs`, `max=30.10 µs` |
 | **AES-256-GCM record `seal` + `open` (16 KiB)** (`n=10,000`) | **21.70 µs** | `p95=24.30 µs`, `p99=37.80 µs` | 22.18 µs | 6.75 µs | `min=19.50 µs`, `max=554.20 µs` |

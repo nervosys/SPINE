@@ -14,7 +14,7 @@
 //!
 //! Historical collision guard: the retired v1 mesh session handshake
 //! (`spine-mesh-hs-v1` and its sub-labels, superseded by the NUL-terminated
-//! Noise XX hybrid v2 labels in [`domains`]) is retained in
+//! hybrid handshake v2 labels in [`domains`]) is retained in
 //! [`LEGACY_MESH_SESSION_V1_LABELS`] solely so no current domain string can
 //! ever share a prefix with a retired v1 wire label.
 
@@ -97,7 +97,7 @@ fn domains() -> Vec<(&'static str, &'static [u8])> {
         // spine-mesh
         ("AGENT_ID_DOMAIN", spine_mesh::AGENT_ID_DOMAIN),
         ("ENVELOPE_SIG_DOMAIN", spine_mesh::mesh::ENVELOPE_SIG_DOMAIN),
-        // spine-session (v2 Noise XX hybrid X25519 + ML-KEM-768)
+        // spine-session (v2 hybrid X25519 + ML-KEM-768)
         ("PROTOCOL_LABEL", spine_session::handshake::PROTOCOL_LABEL),
         ("DOMAIN_MIX_KEY", spine_session::handshake::DOMAIN_MIX_KEY),
         ("DOMAIN_RESP_SIG", spine_session::handshake::DOMAIN_RESP_SIG),

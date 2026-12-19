@@ -4,15 +4,18 @@
 //! A client may send one `IDENTIFY` frame as the first frame after it has read
 //! `HELLO_ACK`. The frame signs a message that covers the exact bodies of the
 //! two handshake frames (so the server's per-connection `binding` is in it)
-//! and a channel-binding input that is empty in this revision. The server
+//! and a channel-binding input: the RFC 5705 exporter value of the enclosing
+//! TLS or QUIC session, or empty on a transport that has none. The server
 //! verifies it with strict Ed25519 verification and, on success, records the
 //! key as the connection's identity.
 //!
 //! The identity grants nothing. It proves that some party that holds the
 //! private key signed a message made for this connection; it does not prove
-//! that the party that signed is the party that is sending the frames, because
-//! nothing ties the signature to the byte stream (no channel binding), so a
-//! relay that forwards the handshake frames unchanged is not detected.
+//! that the party that signed is the party that is sending the frames unless
+//! `channel` carries the transport's exporter value. With an empty `channel`
+//! nothing ties the signature to the byte stream, so a relay that forwards the
+//! handshake frames unchanged is not detected. The binding covers this frame
+//! only; no later frame is signed.
 
 use ed25519_dalek::{Signature, Signer};
 use serde::{Deserialize, Serialize};
@@ -109,8 +112,9 @@ pub fn signed_message(transcript: &Transcript, channel: &[u8], key: &[u8; 32]) -
 
 /// The body of an `IDENTIFY` frame: a closed map `{key, sig, channel}`.
 ///
-/// In this revision `channel` MUST be empty and a server refuses any other
-/// value.
+/// `channel` MUST equal the value the server expects for the connection: the
+/// transport's exporter value, or empty where the transport has none. A
+/// server refuses any other value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identify {
@@ -120,7 +124,7 @@ pub struct Identify {
     /// Ed25519 signature by `key` over [`signed_message`].
     #[serde(with = "crate::wirefmt::byte_array")]
     pub sig: [u8; 64],
-    /// The channel-binding input; empty today.
+    /// The channel-binding input; empty on a transport with no exporter.
     #[serde(with = "crate::wirefmt::bytes")]
     pub channel: Vec<u8>,
 }

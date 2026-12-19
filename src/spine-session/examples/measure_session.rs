@@ -1,4 +1,4 @@
-//! Measure Noise XX hybrid X25519 + ML-KEM-768 + Ed25519 handshake and
+//! Measure the hybrid X25519 + ML-KEM-768 + Ed25519 handshake and
 //! AES-256-GCM record seal/open distributions in release mode.
 //!
 //! Run with:
@@ -74,7 +74,7 @@ fn main() {
         msg1.len() + reply.reply.len() + fin.confirm.len()
     );
 
-    // Warmup + measure full 3-message Noise XX hybrid handshake (both sides).
+    // Warmup + measure full 3-message hybrid handshake (both sides).
     const HS_WARMUP: usize = 10;
     const HS_ITERS: usize = 200;
     for _ in 0..HS_WARMUP {

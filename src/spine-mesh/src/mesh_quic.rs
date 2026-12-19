@@ -86,14 +86,14 @@
 //!
 //! ## Channel binding
 //!
-//! Every authenticated QUIC connection binds its `spine-session` Noise XX
+//! Every authenticated QUIC connection binds its `spine-session`
 //! hybrid handshake (`spine-mesh-noise-v2`) to the enclosing TLS 1.3 session
 //! using a 32-byte RFC 5705 keying material exporter with label
 //! [`QUIC_CHANNEL_BINDING_LABEL`] (`"EXPORTER-spine-mesh-v2"`). A TLS-terminating
 //! relay with a different TLS session exports a different channel binding and
 //! cannot splice a genuine peer's handshake onto the client's connection.
 //!
-//! Because channel binding cryptographically ties the Noise XX Ed25519 peer
+//! Because channel binding cryptographically ties the handshake's Ed25519 peer
 //! identity to the QUIC TLS session, [`QuicNameTransport::connect_to_key`]
 //! also supports **connect-to-a-key** dialing directly to a peer's `did:`
 //! Ed25519 public key without needing an out-of-band CA or pre-shared server
@@ -121,7 +121,7 @@ use crate::AgentId;
 
 use async_trait::async_trait;
 
-/// RFC 5705 TLS 1.3 exporter label binding the mesh Noise XX handshake to its
+/// RFC 5705 TLS 1.3 exporter label binding the mesh hybrid handshake to its
 /// enclosing QUIC TLS session (`docs/spec/01-session.md`).
 pub const QUIC_CHANNEL_BINDING_LABEL: &[u8] = b"EXPORTER-spine-mesh-v2";
 
@@ -294,7 +294,7 @@ impl QuicNameTransport {
     /// without requiring a CA or pre-distributed TLS certificate.
     ///
     /// TLS 1.3 provides confidentiality and forward secrecy; peer identity is
-    /// authenticated immediately on stream 0 by the channel-bound Noise XX
+    /// authenticated immediately on stream 0 by the channel-bound
     /// hybrid handshake (`EXPORTER-spine-mesh-v2`) pinned to `expected_key`.
     /// On success, the peer's address, identity, and pooled connection are
     /// registered and its [`AgentId`] is returned. If the peer proves any other
@@ -456,7 +456,7 @@ impl QuicNameTransport {
             let channel_binding = quic_channel_binding(&connection)?;
             let expected = required.or_else(|| self.identities.get(agent).map(|e| *e.value()));
             // The derived session keys are dropped: QUIC already encrypts, and
-            // this channel-bound Noise XX exchange proves who is on the far end.
+            // this channel-bound hybrid exchange proves who is on the far end.
             let outcome = client_handshake_with_context(
                 &mut stream,
                 signing,

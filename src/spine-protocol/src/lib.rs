@@ -979,7 +979,7 @@ impl QuicEndpointBuilder {
     /// A client configuration for **connect-to-a-key** QUIC sessions where
     /// peer identity is NOT derived from a web PKI CA, and is instead
     /// authenticated immediately over the connection via a channel-bound
-    /// `spine-session` Noise XX hybrid handshake (bound to this TLS 1.3
+    /// `spine-session` hybrid handshake (bound to this TLS 1.3
     /// connection's RFC 5705 exporter secret).
     ///
     /// TLS 1.3 handshake signatures (`verify_tls13_signature`) are still

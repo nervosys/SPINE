@@ -40,7 +40,7 @@ To read a seed's public key: `spine authority pubkey --signing-key spine-node.ke
 
 | Listener | Default port | Seed role | Protection |
 | --- | --- | --- | --- |
-| Mesh (`namespace.port`) | 9440 | Must be reachable by peers | The `spine-session` Noise XX hybrid handshake (`spine-mesh-noise-v2\0`: X25519 + ML-KEM-768 + Ed25519, AES-256-GCM with `2^20`-frame HKDF rekeying); symbolically verified in Tamarin Prover 1.12.0 (`8/8` lemmas), awaiting independent external cryptographic review (`HANDSHAKE-REVIEW.md`) |
+| Mesh (`namespace.port`) | 9440 | Must be reachable by peers | The `spine-session` hybrid signed handshake (`spine-mesh-noise-v2\0`: X25519 + ML-KEM-768 + Ed25519, AES-256-GCM with `2^20`-frame HKDF rekeying); symbolically verified in Tamarin Prover 1.12.0 (`8/8` lemmas), awaiting independent external cryptographic review (`HANDSHAKE-REVIEW.md`) |
 | Native TCP (`server.port`) | 8080 | Not needed by peers | TLS if enabled; otherwise none. With `[authority] mode = "off"` any client that reaches it has operator-level access to all 21 commands |
 | Native WebSocket | 8081 (`port + ws_port_offset`) | Not needed | As above |
 | Native QUIC | 8082 | Only in a `--features quic` build | Presents configured server-auth TLS cert chain (`tls.enabled && !tls.mutual_tls`); refuses `mutual_tls` |
@@ -108,5 +108,5 @@ What the repository can promise: the bounds and behaviours above, as written in 
 - No production uptime SLA or cross-Internet latency figure is promised. A local sustained-load and abrupt crash/restart harness (`src/spine-core/tests/operability.rs`) verifies 120 concurrent native operations across 4 clients, `/ready` and `/metrics` invariants, and SQLite durability across SIGKILL/restart.
 - Replica durability is not promised. `ReplicationReport::is_durable()` always returns `false`: the mesh has no storage acknowledgement, so a directed send is not a stored copy. Periodic maintenance re-offers records; it cannot promise remote disk durability. A record survives only while its owner re-publishes it before its expiry (at most 7 days) or some node still holds it.
 - Redundancy is operator work: more than one seed, on separate hosts and networks, listed by clients, each with its own key. The repository gives no deployment tooling for that.
-- The mesh handshake (`spine-mesh-noise-v2\0`, Noise XX-style hybrid X25519 + ML-KEM-768) has had no independent cryptographic review (`HANDSHAKE-REVIEW.md`), `HELLO_ACK` is unsigned, and first contact with an unpinned seed is trust on first use.
+- The mesh handshake (`spine-mesh-noise-v2\0`, hybrid X25519 + ML-KEM-768, not the Noise XX pattern) has had no independent cryptographic review (`HANDSHAKE-REVIEW.md`), `HELLO_ACK` is unsigned, and first contact with an unpinned seed is trust on first use.
 - Operating a public seed service (addresses, DNS, capacity, abuse handling, on-call) is outside the repository's completion criteria (`COMPLETION_PLAN.md`, Stage 11).
