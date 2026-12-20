@@ -255,8 +255,9 @@ pub enum Admission {
 pub struct AuthContext {
     /// The key the connection proved with `IDENTIFY`, if it did.
     pub identity: Option<[u8; 32]>,
-    /// The connection's `HELLO_ACK.binding`: the invocation's `session`.
-    pub binding: [u8; 32],
+    /// The `session` an invocation on this connection must carry
+    /// (`spine_protocol::identify::session_value`).
+    pub session: [u8; 32],
     /// The node's clock, Unix seconds.
     pub now: u64,
 }
@@ -914,7 +915,7 @@ impl AuthorityNode {
             &request.command,
             crate::authority::operation_hash(&request.command_bytes),
             request.command_bytes.len(),
-            context.binding,
+            context.session,
             context.now,
         )
     }
@@ -1383,7 +1384,7 @@ mod tests {
     fn ctx(identity: Option<[u8; 32]>) -> AuthContext {
         AuthContext {
             identity,
-            binding: BINDING,
+            session: BINDING,
             now: NOW,
         }
     }
@@ -1806,7 +1807,7 @@ mod tests {
         // Within the bound (30 s) the last good data still serves.
         let within = AuthContext {
             identity: None,
-            binding: BINDING,
+            session: BINDING,
             now: NOW + 20,
         };
         assert!(matches!(
@@ -1816,7 +1817,7 @@ mod tests {
         // Past it, every command is refused at step 8 until a read succeeds.
         let past = AuthContext {
             identity: None,
-            binding: BINDING,
+            session: BINDING,
             now: NOW + 40,
         };
         let admission = w.node.admit_auth(&w.request(&command, 2), &past);
@@ -1825,7 +1826,7 @@ mod tests {
         assert!(w.node.reload_revocations(NOW + 41).is_ok());
         let again = AuthContext {
             identity: None,
-            binding: BINDING,
+            session: BINDING,
             now: NOW + 41,
         };
         assert!(matches!(

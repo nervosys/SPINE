@@ -456,6 +456,13 @@ where
         self.conn.binding()
     }
 
+    /// The `session` an invocation sent on this connection carries: the
+    /// handshake transcript and the transport's channel binding
+    /// (`spine_protocol::identify::session_value`). It grants nothing.
+    pub fn session_binding(&self) -> [u8; 32] {
+        self.conn.session_binding()
+    }
+
     /// The server's clock (Unix seconds) at `HELLO_ACK`; not authenticated.
     pub fn server_time(&self) -> u64 {
         self.conn.server_time()

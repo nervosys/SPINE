@@ -58,6 +58,45 @@ pub struct Transcript {
 /// The domain separator of [`Transcript::digest`]: the text, then a zero byte.
 pub const TRANSCRIPT_DOMAIN: &[u8] = b"spine-wire-transcript-v1\x00";
 
+/// The domain separator of [`session_value`]: the text, then a zero byte.
+pub const SESSION_DOMAIN: &[u8] = b"spine-wire-session-v2\x00";
+
+/// The `session` of an invocation sent on a connection
+/// (`docs/design/invocation-binding.md`, Option A):
+///
+/// ```text
+/// SHA-256("spine-wire-session-v2" || 0x00 || transcript.digest()
+///         || u8(len(channel)) || channel)
+/// ```
+///
+/// `transcript` covers the `HELLO` and `HELLO_ACK` bodies, so the value holds
+/// the server's per-connection `binding`. `channel` is the transport's
+/// channel-binding value (the RFC 5705 exporter for
+/// [`WIRE_CHANNEL_BINDING_LABEL`] on TLS and QUIC), empty where the transport
+/// has none. Two ends of one TLS or QUIC session compute the same value; a
+/// party that terminated the session holds a different `channel` on each
+/// side, so an invocation signed on one side is refused on the other. With an
+/// empty `channel` the value ties an invocation to the handshake only.
+///
+/// # Panics
+///
+/// When `channel` is longer than [`MAX_CHANNEL_LEN`].
+/// `Connection::set_channel_binding` refuses such a value, so a connection
+/// never holds one.
+pub fn session_value(transcript: &Transcript, channel: &[u8]) -> [u8; 32] {
+    assert!(
+        channel.len() <= MAX_CHANNEL_LEN,
+        "a channel is at most 32 bytes"
+    );
+    let length = u8::try_from(channel.len()).expect("a channel is at most 32 bytes");
+    let mut message = Vec::with_capacity(SESSION_DOMAIN.len() + 32 + 1 + channel.len());
+    message.extend_from_slice(SESSION_DOMAIN);
+    message.extend_from_slice(&transcript.digest());
+    message.push(length);
+    message.extend_from_slice(channel);
+    sha256(&message)
+}
+
 impl Transcript {
     /// One 32-byte value for the whole handshake:
     /// `SHA-256("spine-wire-transcript-v1" || 0x00 || SHA-256(HELLO body) ||
@@ -213,6 +252,50 @@ impl Identify {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_session_value_depends_on_the_handshake_and_on_the_channel() {
+        let transcript = Transcript::of_bodies(b"hello body", b"ack body");
+        let other = Transcript::of_bodies(b"hello body", b"another ack body");
+        let bare = session_value(&transcript, &[]);
+        let bound = session_value(&transcript, &[7u8; 32]);
+
+        // Fixed: the same inputs always give the same value.
+        assert_eq!(bare, session_value(&transcript, &[]));
+        // A different handshake, or a different channel, gives another value.
+        assert_ne!(bare, session_value(&other, &[]));
+        assert_ne!(bare, bound);
+        assert_ne!(bound, session_value(&transcript, &[8u8; 32]));
+        // It is neither the transcript digest nor a hash without the domain.
+        assert_ne!(bare, transcript.digest());
+
+        // The layout, written out.
+        let mut message = b"spine-wire-session-v2\x00".to_vec();
+        message.extend_from_slice(&transcript.digest());
+        message.push(32);
+        message.extend_from_slice(&[7u8; 32]);
+        assert_eq!(bound, sha256(&message));
+    }
+
+    #[test]
+    fn a_shorter_channel_is_not_confused_with_a_padded_one() {
+        let transcript = Transcript::of_bodies(b"h", b"a");
+        assert_ne!(
+            session_value(&transcript, &[0u8; 1]),
+            session_value(&transcript, &[0u8; 2])
+        );
+        assert_ne!(
+            session_value(&transcript, &[]),
+            session_value(&transcript, &[0u8; 1])
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "a channel is at most 32 bytes")]
+    fn the_session_value_refuses_an_oversized_channel() {
+        let transcript = Transcript::of_bodies(b"h", b"a");
+        let _ = session_value(&transcript, &[0u8; 33]);
+    }
     use crate::cbor;
     use crate::frame::{decode_frame, encode_frame, CloseCode, MAX_FRAME};
 

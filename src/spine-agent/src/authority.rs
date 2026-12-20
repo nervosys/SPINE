@@ -287,7 +287,8 @@ impl Credentials {
     ///
     /// `command_bytes` is the encoding of the command as it goes in the
     /// `AUTH_REQUEST` ([`native::encode_command`]); `op` is its SHA-256.
-    /// `session` is the connection's `HELLO_ACK.binding`, `time` Unix seconds
+    /// `session` is the connection's session value
+    /// (`Connection::session_binding`), `time` Unix seconds
     /// (this machine's own clock: [`AgentClient::request_authorized`] does not
     /// use the node's `time`) and `nonce` 16 single-use bytes. The invocation's
     /// `exp` is `time` plus [`Credentials::lifetime_secs`]. `cost` and `bytes`
@@ -467,7 +468,7 @@ where
         let invocation = credentials.invocation(
             scope,
             &command_bytes,
-            self.conn.binding(),
+            self.conn.session_binding(),
             time,
             random_nonce(),
         )?;
@@ -761,7 +762,7 @@ mod tests {
                 let invocation = Invocation::decode(&request.invocation).unwrap();
                 let node = key(9);
                 assert_eq!(invocation.body.recipient, public(&node));
-                assert_eq!(invocation.body.session, conn.binding());
+                assert_eq!(invocation.body.session, conn.session_binding());
                 assert_eq!(invocation.body.op, command_op(&request.command_bytes));
                 assert_eq!(request.chain, credentials().chain);
                 assert!(invocation.verify_signature());

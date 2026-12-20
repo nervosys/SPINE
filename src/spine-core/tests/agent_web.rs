@@ -3168,7 +3168,7 @@ async fn audit_checks_every_auth_request_and_enforces_nothing() {
         assert_ne!(code_in(&plain), "", "the plain request is expected to fail");
 
         // Authorised: a receipt first, then the bytes a REQUEST gets.
-        let (body, invocation) = authority.request(&conn, &navigate, conn.binding(), 1);
+        let (body, invocation) = authority.request(&conn, &navigate, conn.session_binding(), 1);
         let answer = send_auth_body(&mut conn, body.clone()).await;
         assert_eq!(answer.response, plain);
         let receipt = answer.receipt.expect("a receipt for an authorised request");
@@ -3227,7 +3227,7 @@ async fn audit_checks_every_auth_request_and_enforces_nothing() {
         )
         .await
         .unwrap();
-        let (body, _) = authority.request(&identified, &navigate, identified.binding(), 4);
+        let (body, _) = authority.request(&identified, &navigate, identified.session_binding(), 4);
         let refused = send_auth_body(&mut identified, body).await;
         assert!(refused.receipt.is_none());
         assert_eq!(code_in(&refused.response), code_in(&plain));
@@ -3297,7 +3297,7 @@ async fn off_refuses_an_auth_request_and_does_not_run_its_command() {
             value: serde_json::json!(1),
             tags: Vec::new(),
         };
-        let (body, _) = authority.request(&client.conn, &store, client.binding(), 1);
+        let (body, _) = authority.request(&client.conn, &store, client.session_binding(), 1);
         let answer = send_auth_body(&mut client.conn, body).await;
         assert!(answer.receipt.is_none());
         assert_eq!(code_in(&answer.response), "authority_not_enabled");
@@ -3480,7 +3480,7 @@ mod required_mode {
         command: &BrowserCommand,
         nonce: u8,
     ) -> (AuthAnswer, Invocation) {
-        let (body, invocation) = auth_body(p, conn, command, conn.binding(), nonce);
+        let (body, invocation) = auth_body(p, conn, command, conn.session_binding(), nonce);
         (send_auth_body(conn, body).await, invocation)
     }
 
@@ -3763,7 +3763,7 @@ mod required_mode {
             assert_refused(&send_auth_body(&mut conn, body).await, 9, "wrong binding");
 
             // A chain over the bound is refused at step 1.
-            let (_, invocation) = auth_body(&mine, &conn, &query(), conn.binding(), 3);
+            let (_, invocation) = auth_body(&mine, &conn, &query(), conn.session_binding(), 3);
             let long = encode_auth_request(
                 &vec![mine.chain[0].clone(); 9],
                 &invocation.encode().unwrap(),
@@ -3781,8 +3781,13 @@ mod required_mode {
             // A replayed nonce does not run the command twice.
             let replayer = principal(14, &Shape::everything());
             let mut conn = raw_connect(origin).await;
-            let (body, invocation) =
-                auth_body(&replayer, &conn, &store("replay"), conn.binding(), 1);
+            let (body, invocation) = auth_body(
+                &replayer,
+                &conn,
+                &store("replay"),
+                conn.session_binding(),
+                1,
+            );
             let first = send_auth_body(&mut conn, body.clone()).await;
             assert_ran(&first, &invocation, "first store");
             let second = send_auth_body(&mut conn, body).await;

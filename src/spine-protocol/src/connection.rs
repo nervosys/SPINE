@@ -1040,6 +1040,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         self.tracker.transcript
     }
 
+    /// The `session` of an invocation sent on this connection
+    /// ([`crate::identify::session_value`]): the handshake transcript and the
+    /// configured channel binding ([`Connection::set_channel_binding`]; empty
+    /// on a bare stream). Read it after the channel binding has been set.
+    pub fn session_binding(&self) -> [u8; 32] {
+        crate::identify::session_value(&self.tracker.transcript, &self.tracker.expected_channel)
+    }
+
     /// The key this connection is identified as: on a server, the key an
     /// accepted `IDENTIFY` proved; on a client, the key it sent one for. An
     /// identity grants nothing.
@@ -1535,6 +1543,13 @@ impl<S: AsyncRead + Unpin> ConnectionReader<S> {
     /// [`Connection::transcript`]).
     pub fn transcript(&self) -> Transcript {
         self.shared.lock().transcript
+    }
+
+    /// The `session` of an invocation sent on this connection (see
+    /// [`Connection::session_binding`]).
+    pub fn session_binding(&self) -> [u8; 32] {
+        let tracker = self.shared.lock();
+        crate::identify::session_value(&tracker.transcript, &tracker.expected_channel)
     }
 
     /// The key an accepted `IDENTIFY` proved, once the reader has returned
@@ -2485,6 +2500,40 @@ mod tests {
         local.binding = None;
         let (c2, _s2) = connected(local, hello_of(&[])).await;
         assert_ne!(c.binding(), c2.binding());
+    }
+
+    #[tokio::test]
+    async fn the_session_binding_agrees_only_when_both_ends_hold_the_same_channel() {
+        let mut local = local_cfg(1, &[]);
+        local.binding = None;
+        let (mut c, mut s) = connected(local, hello_of(&[])).await;
+        // A bare stream: both ends hold an empty channel and agree.
+        assert_eq!(c.session_binding(), s.session_binding());
+        assert_ne!(c.session_binding(), c.binding());
+        let bare = c.session_binding();
+
+        // Both ends of one transport session hold the same exporter value.
+        c.set_channel_binding(vec![0x11; 32]).unwrap();
+        s.set_channel_binding(vec![0x11; 32]).unwrap();
+        assert_eq!(c.session_binding(), s.session_binding());
+        assert_ne!(c.session_binding(), bare);
+
+        // A party that terminated the transport holds another value on the
+        // node's side: the two ends no longer agree.
+        s.set_channel_binding(vec![0x22; 32]).unwrap();
+        assert_ne!(c.session_binding(), s.session_binding());
+
+        // The reader half reports what the connection held.
+        let expected = s.session_binding();
+        let (reader, _writer) = s.split();
+        assert_eq!(reader.session_binding(), expected);
+
+        // Another connection has its own value on the same channel.
+        let mut local = local_cfg(1, &[]);
+        local.binding = None;
+        let (mut c2, _s2) = connected(local, hello_of(&[])).await;
+        c2.set_channel_binding(vec![0x11; 32]).unwrap();
+        assert_ne!(c2.session_binding(), c.session_binding());
     }
 
     #[tokio::test]

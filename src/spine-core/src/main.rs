@@ -3301,8 +3301,12 @@ struct Job {
     /// (`spine_protocol::identify::Transcript::digest`): what its receipts carry.
     transcript: [u8; 32],
     /// This connection's `HELLO_ACK.binding`: what a `delete_resource` proof
-    /// is bound to, and the `session` of an invocation.
+    /// is bound to.
     binding: [u8; 32],
+    /// The `session` an invocation on this connection must carry
+    /// (`spine_protocol::identify::session_value`): the handshake transcript
+    /// and the transport's channel binding.
+    session: [u8; 32],
     /// The request arrived as an `AUTH_REQUEST`: `body` is `{auth, command}`
     /// and not a command.
     auth: bool,
@@ -3528,6 +3532,7 @@ async fn read_requests<S>(
                         body: frame.body,
                         identity: reader.identity(),
                         binding: reader.binding(),
+                        session: reader.session_binding(),
                         transcript: reader.transcript().digest(),
                     };
                     if jobs.send(job).await.is_err() {
@@ -3691,7 +3696,7 @@ async fn admit_auth_job(
     }
     let context = AuthContext {
         identity: job.identity,
-        binding: job.binding,
+        session: job.session,
         now: unix_now(),
     };
     let node = state.authority.clone();

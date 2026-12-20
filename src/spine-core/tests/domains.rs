@@ -47,6 +47,7 @@ fn domains() -> Vec<(&'static str, &'static [u8])> {
             "TRANSCRIPT_DOMAIN",
             spine_protocol::identify::TRANSCRIPT_DOMAIN,
         ),
+        ("SESSION_DOMAIN", spine_protocol::identify::SESSION_DOMAIN),
         (
             "DELETE_RESOURCE_DOMAIN",
             spine_protocol::resource::DELETE_RESOURCE_DOMAIN,
