@@ -1,6 +1,6 @@
 # Binding every invocation to its transport: a proposal
 
-Date: 2026-12-20. Status: the owner chose Option A as proposed on 2026-12-20. Sections 3 and 4 are implemented for the client to daemon path (`b2a39ea`, `c275cc4`); section 5 (mesh tasks) is not yet. The answers taken to the questions of section 6 are recorded there. Every one of them is "Provisional: the owner's to overturn."
+Date: 2026-12-20. Status: the owner chose Option A as proposed on 2026-12-20. Sections 3 and 4 are implemented for the client to daemon path (`b2a39ea`, `c275cc4`); section 5 (mesh tasks) is not, and its correction says why. The answers taken to the questions of section 6 are recorded there. Every one of them is "Provisional: the owner's to overturn."
 
 This document proposes how an invocation (`03-authority.md`, Invocation) can be tied to the channel it is sent on, so that a node in authority mode `required` runs a command only when the party that signed the invocation is an endpoint of the channel the node received it on. It describes the code at the commit this file was written on and cites it by file and symbol.
 
@@ -88,6 +88,10 @@ session = Session::export_keying_material("spine-mesh-task-session-v2", caller |
 
 Both ends hold the session, so both compute it. It differs for every handshake, so an invocation is good on one mesh session only. This needs the task handler (`spine-core` `tasks.rs`, `MeshApplication::handle`) to be given the session's value; today it is given the caller's key only, so `spine-mesh` `naming_mesh.rs` would pass one more argument.
 
+> Correction, 2026-12-20, written after reading the receive path: the last sentence above understates the change, and this section is not implemented. A mesh task call is an application message inside a signed `MeshEnvelope`. The resolver hands envelopes to a `NameTransport` (`naming_mesh.rs`), a trait that takes and yields envelopes and says nothing about the connection they travel on; its implementations include pooled TCP and QUIC connections, an in-process transport and relay-only transports. The dispatcher that calls `MeshApplication::handle` therefore has no session to read, the caller does not know at signing time which pooled connection will carry the envelope, and a relayed envelope has no end-to-end session at all. Binding a task invocation to a session needs the transport trait to carry a per-connection value with each envelope in both directions, and a rule for relayed envelopes. That is a design question of its own, not a step of this change.
+>
+> What a mesh task call has today: the envelope is signed by the caller and its signature is checked before the handler runs; the envelope is admitted once per signer, id and timestamp (`rpc_replay`); the invocation names the caller and this node and is refused on a second use by the nonce ledger. What it lacks is a tie to one connection.
+
 ## 6. Questions for the owner
 
 1. Option A, B or C.
@@ -97,7 +101,7 @@ Both ends hold the session, so both compute it. It differs for every handshake, 
 5. Whether the mesh task change of section 5 goes in the same step or later.
 6. Whether TLS 1.2 stays permitted where an exporter is taken. RFC 5705 exporters under TLS 1.2 need the extended master secret to be bound to the handshake; the simplest rule is TLS 1.3 only.
 
-Answers taken on 2026-12-20, each the recommendation of this document: (1) Option A. (2) Replaced outright, no negotiation. (3) Refuse by default; the key is `authority.allow_unbound_transport`. (4) The receipt is unchanged. (5) The mesh task change follows as its own step. (6) TLS 1.3 only on the daemon's TLS listener and the Rust SDK's TLS client.
+Answers taken on 2026-12-20, each the recommendation of this document: (1) Option A. (2) Replaced outright, no negotiation. (3) Refuse by default; the key is `authority.allow_unbound_transport`. (4) The receipt is unchanged. (5) The mesh task change is not taken: see the correction in section 5. (6) TLS 1.3 only on the daemon's TLS listener and the Rust SDK's TLS client.
 
 Known limit of what is implemented: `AgentClient::connect_ws` uses a WebSocket client built on the platform's TLS library, which exposes no exporter, so an authorized request over `wss://` to a daemon with TLS on is refused at step 9. Fixing it means building that client on rustls.
 
