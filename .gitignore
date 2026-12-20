@@ -75,3 +75,5 @@ dump.*
 # Local candidate archives and private clean-install state
 /artifacts/
 
+# mdBook build output (docs/book.toml, build-dir = "book"); regenerate with `mdbook build docs`
+docs/book/
