@@ -66,6 +66,7 @@
 //! revocations_path = ""
 //! revocations_reload_secs = 30
 //! revocations_max_age_secs = 120
+//! allow_unbound_transport = false
 //! ```
 
 use serde::{Deserialize, Serialize};
