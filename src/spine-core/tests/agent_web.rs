@@ -1512,7 +1512,12 @@ async fn send_navigate(conn: &mut RawConnection, url: &str) -> u64 {
         .unwrap()
 }
 
-async fn next_frame(conn: &mut RawConnection) -> spine_protocol::frame::Frame {
+async fn next_frame<S>(
+    conn: &mut spine_protocol::connection::Connection<S>,
+) -> spine_protocol::frame::Frame
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     tokio::time::timeout(std::time::Duration::from_secs(30), conn.recv())
         .await
         .expect("no frame within 30 seconds")
@@ -3087,7 +3092,13 @@ impl Authority {
 }
 
 /// Sends `body` as an `AUTH_REQUEST` and reads until its `RESPONSE`.
-async fn send_auth_body(conn: &mut RawConnection, body: Vec<u8>) -> AuthAnswer {
+async fn send_auth_body<S>(
+    conn: &mut spine_protocol::connection::Connection<S>,
+    body: Vec<u8>,
+) -> AuthAnswer
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     use spine_protocol::frame::FrameType;
     let id = within("send", conn.request_auth(body)).await.unwrap();
     let mut receipt = None;
@@ -3452,13 +3463,16 @@ mod required_mode {
 
     /// The body of an `AUTH_REQUEST` for `command` bound to `session`, and the
     /// invocation in it.
-    fn auth_body(
+    fn auth_body<S>(
         p: &Principal,
-        conn: &RawConnection,
+        conn: &spine_protocol::connection::Connection<S>,
         command: &BrowserCommand,
         session: [u8; 32],
         nonce: u8,
-    ) -> (Vec<u8>, Invocation) {
+    ) -> (Vec<u8>, Invocation)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
         let command_bytes = spine_protocol::native::encode_command(command).unwrap();
         let invocation = p
             .credentials
@@ -3474,12 +3488,15 @@ mod required_mode {
         (body, invocation)
     }
 
-    async fn call(
-        conn: &mut RawConnection,
+    async fn call<S>(
+        conn: &mut spine_protocol::connection::Connection<S>,
         p: &Principal,
         command: &BrowserCommand,
         nonce: u8,
-    ) -> (AuthAnswer, Invocation) {
+    ) -> (AuthAnswer, Invocation)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
         let (body, invocation) = auth_body(p, conn, command, conn.session_binding(), nonce);
         (send_auth_body(conn, body).await, invocation)
     }
@@ -3985,6 +4002,266 @@ mod required_mode {
         })
         .await
         .expect("required acceptance deadline exceeded");
+    }
+
+    type TlsClient = tokio_rustls::client::TlsStream<TcpStream>;
+
+    /// A TLS 1.3 client that trusts the CA in `certs` and no other.
+    fn tls_connector(certs: &Path) -> tokio_rustls::TlsConnector {
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        for cert in spine_core::tls::load_certs(&certs.join("ca.pem")).unwrap() {
+            roots.add(cert).unwrap();
+        }
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let config = tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+    }
+
+    /// A spine-wire connection over TLS to `port`, holding the exporter value
+    /// of its own TLS session as its channel, as the client library does.
+    async fn tls_wire(
+        connector: &tokio_rustls::TlsConnector,
+        port: u16,
+    ) -> spine_protocol::connection::Connection<TlsClient> {
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let tls = within("TLS handshake", connector.connect(name, tcp))
+            .await
+            .unwrap();
+        let mut channel = [0u8; 32];
+        tls.get_ref()
+            .1
+            .export_keying_material(
+                &mut channel,
+                spine_protocol::identify::WIRE_CHANNEL_BINDING_LABEL,
+                None,
+            )
+            .unwrap();
+        let conn = within(
+            "handshake",
+            spine_protocol::native::client_connect_with_identity_and_channel(tls, None, &channel),
+        )
+        .await
+        .unwrap();
+        assert_eq!(conn.channel_binding(), channel);
+        conn
+    }
+
+    /// Waits until the daemon accepts on `port`. For a TLS origin, which the
+    /// plain `connect` helper cannot shake hands with.
+    async fn wait_listening(node: &mut Node, dir: &Path, port: u16) {
+        for _ in 0..600 {
+            if let Some(status) = node.0.try_wait().unwrap() {
+                panic!(
+                    "core exited {status}: {}",
+                    std::fs::read_to_string(dir.join("server.log")).unwrap()
+                );
+            }
+            if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("core did not start listening");
+    }
+
+    /// A node in mode `required` behind TLS (no client certificates), with its
+    /// development certificates in `dir/certs`.
+    fn prepare_tls(dir: &Path, origin: u16, metrics: u16) {
+        spine_core::tls::generate_dev_certs(&dir.join("certs")).unwrap();
+        let mut config = config(origin, metrics);
+        config.tls.enabled = true;
+        prepare(dir, &config);
+    }
+
+    /// Over TLS the session value covers the TLS exporter on both ends: an
+    /// authorized request runs and its receipt verifies, and the same request
+    /// bound to the handshake alone (no channel) is refused at step 9.
+    #[tokio::test]
+    async fn required_runs_an_authorized_request_over_tls() {
+        let _isolated = PROCESS_TEST.lock().await;
+        tokio::time::timeout(std::time::Duration::from_secs(180), async {
+            let dir = tempfile::tempdir().unwrap();
+            let (origin, metrics) = (origin_port(), port());
+            prepare_tls(dir.path(), origin, metrics);
+            let mut node = launch(dir.path());
+            wait_listening(&mut node, dir.path(), origin).await;
+
+            let connector = tls_connector(&dir.path().join("certs"));
+            let mut conn = tls_wire(&connector, origin).await;
+            assert_eq!(conn.authority(), AuthorityMode::Required);
+            let p = principal(3, &Shape::everything());
+
+            let unbound = spine_protocol::identify::session_value(&conn.transcript(), &[]);
+            assert_ne!(unbound, conn.session_binding());
+            let (body, _) = auth_body(&p, &conn, &store("tls-unbound"), unbound, 1);
+            let answer = send_auth_body(&mut conn, body).await;
+            assert_refused(&answer, 9, "a session value without the channel");
+
+            let (answer, invocation) = call(&mut conn, &p, &store("tls"), 2).await;
+            assert_ran(&answer, &invocation, "store over TLS");
+            let (answer, invocation) = call(&mut conn, &p, &query(), 3).await;
+            assert_ran(&answer, &invocation, "query over TLS");
+            let entries = ok_in(&answer.response).to_string();
+            // One connection is one session: the refused store left nothing.
+            assert!(entries.contains("\"tls\""), "{entries}");
+            assert!(!entries.contains("tls-unbound"), "{entries}");
+        })
+        .await
+        .expect("TLS acceptance deadline exceeded");
+    }
+
+    /// A party that ends the client's TLS session and opens its own to the
+    /// node relays every byte, so the spine-wire handshake completes through
+    /// it. The two TLS sessions have different exporter values, so the session
+    /// value the client signs is not the node's: refused at step 9, no receipt.
+    #[tokio::test]
+    async fn required_refuses_a_request_relayed_between_two_tls_sessions() {
+        let _isolated = PROCESS_TEST.lock().await;
+        tokio::time::timeout(std::time::Duration::from_secs(180), async {
+            let dir = tempfile::tempdir().unwrap();
+            let (origin, metrics) = (origin_port(), port());
+            prepare_tls(dir.path(), origin, metrics);
+            let mut node = launch(dir.path());
+            wait_listening(&mut node, dir.path(), origin).await;
+            let to_node = tls_connector(&dir.path().join("certs"));
+
+            // The relay has a certificate of its own, from a CA the client
+            // trusts: the case of a client pointed at the wrong endpoint.
+            let relay_certs = dir.path().join("relay-certs");
+            spine_core::tls::generate_dev_certs(&relay_certs).unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(
+                spine_core::tls::build_server_config(
+                    &relay_certs.join("cert.pem"),
+                    &relay_certs.join("key.pem"),
+                    None,
+                    None,
+                )
+                .unwrap(),
+            ));
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let relay_port = listener.local_addr().unwrap().port();
+            let relay = tokio::spawn(async move {
+                let name =
+                    tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap();
+                loop {
+                    let Ok((socket, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let Ok(mut inbound) = acceptor.accept(socket).await else {
+                        continue;
+                    };
+                    let tcp = TcpStream::connect(("127.0.0.1", origin)).await.unwrap();
+                    let mut outbound = to_node.connect(name.clone(), tcp).await.unwrap();
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    });
+                }
+            });
+
+            let mut conn = tls_wire(&tls_connector(&relay_certs), relay_port).await;
+            assert_eq!(conn.authority(), AuthorityMode::Required);
+            let p = principal(3, &Shape::everything());
+            let (answer, _) = call(&mut conn, &p, &store("relayed"), 1).await;
+            assert_refused(&answer, 9, "a request relayed between two TLS sessions");
+            drop(conn);
+
+            // The same principal and command on a direct connection run, so
+            // the relay is the only difference.
+            let mut direct = tls_wire(&tls_connector(&dir.path().join("certs")), origin).await;
+            let (answer, invocation) = call(&mut direct, &p, &store("relayed"), 2).await;
+            assert_ran(&answer, &invocation, "store on a direct connection");
+            relay.abort();
+        })
+        .await
+        .expect("relay acceptance deadline exceeded");
+    }
+
+    /// An address of this machine that is not loopback, if it has a route out:
+    /// the local address of a UDP socket aimed at a documentation address.
+    /// No packet is sent.
+    fn outside_address() -> Option<std::net::IpAddr> {
+        let socket = std::net::UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+        socket.connect(("192.0.2.1", 9)).ok()?;
+        let ip = socket.local_addr().ok()?.ip();
+        (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+    }
+
+    /// A plain spine-wire connection to `ip`.
+    async fn raw_connect_to(ip: std::net::IpAddr, port: u16) -> RawConnection {
+        let stream = within("connect", TcpStream::connect((ip, port)))
+            .await
+            .unwrap();
+        within("handshake", spine_protocol::native::client_connect(stream))
+            .await
+            .unwrap()
+    }
+
+    /// A node in mode `required` on every interface, without TLS.
+    fn open_config(origin: u16, metrics: u16, allow_unbound: bool) -> spine_core::SpineConfig {
+        let mut config = config(origin, metrics);
+        config.server.host = "0.0.0.0".into();
+        config.server.allow_unauthenticated_remote = true;
+        config.authority.allow_unbound_transport = allow_unbound;
+        config
+    }
+
+    /// A plain connection from an address that is not loopback has no channel
+    /// binding: its authorized request is refused at step 9, while the same
+    /// request from loopback runs. With `allow_unbound_transport` it runs.
+    #[tokio::test]
+    async fn required_refuses_a_plain_connection_that_is_not_loopback() {
+        let _isolated = PROCESS_TEST.lock().await;
+        let Some(outside) = outside_address() else {
+            eprintln!("skipped: this machine has no address that is not loopback");
+            return;
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(240), async {
+            let p = principal(3, &Shape::everything());
+            {
+                let dir = tempfile::tempdir().unwrap();
+                let (origin, metrics) = (origin_port(), port());
+                prepare(dir.path(), &open_config(origin, metrics, false));
+                let mut node = launch(dir.path());
+                drop(connect(&mut node, dir.path(), origin).await);
+
+                let mut remote = raw_connect_to(outside, origin).await;
+                assert_eq!(remote.authority(), AuthorityMode::Required);
+                let (answer, _) = call(&mut remote, &p, &store("remote"), 1).await;
+                assert_refused(&answer, 9, "a plain connection that is not loopback");
+                assert!(
+                    String::from_utf8_lossy(&answer.response).contains("channel binding"),
+                    "the refusal names the transport"
+                );
+
+                let mut local = raw_connect(origin).await;
+                let (answer, invocation) = call(&mut local, &p, &store("local"), 2).await;
+                assert_ran(&answer, &invocation, "store from loopback");
+                let (answer, invocation) = call(&mut local, &p, &query(), 3).await;
+                assert_ran(&answer, &invocation, "query from loopback");
+                let entries = ok_in(&answer.response).to_string();
+                assert!(entries.contains("\"local\""), "{entries}");
+            }
+            {
+                let dir = tempfile::tempdir().unwrap();
+                let (origin, metrics) = (origin_port(), port());
+                prepare(dir.path(), &open_config(origin, metrics, true));
+                let mut node = launch(dir.path());
+                drop(connect(&mut node, dir.path(), origin).await);
+
+                let mut remote = raw_connect_to(outside, origin).await;
+                let (answer, invocation) = call(&mut remote, &p, &store("remote"), 1).await;
+                assert_ran(&answer, &invocation, "store with allow_unbound_transport");
+            }
+        })
+        .await
+        .expect("transport acceptance deadline exceeded");
     }
 
     /// Spent nonces and charges are in the node's record store: a restart
