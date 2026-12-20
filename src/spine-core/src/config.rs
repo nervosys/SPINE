@@ -171,6 +171,15 @@ pub struct AuthorityConfig {
     /// the node's own key and writes it with owner-only permissions (`0600` on
     /// Unix). Empty: disabled.
     pub self_root_path: String,
+    /// In mode `required`, whether an `AUTH_REQUEST` is run when it arrives on
+    /// a transport that gives no channel binding (plain TCP, plain WebSocket,
+    /// or TLS ended by a proxy in front of the node) from an address that is
+    /// not loopback. On such a transport nothing ties an invocation to the
+    /// byte stream, so a party in the path can stand between the client and
+    /// the node. `false` (default): refused as `authority_step_9`. Loopback
+    /// connections and TLS and QUIC connections are not affected. See
+    /// `docs/design/invocation-binding.md` section 4.
+    pub allow_unbound_transport: bool,
 }
 
 /// The largest `authority.revocations_reload_secs`, in seconds.
@@ -194,6 +203,7 @@ impl Default for AuthorityConfig {
             revocations_irreversible_max_age_secs: None,
             revocations_feed_name: String::new(),
             self_root_path: String::new(),
+            allow_unbound_transport: false,
         }
     }
 }

@@ -2983,19 +2983,29 @@ async fn main() -> Result<()> {
                             .await
                             {
                                 Ok(Ok((send, recv))) => {
+                                    // A QUIC connection whose exporter cannot
+                                    // be read is dropped, not served as an
+                                    // unbound one.
                                     let mut cb = [0u8; 32];
-                                    let channel_binding = connection
+                                    if connection
                                         .export_keying_material(
                                             &mut cb,
                                             spine_protocol::identify::WIRE_CHANNEL_BINDING_LABEL,
                                             &[],
                                         )
-                                        .ok()
-                                        .map(|()| cb.to_vec())
-                                        .unwrap_or_default();
-                                    let stream = spine_transport::QuicStream::new(send, recv);
-                                    serve_native_with_channel(stream, quic_state, channel_binding)
+                                        .is_err()
+                                    {
+                                        debug!("QUIC channel binding export failed");
+                                    } else {
+                                        let stream = spine_transport::QuicStream::new(send, recv);
+                                        serve_native_with_channel(
+                                            stream,
+                                            quic_state,
+                                            cb.to_vec(),
+                                            false,
+                                        )
                                         .await;
+                                    }
                                 }
                                 Ok(Err(e)) => debug!("QUIC stream accept failed: {e}"),
                                 Err(_) => debug!("QUIC stream accept deadline exceeded"),
@@ -3130,14 +3140,17 @@ async fn main() -> Result<()> {
                     if let Some(acceptor) = tls_acceptor {
                         match tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(socket)).await {
                             Ok(Ok(tls_stream)) => {
-                                let cb = tls_server_channel_binding(&tls_stream);
-                                serve_native_with_channel(tls_stream, conn_state.clone(), cb).await;
+                                let Some(cb) = tls_server_channel_binding(&tls_stream) else {
+                                    debug!("TLS channel binding export failed");
+                                    return;
+                                };
+                                serve_native_with_channel(tls_stream, conn_state.clone(), cb, false).await;
                             }
                             Ok(Err(e)) => debug!("TLS handshake failed: {}", e),
                             Err(_) => debug!("TLS handshake deadline exceeded"),
                         }
                     } else {
-                        serve_native(socket, conn_state.clone()).await;
+                        serve_native(socket, conn_state.clone(), addr.ip().to_canonical().is_loopback()).await;
                     }
                 });
             }
@@ -3159,14 +3172,17 @@ async fn main() -> Result<()> {
                     if let Some(acceptor) = acceptor {
                         match tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(socket)).await {
                             Ok(Ok(stream)) => {
-                                let cb = tls_server_channel_binding(&stream);
-                                handle_websocket_with_channel(stream, conn_state, cb).await;
+                                let Some(cb) = tls_server_channel_binding(&stream) else {
+                                    debug!("WebSocket TLS channel binding export failed");
+                                    return;
+                                };
+                                handle_websocket_with_channel(stream, conn_state, cb, false).await;
                             }
                             Ok(Err(e)) => debug!("WebSocket TLS handshake failed: {e}"),
                             Err(_) => debug!("WebSocket TLS handshake deadline exceeded"),
                         }
                     } else {
-                        handle_websocket(socket, conn_state).await;
+                        handle_websocket(socket, conn_state, addr.ip().to_canonical().is_loopback()).await;
                     }
                 });
             }
@@ -3182,9 +3198,11 @@ async fn main() -> Result<()> {
 }
 
 /// Export the 32-byte RFC 5705 TLS 1.3 channel binding for a server TLS stream.
+/// `None` when the export fails: the caller drops the connection and does not
+/// serve it as an unbound one.
 fn tls_server_channel_binding(
     stream: &tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let mut cb = [0u8; 32];
     stream
         .get_ref()
@@ -3195,20 +3213,22 @@ fn tls_server_channel_binding(
             None,
         )
         .map(|out| out.to_vec())
-        .unwrap_or_default()
+        .ok()
 }
 
-async fn handle_websocket<S>(stream: S, state: Arc<BrowserState>)
+/// `loopback`: the peer's address is a loopback address.
+async fn handle_websocket<S>(stream: S, state: Arc<BrowserState>, loopback: bool)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    handle_websocket_with_channel(stream, state, Vec::new()).await;
+    handle_websocket_with_channel(stream, state, Vec::new(), loopback).await;
 }
 
 async fn handle_websocket_with_channel<S>(
     stream: S,
     state: Arc<BrowserState>,
     channel_binding: Vec<u8>,
+    loopback: bool,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -3219,7 +3239,13 @@ async fn handle_websocket_with_channel<S>(
     .await
     {
         Ok(Ok(bridge)) => {
-            serve_native_with_channel(WebSocketStream::new(bridge), state, channel_binding).await;
+            serve_native_with_channel(
+                WebSocketStream::new(bridge),
+                state,
+                channel_binding,
+                loopback,
+            )
+            .await;
         }
         Ok(Err(e)) => debug!("WebSocket upgrade failed: {e}"),
         Err(_) => debug!("WebSocket upgrade deadline exceeded"),
@@ -3230,17 +3256,29 @@ async fn handle_websocket_with_channel<S>(
 /// session. The handshake deadline is `server.hello_timeout_secs`; a
 /// client that does not complete it is sent `CLOSE(timeout)` and dropped, which
 /// releases its admission when the caller's task ends.
-async fn serve_native<S>(stream: S, state: Arc<BrowserState>)
+///
+/// `loopback`: the peer's address is a loopback address.
+async fn serve_native<S>(stream: S, state: Arc<BrowserState>, loopback: bool)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    serve_native_with_channel(stream, state, Vec::new()).await;
+    serve_native_with_channel(stream, state, Vec::new(), loopback).await;
 }
 
-async fn serve_native_with_channel<S>(stream: S, state: Arc<BrowserState>, channel_binding: Vec<u8>)
-where
+/// Like [`serve_native`], on a transport whose channel-binding value is
+/// `channel_binding` (empty when it has none).
+async fn serve_native_with_channel<S>(
+    stream: S,
+    state: Arc<BrowserState>,
+    channel_binding: Vec<u8>,
+    loopback: bool,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    // No channel binding and not loopback: in mode `required` an
+    // `AUTH_REQUEST` on this connection is refused unless the operator allows
+    // it (`admit_auth_job`).
+    let unbound_remote = channel_binding.is_empty() && !loopback;
     let deadline = std::time::Duration::from_secs(state.config.server.hello_timeout_secs);
     // HELLO_ACK reports the node's authority mode: `off`, `audit` or
     // `required`. `audit` checks an `AUTH_REQUEST` and enforces nothing;
@@ -3269,7 +3307,7 @@ where
                     .await;
                 return;
             }
-            handle_session(conn, state).await
+            handle_session(conn, state, unbound_remote).await
         }
         Err(e) => debug!("native handshake failed: {e}"),
     }
@@ -3307,6 +3345,9 @@ struct Job {
     /// (`spine_protocol::identify::session_value`): the handshake transcript
     /// and the transport's channel binding.
     session: [u8; 32],
+    /// The connection has no channel binding and its peer is not on a
+    /// loopback address (see `transport_admits_authority`).
+    unbound_remote: bool,
     /// The request arrived as an `AUTH_REQUEST`: `body` is `{auth, command}`
     /// and not a command.
     auth: bool,
@@ -3512,6 +3553,7 @@ async fn read_requests<S>(
     over: Arc<tokio::sync::watch::Sender<bool>>,
     mut over_seen: tokio::sync::watch::Receiver<bool>,
     idle: std::time::Duration,
+    unbound_remote: bool,
 ) where
     S: AsyncRead + Unpin + Send,
 {
@@ -3533,6 +3575,7 @@ async fn read_requests<S>(
                         identity: reader.identity(),
                         binding: reader.binding(),
                         session: reader.session_binding(),
+                        unbound_remote,
                         transcript: reader.transcript().digest(),
                     };
                     if jobs.send(job).await.is_err() {
@@ -3682,6 +3725,17 @@ async fn admit_auth_job(
     let refuse = |code: &str, message: &str| fail(code, message.to_string());
     if let Some(Admission::Refuse { code, message }) = state.authority.refuse_if_off() {
         return Err(refuse(code, message));
+    }
+    if !spine_core::authority_audit::transport_admits_authority(
+        state.authority.mode(),
+        !job.unbound_remote,
+        false,
+        state.config.authority.allow_unbound_transport,
+    ) {
+        return Err(refuse(
+            "authority_step_9",
+            "this transport gives no channel binding and the peer is not local",
+        ));
     }
     let request = match spine_protocol::auth::decode_auth_request(&job.body) {
         Ok(request) => request,
@@ -3905,7 +3959,7 @@ async fn answer_job(
 /// control frames, with back-pressure on the reader beyond that. Both spawned
 /// tasks live in a `JoinSet` that is drained before this function returns, so
 /// no task outlives the connection, and dropping this future aborts them.
-async fn handle_session<S>(conn: Connection<S>, state: Arc<BrowserState>)
+async fn handle_session<S>(conn: Connection<S>, state: Arc<BrowserState>, unbound_remote: bool)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -3927,6 +3981,7 @@ where
         Arc::clone(&over),
         over.subscribe(),
         idle,
+        unbound_remote,
     ));
 
     run_commands(state, jobs_rx, queue_tx, over_rx, max_frame).await;

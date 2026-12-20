@@ -206,12 +206,12 @@ impl AgentClient<tokio_rustls::client::TlsStream<TcpStream>> {
                     .into();
 
             ClientConfig::builder_with_provider(provider.clone())
-                .with_safe_default_protocol_versions()?
+                .with_protocol_versions(&[&rustls::version::TLS13])?
                 .with_root_certificates(root_store)
                 .with_client_auth_cert(certs, key)?
         } else {
             ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()?
+                .with_protocol_versions(&[&rustls::version::TLS13])?
                 .with_root_certificates(root_store)
                 .with_no_client_auth()
         };
@@ -278,12 +278,12 @@ impl AgentClient<tokio_rustls::client::TlsStream<TcpStream>> {
                     .ok_or_else(|| anyhow::anyhow!("No key"))?
                     .into();
             ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()?
+                .with_protocol_versions(&[&rustls::version::TLS13])?
                 .with_root_certificates(root_store)
                 .with_client_auth_cert(certs, key)?
         } else {
             ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()?
+                .with_protocol_versions(&[&rustls::version::TLS13])?
                 .with_root_certificates(root_store)
                 .with_no_client_auth()
         };

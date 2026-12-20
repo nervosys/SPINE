@@ -108,12 +108,16 @@ pub fn build_server_config(
         }
         let client_auth = builder.build()?;
         ServerConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()?
+            // TLS 1.3 only: the channel binding of an invocation is taken
+            // from this session's exporter.
+            .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])?
             .with_client_cert_verifier(client_auth)
             .with_single_cert(certs, key)?
     } else {
         ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
+            // TLS 1.3 only: the channel binding of an invocation is taken
+            // from this session's exporter.
+            .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])?
             .with_no_client_auth()
             .with_single_cert(certs, key)?
     };

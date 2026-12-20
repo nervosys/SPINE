@@ -250,6 +250,24 @@ pub enum Admission {
     Run(Option<Box<Authorized>>),
 }
 
+/// Whether an `AUTH_REQUEST` may be judged at all on the transport it arrived
+/// on (`docs/design/invocation-binding.md` section 4).
+///
+/// An invocation's `session` covers the transport's channel binding. Where the
+/// transport gives none, a party in the path holds the same value as the
+/// client, so in mode `required` such a connection is served only from a
+/// loopback address or when the operator set
+/// `authority.allow_unbound_transport`. Modes `off` and `audit` enforce
+/// nothing and are not affected.
+pub fn transport_admits_authority(
+    mode: AuthorityMode,
+    channel_bound: bool,
+    loopback: bool,
+    allow_unbound: bool,
+) -> bool {
+    mode != AuthorityMode::Required || channel_bound || loopback || allow_unbound
+}
+
 /// What the gate needs to know about the connection an `AUTH_REQUEST` came on.
 #[derive(Debug, Clone, Copy)]
 pub struct AuthContext {
@@ -1379,6 +1397,21 @@ mod tests {
             .unwrap();
             decode_auth_request(&body).unwrap()
         }
+    }
+
+    #[test]
+    fn only_required_refuses_a_transport_with_no_channel_binding() {
+        use AuthorityMode::{Audit, Off, Required};
+        // (channel_bound, loopback, allow_unbound)
+        for mode in [Off, Audit] {
+            assert!(transport_admits_authority(mode, false, false, false));
+        }
+        // Required: remote and unbound is refused, unless the operator allows.
+        assert!(!transport_admits_authority(Required, false, false, false));
+        assert!(transport_admits_authority(Required, false, false, true));
+        // A channel binding or a loopback peer is enough on its own.
+        assert!(transport_admits_authority(Required, true, false, false));
+        assert!(transport_admits_authority(Required, false, true, false));
     }
 
     fn ctx(identity: Option<[u8; 32]>) -> AuthContext {
