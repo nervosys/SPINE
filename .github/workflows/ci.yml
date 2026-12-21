@@ -45,7 +45,163 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (all targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (spine-protocol without quic)
+        run: cargo clippy -p spine-protocol --no-default-features --all-targets -- -D warnings
+
+      - name: Clippy (spine-web with research code)
+        run: cargo clippy -p spine-web --features research --all-targets -- -D warnings
+
+      - name: Clippy (spine-core with research code)
+        run: cargo clippy -p spine-core --features research --all-targets -- -D warnings
+
+      - name: Clippy (spine-agent with research code)
+        run: cargo clippy -p spine-agent --features research --all-targets -- -D warnings
+
+      - name: Clippy (spine-gateway with research code)
+        run: cargo clippy -p spine-gateway --features research --all-targets -- -D warnings
+
+      - name: Clippy (spine-mesh alone)
+        run: cargo clippy -p spine-mesh --all-targets -- -D warnings
+
+  # ── Research-feature tests of the main workspace ────────────────────────────
+  # `lint` compiles these crates with `--features research` under clippy and
+  # never runs their tests; the `research` job below tests the crates under
+  # research/, not the main workspace built with the feature. Without this job
+  # the gated tests (the gateway's embeddings handler, for one) are compiled
+  # and never run. One step per package, as in `lint`: not every package has
+  # the feature.
+  research-feature-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-research-feature-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-research-feature-
+
+      - name: Test (spine-gateway with research code)
+        run: cargo test -p spine-gateway --features research
+
+      - name: Test (spine-core with research code)
+        run: cargo test -p spine-core --features research
+
+      - name: Test (spine-agent with research code)
+        run: cargo test -p spine-agent --features research
+
+      - name: Test (spine-web with research code)
+        run: cargo test -p spine-web --features research
+
+  # ── Research workspace ──────────────────────────────────────────────────────
+  # research/ is a separate cargo workspace (its own Cargo.toml, Cargo.lock and
+  # target/). spine-browser stays excluded, as it was before the split.
+  research:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: research
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            research/target
+          key: ${{ runner.os }}-research-${{ hashFiles('research/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-research-
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (all targets)
         run: cargo clippy --workspace --exclude spine-browser --all-targets -- -D warnings
+
+      - name: Run tests (lib + integration)
+        run: cargo test --workspace --exclude spine-browser --lib --tests
+
+  # ── Wire vectors ────────────────────────────────────────────────────────────
+  # The spine-wire v1 conformance vectors are checked by an independent
+  # implementation written in Python (standard library only). No other job
+  # uses Python, so this uses the runner's preinstalled python3 rather than a
+  # setup action. The Rust side of the check is
+  # src/spine-protocol/tests/conformance_vectors.rs, run by the test job.
+  wire-vectors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check every vector with the Python reference implementation
+        run: python3 scripts/wire_v1.py check docs/spec/00-wire.vectors.json
+
+      - name: The committed vectors match the generator
+        run: python3 scripts/wire_v1.py generate | diff - docs/spec/00-wire.vectors.json
+
+      - name: Check every name vector with the Python reference implementation
+        run: python3 scripts/names_v1.py check docs/spec/02-names.vectors.json
+
+      - name: The committed name vectors match the generator
+        run: python3 scripts/names_v1.py generate | diff - docs/spec/02-names.vectors.json
+
+      - name: Check every authority vector with the Python reference implementation
+        run: python3 scripts/authority_v1.py check docs/spec/03-authority.vectors.json
+
+      - name: The committed authority vectors match the generator
+        run: python3 scripts/authority_v1.py generate | diff - docs/spec/03-authority.vectors.json
+
+      - name: Check every object vector with the Python reference implementation
+        run: python3 scripts/objects_v1.py check docs/spec/04-objects.vectors.json
+
+      - name: The committed object vectors match the generator
+        run: python3 scripts/objects_v1.py generate | diff - docs/spec/04-objects.vectors.json
+
+  # ── Formal Verification (Tamarin Prover) ────────────────────────────────────
+  formal-tamarin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Maude and Tamarin Prover 1.12.0
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq maude libgmp10
+          curl -fsSL -o /tmp/tamarin.tar.gz \
+            https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux64-ubuntu.tar.gz
+          echo "201be06f469e47cff554df6ca93db8366fc2c69d70c61fcbd1370a1074b469c6  /tmp/tamarin.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/tamarin
+          tar -xzf /tmp/tamarin.tar.gz -C /tmp/tamarin
+
+      - name: Machine-check SpineKeyExchange.spthy
+        run: |
+          /tmp/tamarin/tamarin-prover --derivcheck-timeout=30 --prove +RTS -N -RTS \
+            formal/tamarin/SpineKeyExchange.spthy > /tmp/tamarin_proof.txt
+          tail -n 30 /tmp/tamarin_proof.txt
+          grep -q "All wellformedness checks were successful." /tmp/tamarin_proof.txt
+          ! grep -qE "falsified|analysis incomplete|WARNING:" /tmp/tamarin_proof.txt
+          test "$(grep -c 'verified (' /tmp/tamarin_proof.txt)" -eq 8
 
   # ── Security Audit ─────────────────────────────────────────────────────────
   audit:
@@ -93,13 +249,17 @@ jobs:
           restore-keys: ${{ runner.os }}-${{ matrix.target }}-test-
 
       - name: Build workspace
-        run: cargo build --workspace --exclude spine-browser --target ${{ matrix.target }}
+        run: cargo build --workspace --target ${{ matrix.target }}
 
       - name: Run tests (lib + integration)
-        run: cargo test --workspace --exclude spine-browser --lib --tests --target ${{ matrix.target }}
+        # The workspace is built above, so the gateway's end-to-end test must
+        # find the daemon binary: with this set, a skip is a failure.
+        env:
+          SPINE_E2E_REQUIRE_DAEMON: "1"
+        run: cargo test --workspace --lib --tests --target ${{ matrix.target }}
 
       - name: Run doc tests
-        run: cargo test --workspace --exclude spine-browser --doc --target ${{ matrix.target }}
+        run: cargo test --workspace --doc --target ${{ matrix.target }}
 
 
   # -- Coverage ---------------------------------------------------------------
@@ -129,7 +289,13 @@ jobs:
           restore-keys: ${{ runner.os }}-coverage-
 
       - name: Generate coverage
-        run: cargo llvm-cov --workspace --exclude spine-browser --lib --tests --lcov --output-path lcov.info
+        # `--tests` builds spine-core's binary for its integration tests
+        # (`CARGO_BIN_EXE_spine-core`), into the profile directory above the
+        # gateway's test executable, where the gateway's end-to-end test looks
+        # for it: with this set, a skip is a failure.
+        env:
+          SPINE_E2E_REQUIRE_DAEMON: "1"
+        run: cargo llvm-cov --workspace --lib --tests --lcov --output-path lcov.info
 
       - name: Upload to Codecov
         uses: codecov/codecov-action@v5
@@ -146,6 +312,12 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories licenses sources
+      # research/ is its own workspace and lockfile; spine-browser's GUI
+      # dependencies are only reachable from there.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: research/Cargo.toml
+          command: check advisories licenses sources
 
   # -- MSRV Check -------------------------------------------------------------
   msrv:
@@ -153,7 +325,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: dtolnay/rust-toolchain@1.89.0
 
       - name: Install protoc
         uses: arduino/setup-protoc@v3
@@ -170,7 +342,7 @@ jobs:
           restore-keys: ${{ runner.os }}-msrv-
 
       - name: Check MSRV compilation
-        run: cargo check --workspace --exclude spine-browser
+        run: cargo check --workspace --locked
 
   # ── Build Release Binaries ─────────────────────────────────────────────────
   build:
@@ -215,28 +387,25 @@ jobs:
           restore-keys: ${{ runner.os }}-${{ matrix.target }}-release-
 
       - name: Build release binaries
-        run: cargo build --release --target ${{ matrix.target }} -p spine-core -p spine-cli -p spine-gateway
+        run: cargo build --locked --release --target ${{ matrix.target }} -p spine-core -p spine-cli -p spine-gateway
 
-      - name: Package (Unix)
+      - name: Package release artifact (Unix)
         if: runner.os != 'Windows'
-        run: |
-          mkdir -p dist/${{ matrix.artifact }}
-          cp target/${{ matrix.target }}/release/spine-core${{ matrix.ext }} dist/${{ matrix.artifact }}/
-          cp target/${{ matrix.target }}/release/spine${{ matrix.ext }} dist/${{ matrix.artifact }}/
-          cp target/${{ matrix.target }}/release/spine-gateway${{ matrix.ext }} dist/${{ matrix.artifact }}/
-          cp README.md ARCHITECTURE.md HLS_SPEC.md THREAT_MODEL.md dist/${{ matrix.artifact }}/
-          cd dist && tar -czvf ${{ matrix.artifact }}.tar.gz ${{ matrix.artifact }}
+        run: python3 scripts/package_candidate.py --no-build --target ${{ matrix.target }} --output-dir dist --name ${{ matrix.artifact }}
 
-      - name: Package (Windows)
+      - name: Package release artifact (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist/${{ matrix.artifact }}
-          Copy-Item target/${{ matrix.target }}/release/spine-core${{ matrix.ext }} dist/${{ matrix.artifact }}/
-          Copy-Item target/${{ matrix.target }}/release/spine${{ matrix.ext }} dist/${{ matrix.artifact }}/
-          Copy-Item target/${{ matrix.target }}/release/spine-gateway${{ matrix.ext }} dist/${{ matrix.artifact }}/
-          Copy-Item README.md, ARCHITECTURE.md, HLS_SPEC.md, THREAT_MODEL.md dist/${{ matrix.artifact }}/
-          Compress-Archive -Path dist/${{ matrix.artifact }} -DestinationPath dist/${{ matrix.artifact }}.zip
+        run: python scripts/package_candidate.py --no-build --target ${{ matrix.target }} --output-dir dist --name ${{ matrix.artifact }}
+
+      - name: Smoke-test release artifact (Unix)
+        if: runner.os != 'Windows'
+        run: python3 scripts/smoke_candidate.py dist/${{ matrix.artifact }}.zip
+
+      - name: Smoke-test release artifact (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/smoke_candidate.py dist/${{ matrix.artifact }}.zip
 
       - name: Upload artifact
         uses: actions/upload-artifact@v6
@@ -265,7 +434,7 @@ jobs:
           restore-keys: ${{ runner.os }}-docs-
 
       - name: Build API docs
-        run: cargo doc --workspace --exclude spine-browser --no-deps
+        run: cargo doc --workspace --no-deps
 
       - uses: actions/upload-artifact@v6
         with:
@@ -298,7 +467,7 @@ jobs:
         run: |
           cargo bench -p spine-protocol --bench hot_path_bench -- --output-format bencher | tee bench_output.txt
           cargo bench -p spine-transport --bench transport_bench -- --output-format bencher | tee -a bench_output.txt
-          cargo bench -p spine-kernel --bench kernel_bench -- --output-format bencher | tee -a bench_output.txt
+          (cd research && cargo bench -p spine-kernel --bench kernel_bench -- --output-format bencher) | tee -a bench_output.txt
 
       # The benchmark-history step that stood here never worked. It used
       # benchmark-action/github-action-benchmark, which fetches a `gh-pages`
@@ -335,9 +504,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            artifacts/spine-linux-x64/*.tar.gz
-            artifacts/spine-windows-x64/*.zip
-            artifacts/spine-macos-arm64/*.tar.gz
+            artifacts/spine-linux-x64/*
+            artifacts/spine-windows-x64/*
+            artifacts/spine-macos-arm64/*
 
   # ── Release version guard ───────────────────────────────────────────────────
   # Fails a release whose tag disagrees with the workspace manifest.

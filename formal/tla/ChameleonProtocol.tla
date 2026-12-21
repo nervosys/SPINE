@@ -12,6 +12,10 @@
 \*
 \* Author: SPINE Project (auto-generated formal spec)
 \* Date: 2026-02-16
+\* Historical scope notice (2026-12-17): The Chameleon protocol was relocated to
+\* `research/spine-protocol-research` and removed from the SPINE native wire
+\* (spine-wire v1) and mesh session layer (`spine-mesh-noise-v2\0`). This model
+\* is retained for historical research reference only.
 
 EXTENDS Integers, Sequences, FiniteSets, TLC
 

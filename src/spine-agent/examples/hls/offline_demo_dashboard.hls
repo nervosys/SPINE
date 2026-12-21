@@ -1,0 +1,22 @@
+state counter = 0
+let greeting = "Hello from SPINE"
+let version = 28
+
+fn fibonacci(n: number) -> number {
+    if n <= 1 {
+        return n
+    } else {
+        return fibonacci(n - 1) + fibonacci(n - 2)
+    }
+}
+
+element Dashboard {
+    element Header {
+        text greeting
+        text version
+    }
+    element Counter {
+        text "Compilation number"
+        text counter
+    }
+}

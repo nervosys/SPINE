@@ -2,6 +2,7 @@ use scraper::{node::Node, Html, Selector};
 use serde::{Deserialize, Serialize};
 use spine_name::{Link, Rel, SpineUri};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 pub mod extraction;
 
@@ -27,11 +28,23 @@ fn body_selector() -> &'static Selector {
     BODY_SELECTOR.get_or_init(|| Selector::parse("body").unwrap())
 }
 
+/// Optional UTF-8 byte-offset span linking a parsed element or extracted field
+/// back to its exact slice in the source document (`docs/spec/04-objects.md`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceSpan {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnifiedRepresentation {
     pub title: String,
     pub elements: Vec<Element>,
     pub metadata: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spans: Option<Vec<SourceSpan>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,8 +152,55 @@ fn collect_agent_links(element: &Element, out: &mut Vec<Link>) {
     }
 }
 
+/// How long one page may take to parse.
+///
+/// The HTML tree builder checks its stack of open elements at every tag, so
+/// a page takes time proportional to its tags times its nesting depth. A
+/// page of 10,000 nested elements took about nine seconds in a debug build
+/// (measured in CI, 2026-12-05); a 2 MiB page can nest forty times deeper,
+/// which would be hours. An ordinary page of that size parses in well under
+/// a second.
+pub const PARSE_TIME_BUDGET: Duration = Duration::from_secs(5);
+
+/// The page is fed to the tree builder in pieces of this size, and the
+/// clock is read between them. One piece of a hostile page can itself take
+/// a second or two, so the budget can be passed by about that much.
+const PARSE_CHUNK_BYTES: usize = 4096;
+
+/// Parse a document, giving up once [`PARSE_TIME_BUDGET`] is spent.
+///
+/// The result is the same tree `Html::parse_document` builds: the tree
+/// builder is a streaming parser and does not see where the pieces end.
+pub fn parse_document_bounded(html: &str) -> anyhow::Result<Html> {
+    parse_document_within(html, PARSE_TIME_BUDGET)
+}
+
+fn parse_document_within(html: &str, budget: Duration) -> anyhow::Result<Html> {
+    use html5ever::tendril::{StrTendril, TendrilSink};
+
+    let started = Instant::now();
+    let mut parser = html5ever::driver::parse_document(Html::new_document(), Default::default());
+    let mut rest = html;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(PARSE_CHUNK_BYTES);
+        while !rest.is_char_boundary(end) {
+            end += 1;
+        }
+        let (chunk, tail) = rest.split_at(end);
+        parser.process(StrTendril::from_slice(chunk));
+        rest = tail;
+        if !rest.is_empty() && started.elapsed() >= budget {
+            anyhow::bail!(
+                "the page takes too long to parse (over {} s); it is probably nested very deeply",
+                budget.as_secs()
+            );
+        }
+    }
+    Ok(parser.finish())
+}
+
 pub fn parse_html(html: &str) -> anyhow::Result<UnifiedRepresentation> {
-    let document = Html::parse_document(html);
+    let document = parse_document_bounded(html)?;
 
     // Use cached selectors (avoids re-compiling CSS selectors on every call)
     let title = document
@@ -152,7 +212,7 @@ pub fn parse_html(html: &str) -> anyhow::Result<UnifiedRepresentation> {
     let mut elements = Vec::new();
     if let Some(body) = document.select(body_selector()).next() {
         for child in body.children() {
-            if let Some(el) = parse_node(child) {
+            if let Some(el) = parse_node(child, 1) {
                 elements.push(el);
             }
         }
@@ -162,6 +222,78 @@ pub fn parse_html(html: &str) -> anyhow::Result<UnifiedRepresentation> {
         title,
         elements,
         metadata: std::collections::HashMap::new(),
+        spans: None,
+    })
+}
+
+/// Like [`parse_html`], additionally populating [`UnifiedRepresentation::spans`]
+/// with source-tagged UTF-8 byte offsets locating extracted text fragments
+/// inside `html`.
+pub fn parse_html_with_spans(
+    html: &str,
+    source_id: Option<&str>,
+) -> anyhow::Result<UnifiedRepresentation> {
+    let mut ur = parse_html(html)?;
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    let sid = source_id.map(str::to_string);
+    collect_element_spans(html, &ur.elements, &mut cursor, sid.as_deref(), &mut spans);
+    ur.spans = Some(spans);
+    Ok(ur)
+}
+
+fn collect_element_spans(
+    html: &str,
+    elements: &[Element],
+    cursor: &mut usize,
+    source_id: Option<&str>,
+    out: &mut Vec<SourceSpan>,
+) {
+    for el in elements {
+        match el {
+            Element::Text(t)
+            | Element::Heading { text: t, .. }
+            | Element::Link { text: t, .. }
+            | Element::AgentLink { text: t, .. }
+            | Element::Button { text: t, .. } => {
+                if let Some(span) = locate_span(html, t, cursor, source_id) {
+                    out.push(span);
+                }
+            }
+            Element::List { items, .. } => {
+                collect_element_spans(html, items, cursor, source_id, out);
+            }
+            Element::Container { children, .. } => {
+                collect_element_spans(html, children, cursor, source_id, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn locate_span(
+    html: &str,
+    needle: &str,
+    cursor: &mut usize,
+    source_id: Option<&str>,
+) -> Option<SourceSpan> {
+    if needle.is_empty() || *cursor > html.len() {
+        return None;
+    }
+    if let Some(rel) = html[*cursor..].find(needle) {
+        let start = *cursor + rel;
+        let end = start + needle.len();
+        *cursor = end;
+        return Some(SourceSpan {
+            byte_start: start,
+            byte_end: end,
+            source_id: source_id.map(str::to_string),
+        });
+    }
+    html.find(needle).map(|start| SourceSpan {
+        byte_start: start,
+        byte_end: start + needle.len(),
+        source_id: source_id.map(str::to_string),
     })
 }
 
@@ -183,7 +315,32 @@ fn get_text(node: ego_tree::NodeRef<Node>) -> String {
     result
 }
 
-fn parse_node(node: ego_tree::NodeRef<Node>) -> Option<Element> {
+/// Deepest nesting of [`Element`]s a representation may have.
+///
+/// `parse_node` recurses once per level, and so do dropping, serialising
+/// and walking the result. A fetched page can nest hundreds of thousands
+/// of elements within its size limit, which would overflow the stack and
+/// abort the process. An element at this depth that would have children
+/// becomes its text instead: the words are kept, the structure below is
+/// not.
+pub const MAX_ELEMENT_DEPTH: usize = 128;
+
+/// `depth` is the depth of the element this call would return, counting
+/// the top level of the body as 1.
+fn parse_node(node: ego_tree::NodeRef<Node>, depth: usize) -> Option<Element> {
+    if depth >= MAX_ELEMENT_DEPTH {
+        // `get_text` walks the subtree with an iterator, not by recursion.
+        let text = match node.value() {
+            Node::Text(text) => text.trim().to_string(),
+            Node::Element(_) => get_text(node),
+            _ => String::new(),
+        };
+        return if text.is_empty() {
+            None
+        } else {
+            Some(Element::Text(text))
+        };
+    }
     match node.value() {
         Node::Text(text) => {
             let content = text.trim();
@@ -246,7 +403,7 @@ fn parse_node(node: ego_tree::NodeRef<Node>) -> Option<Element> {
                         if let Node::Element(child_el) = child.value() {
                             if child_el.name() == "li" {
                                 for li_child in child.children() {
-                                    if let Some(parsed) = parse_node(li_child) {
+                                    if let Some(parsed) = parse_node(li_child, depth + 1) {
                                         items.push(parsed);
                                     }
                                 }
@@ -258,6 +415,7 @@ fn parse_node(node: ego_tree::NodeRef<Node>) -> Option<Element> {
                         ordered: tag == "ol",
                     })
                 }
+                "script" | "style" => None,
                 "input" => {
                     let label = el
                         .attr("placeholder")
@@ -279,7 +437,7 @@ fn parse_node(node: ego_tree::NodeRef<Node>) -> Option<Element> {
                 _ => {
                     let mut children = Vec::new();
                     for child in node.children() {
-                        if let Some(parsed) = parse_node(child) {
+                        if let Some(parsed) = parse_node(child, depth + 1) {
                             children.push(parsed);
                         }
                     }
@@ -308,6 +466,28 @@ mod agent_web_tests {
 
     fn page(body: &str) -> UnifiedRepresentation {
         parse_html(&format!("<html><body>{body}</body></html>")).unwrap()
+    }
+
+    #[test]
+    fn scraper_yields_script_and_style_text_and_parser_drops_them() {
+        let html = "<html><body><div><script>const x = 1;</script><style>body{color:red}</style><p>visible</p></div></body></html>";
+        // Establish empirically that scraper 0.18 builds Node::Text children
+        // under <script> and <style> elements (docs/spec/04-objects.md 6.2).
+        let doc = parse_document_bounded(html).unwrap();
+        let script_sel = Selector::parse("script").unwrap();
+        let style_sel = Selector::parse("style").unwrap();
+        let script_text: String = doc.select(&script_sel).next().unwrap().text().collect();
+        let style_text: String = doc.select(&style_sel).next().unwrap().text().collect();
+        assert_eq!(script_text, "const x = 1;");
+        assert_eq!(style_text, "body{color:red}");
+
+        // UnifiedRepresentation excludes script and style blocks so executable
+        // code and CSS never reach an agent as content.
+        let ur = parse_html(html).unwrap();
+        let rendered = serde_json::to_string(&ur).unwrap();
+        assert!(!rendered.contains("const x = 1"));
+        assert!(!rendered.contains("color:red"));
+        assert!(rendered.contains("visible"));
     }
 
     #[test]
@@ -432,6 +612,86 @@ mod agent_web_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn depth_of(element: &Element) -> usize {
+        match element {
+            Element::List { items, .. } => 1 + items.iter().map(depth_of).max().unwrap_or(0),
+            Element::Container { children, .. } => {
+                1 + children.iter().map(depth_of).max().unwrap_or(0)
+            }
+            _ => 1,
+        }
+    }
+
+    #[test]
+    fn deep_nesting_is_flattened_to_text_at_the_depth_limit() {
+        // Deep enough to pass the depth limit many times over, and shallow
+        // enough to parse well inside the time budget in a debug build.
+        let levels = 2_000;
+        let mut html = String::from("<html><body>");
+        for _ in 0..levels {
+            html.push_str("<div>");
+        }
+        html.push_str("deep words");
+        html.push_str("</body></html>");
+        let ur = parse_html(&html).unwrap();
+        assert_eq!(ur.elements.len(), 1);
+        assert!(depth_of(&ur.elements[0]) <= MAX_ELEMENT_DEPTH);
+        // The words under the limit are kept.
+        let json = serde_json::to_string(&ur).unwrap();
+        assert!(json.contains("deep words"), "text was lost");
+
+        // The same through lists, which recurse by another arm.
+        let mut html = String::from("<html><body>");
+        for _ in 0..levels {
+            html.push_str("<ul><li>");
+        }
+        html.push_str("deep words</body></html>");
+        let ur = parse_html(&html).unwrap();
+        assert!(ur.elements.iter().all(|e| depth_of(e) <= MAX_ELEMENT_DEPTH));
+    }
+
+    #[test]
+    fn a_page_that_outlasts_the_time_budget_is_refused() {
+        // Several pieces long, so the clock is read at least once.
+        let html = format!(
+            "<html><body>{}</body></html>",
+            "<p>word</p>".repeat(PARSE_CHUNK_BYTES)
+        );
+        let err = parse_document_within(&html, Duration::ZERO).unwrap_err();
+        assert!(err.to_string().contains("too long"), "{err}");
+        // The same page inside the real budget parses.
+        assert!(parse_html(&html).is_ok());
+        // A page of one piece is never refused: the clock is read between pieces.
+        assert!(parse_document_within("<p>x</p>", Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn parsing_in_pieces_builds_the_same_tree() {
+        // Multi-byte text and tags that straddle the piece boundaries.
+        let html = format!(
+            "<html><head><title>T</title></head><body>{}</body></html>",
+            "<div class=\"c\"><a href=\"https://example.org/\u{e9}\">na\u{ef}ve \u{1f980} text</a><ul><li>one<li>two</ul></div>"
+                .repeat(400)
+        );
+        assert!(html.len() > 8 * PARSE_CHUNK_BYTES);
+        let whole = Html::parse_document(&html);
+        let pieces = parse_document_bounded(&html).unwrap();
+        assert_eq!(pieces.root_element().html(), whole.root_element().html());
+    }
+
+    #[test]
+    fn nesting_under_the_limit_keeps_its_structure() {
+        let levels = 20;
+        let html = format!(
+            "<html><body>{}<p>x</p>{}</body></html>",
+            "<div>".repeat(levels),
+            "</div>".repeat(levels)
+        );
+        let ur = parse_html(&html).unwrap();
+        // Twenty divs, the paragraph, and its text.
+        assert_eq!(depth_of(&ur.elements[0]), levels + 2);
+    }
 
     #[test]
     fn test_parse_title_extraction() {
@@ -644,5 +904,25 @@ mod tests {
         let ur = parse_html(html).unwrap();
         assert_eq!(ur.title, "Test");
         assert!(!ur.elements.is_empty());
+    }
+
+    #[test]
+    fn test_parse_html_with_spans_tracks_exact_source_offsets() {
+        let html = "<html><body><h1>Alpha Heading</h1><p>Beta Paragraph</p></body></html>";
+        let ur = parse_html_with_spans(html, Some("spine://blob:deadbeef/")).unwrap();
+        let spans = ur.spans.as_ref().expect("spans populated");
+        assert!(spans.len() >= 2);
+        assert_eq!(
+            &html[spans[0].byte_start..spans[0].byte_end],
+            "Alpha Heading"
+        );
+        assert_eq!(
+            spans[0].source_id.as_deref(),
+            Some("spine://blob:deadbeef/")
+        );
+        assert_eq!(
+            &html[spans[1].byte_start..spans[1].byte_end],
+            "Beta Paragraph"
+        );
     }
 }

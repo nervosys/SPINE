@@ -24,7 +24,8 @@ pub async fn run(addr: String, iterations: usize, concurrency: usize) -> Result<
 }
 
 async fn single_bench(addr: &str, iterations: usize) -> Result<()> {
-    let mut client = AgentClient::<TcpStream>::connect(addr).await?;
+    let mut client =
+        crate::commands::credentials::attach(AgentClient::<TcpStream>::connect(addr).await?);
 
     // ── Ping latency ──
     eprintln!("{}", "═══ Ping Latency ═══".bold());
@@ -60,39 +61,6 @@ async fn single_bench(addr: &str, iterations: usize) -> Result<()> {
         elapsed.as_secs_f64(),
         iterations as f64 / elapsed.as_secs_f64()
     );
-
-    // ── Latent Vector ──
-    eprintln!();
-    eprintln!("{}", "═══ Latent Vector ═══".bold());
-    let start = Instant::now();
-    for _ in 0..iterations.min(50) {
-        let _ = client.get_latent_ur(256).await?;
-    }
-    let elapsed = start.elapsed();
-    let n_latent = iterations.min(50);
-    eprintln!(
-        "  {} encodes in {:.3}s → {:.1} encodes/sec",
-        n_latent,
-        elapsed.as_secs_f64(),
-        n_latent as f64 / elapsed.as_secs_f64()
-    );
-
-    // ── Speculation Stats ──
-    eprintln!();
-    eprintln!("{}", "═══ Speculation ═══".bold());
-    let stats = client.get_speculation_stats();
-    eprintln!("  Output predictions: {}", stats.output_predictions);
-    eprintln!(
-        "  Output accuracy:   {:.1}%",
-        stats.output_accuracy() * 100.0
-    );
-    eprintln!("  Input predictions:  {}", stats.input_predictions);
-    eprintln!(
-        "  Input accuracy:    {:.1}%",
-        stats.input_accuracy() * 100.0
-    );
-    eprintln!("  Bytes saved:        {}", stats.bytes_saved);
-
     eprintln!();
     eprintln!("{} Benchmark complete", "✓".green().bold());
     Ok(())
@@ -110,7 +78,8 @@ async fn concurrent_bench(addr: &str, iterations: usize, concurrency: usize) -> 
     for task_id in 0..concurrency {
         let a = addr_owned.clone();
         handles.push(tokio::spawn(async move {
-            let mut client = AgentClient::<TcpStream>::connect(&a).await?;
+            let mut client =
+                crate::commands::credentials::attach(AgentClient::<TcpStream>::connect(&a).await?);
             let mut latencies = Vec::with_capacity(per_task);
 
             for _ in 0..per_task {

@@ -367,21 +367,39 @@ pub mod sqlite {
 
             match prefix {
                 Some(pfx) => {
-                    // Use BETWEEN for prefix scan (prefix..prefix+1)
+                    // Range scan over [prefix, successor(prefix)). The successor
+                    // is the prefix with trailing 0xFF bytes dropped and the last
+                    // remaining byte incremented. Wrapping the last byte instead
+                    // would put the bound *below* a prefix ending in 0xFF and
+                    // return nothing. An empty or all-0xFF prefix has no
+                    // successor, so it is bounded below only.
                     let mut upper = pfx.to_vec();
-                    // Increment last byte for upper bound
-                    if let Some(last) = upper.last_mut() {
-                        *last = last.wrapping_add(1);
+                    while upper.last() == Some(&0xFF) {
+                        upper.pop();
                     }
-                    let mut stmt = conn.prepare(&format!(
-                        "SELECT key, value FROM {} WHERE key >= ?1 AND key < ?2",
-                        table
-                    ))?;
-                    let rows = stmt.query_map(params![pfx, upper], |row| {
-                        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
-                    })?;
-                    for row in rows {
-                        result.push(row?);
+                    if let Some(last) = upper.last_mut() {
+                        *last += 1;
+                        let mut stmt = conn.prepare(&format!(
+                            "SELECT key, value FROM {} WHERE key >= ?1 AND key < ?2",
+                            table
+                        ))?;
+                        let rows = stmt.query_map(params![pfx, upper], |row| {
+                            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                        })?;
+                        for row in rows {
+                            result.push(row?);
+                        }
+                    } else {
+                        let mut stmt = conn.prepare(&format!(
+                            "SELECT key, value FROM {} WHERE key >= ?1",
+                            table
+                        ))?;
+                        let rows = stmt.query_map(params![pfx], |row| {
+                            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                        })?;
+                        for row in rows {
+                            result.push(row?);
+                        }
                     }
                 }
                 None => {
@@ -623,6 +641,82 @@ pub fn create_backend(config: &StorageConfig) -> Result<Box<dyn StorageBackend>>
 }
 
 // ============================================================================
+// Schema Metadata & Migration
+// ============================================================================
+
+/// Storage namespace reserved for engine/schema metadata.
+pub const META_NAMESPACE: &str = "spine-meta-v1";
+
+/// Key holding the 4-byte big-endian storage schema version in [`META_NAMESPACE`].
+pub const SCHEMA_VERSION_KEY: &[u8] = b"schema_version";
+
+/// Current persistent storage schema version for SPINE 3.0.0.
+///
+/// * `0` (absent): legacy unversioned 2.0.x SQLite database.
+/// * `1`: early versioned layout.
+/// * `2`: 3.0.0 unified namespace layout (`spine-meta-v1`, durable receipts,
+///   mesh replicas, and v3 resource rows).
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+/// Outcome of [`migrate_storage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationReport {
+    pub from_version: u32,
+    pub to_version: u32,
+    pub migrated: bool,
+}
+
+/// Read the storage schema version from `backend` (`0` when unversioned).
+pub fn schema_version(backend: &dyn StorageBackend) -> Result<u32> {
+    match backend.get(META_NAMESPACE, SCHEMA_VERSION_KEY)? {
+        None => Ok(0),
+        Some(bytes) => {
+            let arr: [u8; 4] = bytes.as_slice().try_into().map_err(|_| {
+                anyhow::anyhow!(
+                    "corrupt storage schema_version row: expected 4 bytes, got {}",
+                    bytes.len()
+                )
+            })?;
+            Ok(u32::from_be_bytes(arr))
+        }
+    }
+}
+
+/// Idempotently migrate `backend` forward to [`CURRENT_SCHEMA_VERSION`].
+///
+/// Existing namespace rows are preserved verbatim. Refuses to downgrade a
+/// database written by a newer SPINE release (`from > CURRENT_SCHEMA_VERSION`).
+pub fn migrate_storage(backend: &dyn StorageBackend) -> Result<MigrationReport> {
+    let from = schema_version(backend)?;
+    if from > CURRENT_SCHEMA_VERSION {
+        anyhow::bail!(
+            "storage schema version {from} is newer than supported version {CURRENT_SCHEMA_VERSION}; refusing downgrade"
+        );
+    }
+    if from == CURRENT_SCHEMA_VERSION {
+        return Ok(MigrationReport {
+            from_version: from,
+            to_version: from,
+            migrated: false,
+        });
+    }
+    // v0 (unversioned 2.0.x) and v1 rows remain wire-compatible across every
+    // versioned namespace (`spine-name-publishers-v1`, `spine-resources-v3`,
+    // `spine-authority-*-v1`, `spine-tasks-v1`, etc.); recording the target
+    // schema version establishes forward/backward version fencing.
+    backend.put(
+        META_NAMESPACE,
+        SCHEMA_VERSION_KEY,
+        &CURRENT_SCHEMA_VERSION.to_be_bytes(),
+    )?;
+    Ok(MigrationReport {
+        from_version: from,
+        to_version: CURRENT_SCHEMA_VERSION,
+        migrated: true,
+    })
+}
+
+// ============================================================================
 // Tests
 // ============================================================================
 
@@ -741,6 +835,47 @@ mod tests {
     fn test_sqlite_backend() {
         let backend = sqlite::SqliteBackend::in_memory().unwrap();
         run_backend_tests(&backend);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sqlite_prefix_scan_handles_prefixes_ending_in_0xff() {
+        let backend = sqlite::SqliteBackend::in_memory().unwrap();
+        for key in [
+            &[0x01u8, 0xFE, 0x00][..],
+            &[0x01, 0xFF],
+            &[0x01, 0xFF, 0x00],
+            &[0x01, 0xFF, 0xFF],
+            &[0x02, 0x00],
+            &[0xFF, 0xFF],
+            &[0xFF, 0xFF, 0x07],
+        ] {
+            backend.put("scan", key, b"v").unwrap();
+        }
+        let keys = |prefix: &[u8]| {
+            let mut found: Vec<Vec<u8>> = backend
+                .scan("scan", Some(prefix))
+                .unwrap()
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            found.sort();
+            found
+        };
+        assert_eq!(
+            keys(&[0x01, 0xFF]),
+            vec![
+                vec![0x01, 0xFF],
+                vec![0x01, 0xFF, 0x00],
+                vec![0x01, 0xFF, 0xFF]
+            ]
+        );
+        assert_eq!(
+            keys(&[0xFF, 0xFF]),
+            vec![vec![0xFF, 0xFF], vec![0xFF, 0xFF, 0x07]]
+        );
+        assert_eq!(keys(&[]).len(), 7);
+        assert_eq!(keys(&[0x01, 0xFE]), vec![vec![0x01, 0xFE, 0x00]]);
     }
 
     #[cfg(feature = "sqlite")]
@@ -921,5 +1056,45 @@ mod tests {
         assert_eq!(backend.get("ns1", b"key").unwrap(), Some(b"val1".to_vec()));
         assert!(backend.get("ns2", b"key").unwrap().is_none());
         assert_eq!(backend.get("ns3", b"key").unwrap(), Some(b"val3".to_vec()));
+    }
+
+    #[test]
+    fn schema_migration_upgrades_idempotently_and_refuses_downgrade() {
+        let backend = InMemoryBackend::new();
+        backend
+            .put("spine-name-publishers-v1", b"n1", b"rec")
+            .unwrap();
+        assert_eq!(schema_version(&backend).unwrap(), 0);
+
+        let first = migrate_storage(&backend).unwrap();
+        assert_eq!(
+            first,
+            MigrationReport {
+                from_version: 0,
+                to_version: CURRENT_SCHEMA_VERSION,
+                migrated: true,
+            }
+        );
+        assert_eq!(schema_version(&backend).unwrap(), CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            backend.get("spine-name-publishers-v1", b"n1").unwrap(),
+            Some(b"rec".to_vec())
+        );
+
+        let second = migrate_storage(&backend).unwrap();
+        assert!(!second.migrated);
+        assert_eq!(second.from_version, CURRENT_SCHEMA_VERSION);
+
+        // Simulate a newer version and confirm downgrade is refused.
+        backend
+            .put(META_NAMESPACE, SCHEMA_VERSION_KEY, &99u32.to_be_bytes())
+            .unwrap();
+        assert!(migrate_storage(&backend).is_err());
+
+        // Corrupt row length is refused.
+        backend
+            .put(META_NAMESPACE, SCHEMA_VERSION_KEY, &[1, 2])
+            .unwrap();
+        assert!(schema_version(&backend).is_err());
     }
 }

@@ -2,13 +2,13 @@
 //!
 //! Provides a `UringBackend` that wraps the low-level io_uring primitives
 //! from spine-kernel and spine-transport's uring module into a unified
-//! backend that can be used with the existing `ProtocolHandler`.
+//! backend that can be used with a spine-wire v1 `Connection`.
 //!
 //! ## Architecture
 //!
 //! ```text
 //! ┌────────────────┐
-//! │ ProtocolHandler│  (existing, works with AsyncRead+AsyncWrite)
+//! │ Connection     │  (existing, works with AsyncRead+AsyncWrite)
 //! └───────┬────────┘
 //!         │
 //! ┌───────▼────────┐
@@ -51,7 +51,7 @@ use std::sync::Arc;
 /// High-level io_uring backend for the SPINE transport layer.
 ///
 /// Manages the io_uring ring, buffer pool, and connection tracking.
-/// Designed to be used as the I/O backend for `ProtocolHandler` connections.
+/// Designed to be used as the I/O backend for `Connection` connections.
 pub struct UringBackend {
     ring: UringRing,
     config: UringConfig,
@@ -185,16 +185,18 @@ impl UringBackend {
             .ok_or_else(|| TransportError::ConnectionClosed)?;
 
         let mut ops = Vec::with_capacity(chunks.len());
+        let mut total_bytes: u64 = 0;
         for chunk in chunks {
             let mut buffer = BytesMut::with_capacity(chunk.len());
             buffer.extend_from_slice(chunk);
             let user_data = self.ring.next_user_data();
             ops.push(IoOp::send(conn.fd, buffer, user_data));
-            conn.bytes_sent += chunk.len() as u64;
-            conn.pending_ops += 1;
+            total_bytes += chunk.len() as u64;
         }
 
         let user_datas = self.ring.submit_batch(ops)?;
+        conn.bytes_sent += total_bytes;
+        conn.pending_ops += user_datas.len() as u32;
         self.stats
             .total_ops_submitted
             .fetch_add(user_datas.len() as u64, Ordering::Relaxed);
@@ -299,8 +301,34 @@ mod tests {
         let mut backend = UringBackend::new(UringConfig::default()).unwrap();
         let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
         let id = backend.register_connection(42, addr);
-        backend.close_connection(id).unwrap();
+        let err = backend.close_connection(id).unwrap_err();
+        assert!(
+            matches!(&err, TransportError::Io(e) if e.kind() == std::io::ErrorKind::Unsupported),
+            "{err}"
+        );
         assert_eq!(backend.active_connections(), 0);
+    }
+
+    #[test]
+    fn test_submit_operations_return_unsupported() {
+        let mut backend = UringBackend::new(UringConfig::default()).unwrap();
+        let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let id = backend.register_connection(42, addr);
+        for err in [
+            backend.submit_send(id, b"hello").unwrap_err(),
+            backend.submit_recv(id, 64).unwrap_err(),
+            backend.submit_send_batch(id, &[b"a", b"b"]).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&err, TransportError::Io(e) if e.kind() == std::io::ErrorKind::Unsupported),
+                "{err}"
+            );
+        }
+        assert_eq!(backend.stats().total_bytes_sent.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            backend.stats().total_ops_submitted.load(Ordering::Relaxed),
+            0
+        );
     }
 
     #[test]

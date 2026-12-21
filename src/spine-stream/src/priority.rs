@@ -323,8 +323,8 @@ impl WeightedFairQueue {
 
     /// Strict priority pop (ignores weights, always takes highest priority)
     pub fn pop_strict(&self) -> Option<StreamMessage> {
-        for level in 0..8 {
-            let mut queue = self.levels[level].lock();
+        for level in &self.levels {
+            let mut queue = level.lock();
             if !queue.is_empty() {
                 return Some(queue.remove(0));
             }
@@ -432,24 +432,24 @@ impl DeadlineQueue {
             .count()
     }
 
-    /// Remove messages with missed deadlines
+    /// Remove and return messages whose deadlines have already passed.
     pub fn prune_missed(&self) -> Vec<StreamMessage> {
         let now = crate::timestamp_now();
         let mut msgs = self.messages.lock();
 
-        let missed = Vec::new();
-        msgs.retain(|m| {
-            if m.deadline_ns < now {
+        let mut kept = Vec::with_capacity(msgs.len());
+        let mut missed = Vec::new();
+        for dm in msgs.drain(..) {
+            if dm.deadline_ns < now {
                 self.stats
                     .deadlines_missed
                     .fetch_add(1, AtomicOrdering::Relaxed);
-                false
+                missed.push(dm.message);
             } else {
-                true
+                kept.push(dm);
             }
-        });
-
-        // Actually collect the missed messages (need different approach)
+        }
+        *msgs = kept;
         missed
     }
 
@@ -584,5 +584,24 @@ mod tests {
         // The one with 0.5ms deadline should be first
         let first = dq.pop().unwrap();
         assert_eq!(first.priority, 2); // Message with earliest deadline
+    }
+
+    #[test]
+    fn test_deadline_queue_prune_missed_returns_expired_messages() {
+        let dq = DeadlineQueue::new(100);
+        let now = crate::timestamp_now();
+
+        dq.push(make_message(1), now.saturating_sub(1_000_000))
+            .unwrap();
+        dq.push(make_message(2), now.saturating_sub(500_000))
+            .unwrap();
+        dq.push(make_message(3), now + 60_000_000_000).unwrap();
+
+        let missed = dq.prune_missed();
+        assert_eq!(missed.len(), 2);
+        assert_eq!(missed[0].priority, 1);
+        assert_eq!(missed[1].priority, 2);
+        assert_eq!(dq.len(), 1);
+        assert_eq!(dq.pop().unwrap().priority, 3);
     }
 }

@@ -1,8 +1,8 @@
 {
   "name": "spine-js",
-  "version": "1.0.0",
+  "version": "3.0.0",
   "description": "TypeScript/JavaScript WASM bindings for the SPINE agentic web stack",
-  "license": "Apache-2.0",
+  "license": "AGPL-3.0-or-later",
   "repository": "https://github.com/nervosys/SPINE",
   "main": "pkg/spine_js.js",
   "types": "pkg/spine_js.d.ts",

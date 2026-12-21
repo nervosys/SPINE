@@ -60,6 +60,7 @@ pub mod latent;
 pub mod multiplex;
 pub mod priority;
 pub mod reactive;
+pub mod wire;
 
 pub use channel::*;
 pub use chunk::*;
@@ -68,6 +69,7 @@ pub use latent::*;
 pub use multiplex::*;
 pub use priority::*;
 pub use reactive::*;
+pub use wire::*;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};

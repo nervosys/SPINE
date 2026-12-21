@@ -23,20 +23,17 @@ The `spine-cache` crate provides a three-level caching system optimized for agen
 
 ### L1 — In-Memory LRU
 
-- **Latency**: ~10 ns
 - **Capacity**: Configurable max entries and byte size
 - **TTL**: Per-entry time-to-live
 - **Eviction**: Least-recently-used
 
 ### L2 — File-Backed
 
-- **Latency**: ~1 μs
 - **Storage**: Memory-mapped files in configurable directory
 - **Key Hashing**: SHA-256 for filesystem-safe keys
 
 ### L3 — Remote (Trait)
 
-- **Latency**: ~1 ms
 - **Interface**: `RemoteCache` trait for pluggable backends (Redis, Memcached, etc.)
 
 ## Behavior

@@ -1,401 +1,362 @@
 /*
- * Tamarin Prover Model: SPINE X3DH + RLWE Key Exchange
+ * Tamarin Prover Model: SPINE Layer 1 Hybrid Session Handshake
+ * (`spine-mesh-noise-v2\0`)
  *
- * Models the hybrid key exchange combining:
- *   - X3DH (Extended Triple Diffie-Hellman) for initial trust
- *   - RLWE (Ring Learning With Errors) for post-quantum security
- *   - Forward-secure key evolution via hash chain ratcheting
+ * Naming note (2026-12-18): earlier versions of this comment named the suite
+ * Noise_XX_X25519_MLKEM768_AESGCM_SHA256 and called the protocol Noise XX.
+ * That is wrong. The handshake has no static Diffie-Hellman key and no s, es
+ * or se token. It is a SIGMA-I style signed exchange: a hybrid ephemeral
+ * exchange (X25519 and ML-KEM-768), an Ed25519 signature over the transcript
+ * hash carried inside an AEAD payload, and a Noise-like symmetric state. It is
+ * not the Noise XX pattern, and published analyses of Noise XX do not transfer
+ * to it. The theory name below is kept unchanged.
  *
- * Security properties verified:
- *   1. Session key secrecy (Standard: X25519 only)
- *   2. Session key secrecy (Hardened: X25519 + RLWE)
- *   3. Session key secrecy (PostQuantum: RLWE only)
- *   4. Perfect forward secrecy (key evolution one-way)
- *   5. Key compromise impersonation resistance
- *   6. Unknown key share resistance
+ * Models the 3-message hybrid handshake in
+ * `src/spine-session/src/handshake.rs`, with the abstractions and the
+ * differences from the Rust code listed in formal/tamarin/README.md:
+ *   - Ephemeral classical X25519 Diffie-Hellman (RFC 7748)
+ *   - Ephemeral post-quantum ML-KEM-768 KEM (FIPS 203)
+ *   - Long-term Ed25519 identity authentication (strict verification,
+ *     identities encrypted under the hybrid ephemeral secret with AES-256-GCM)
+ *   - Optional outer transport channel binding prologue (RFC 5705 TLS 1.3
+ *     exporter for QUIC / TLS deployments)
+ *   - Message 3 initiator key confirmation tag (the responder's confirmation
+ *     to the initiator is implicit)
+ *   - Deterministic one-way HKDF ratcheting of the initiator-to-responder key
+ *     per epoch (the epoch is a public variable)
  *
- * Adversary model:
- *   - Dolev-Yao network adversary (full control of network)
- *   - Optional: long-term key compromise (for PFS verification)
- *   - Optional: quantum adversary (breaks DH but not RLWE)
+ * Modeling note: in the symbolic Dolev-Yao abstraction, AEAD ciphertexts
+ * (`enc_r`, `enc_i`) are modeled via authenticated `senc` pattern matching,
+ * and transcript hashes `h3`/`h4` commit to the decrypted authenticated
+ * message fields `(id_r, sig_r)` and `(id_i, sig_i)` rather than re-embedding
+ * the `senc(..., k2)` / `senc(..., k3)` terms inside `h(...)`. Because `k2`
+ * and `k3` are already committed via `ck1`/`ck2` in HKDF key confirmation and
+ * final split, this avoids exponential Maude AC-variant duplication.
+ * Difference from the code (2026-12-18): `handshake.rs` hashes the AEAD
+ * ciphertexts (`MixHash(enc_r)`, `MixHash(enc_i)`), the model hashes the
+ * plaintext fields, and the model's `h4` omits the confirmation tag. The
+ * model does not prove identity hiding. See formal/tamarin/README.md.
  *
- * References:
- *   - Signal X3DH Specification (Marlinspike & Perrin, 2016)
- *   - SPINE THREAT_MODEL.md (4 adversary tiers)
- *   - SPINE Architecture: Security Levels
+ * Lemmas machine-checked by Tamarin Prover (all 8 verify for this model; each
+ * reveal exclusion below is part of the lemma; the model has no rule that
+ * reveals a session key or a ratcheted key):
+ *   1. `executable` — an honest 3-message run completes with matching
+ *      transcript hash and directional keys, with no reveal event
+ *   2. `initiator_agreement_on_responder` — if the initiator commits to a
+ *      responder with channel and Msg 2 transcript hash, a responder run with
+ *      that channel and hash started earlier. Non-injective, over the hash
+ *      and channel only (not the keys). Excludes: responder signing key
+ *      revealed before the commit. DH and KEM reveals are allowed.
+ *   3. `responder_injective_agreement` — if the responder commits to an
+ *      initiator with channel, final hash and directional keys, an initiator
+ *      run with that tuple started earlier and no second commit has it.
+ *      Excludes: either signing key revealed before the commit. DH and KEM
+ *      reveals are allowed.
+ *   4. `session_key_pfs` — session keys stay secret when both signing keys
+ *      are compromised only after the key is established. Excludes: signing
+ *      key reveal before establishment, and all DH and KEM reveals.
+ *   5. `hybrid_classical_compromise_secrecy` — session keys stay secret when
+ *      the X25519 ephemerals are revealed. Excludes: signing key reveal before
+ *      establishment, and all KEM reveals.
+ *   6. `hybrid_pq_compromise_secrecy` — session keys stay secret when the
+ *      ML-KEM secret is revealed. Excludes: signing key reveal before
+ *      establishment, and all DH reveals.
+ *   7. `ratchet_origin` — helper: every ratcheted key has an earlier active
+ *      key of the same pair.
+ *   8. `ratchet_key_secrecy` — if the adversary knows an active key (initial
+ *      or ratcheted) of a pair, it knows some initial session key of that
+ *      pair. No reveal exclusions. This does NOT state that compromise of a
+ *      later epoch leaves earlier epochs secret.
+ *
+ * Not proven: identity hiding, exporter secrecy (no exporter in the model),
+ * key independence (no session-key reveal rule), ratchet forward secrecy, and
+ * the composition with QUIC/TLS (the channel context is a public name here).
  *
  * Usage:
- *   tamarin-prover --prove SpineKeyExchange.spthy
- *
- * Author: SPINE Project (formal verification)
- * Date: 2026-02-16
+ *   tamarin-prover --prove formal/tamarin/SpineKeyExchange.spthy
  */
 
-theory SpineKeyExchange
+theory SpineNoiseXXHybridV2
 begin
 
-builtins: diffie-hellman, hashing, symmetric-encryption
+builtins: diffie-hellman, hashing, symmetric-encryption, signing
 
 /* ========================================================================
- * FUNCTION SYMBOLS
+ * FUNCTION SYMBOLS & SUBTERM-CONVERGENT EQUATIONS
  * ======================================================================== */
 
 functions:
-    /* RLWE Key Encapsulation Mechanism */
-    rlwe_keygen/1,          /* secret → public key (lattice-based) */
-    rlwe_encaps/2,          /* (public_key, randomness) → ciphertext */
-    rlwe_decaps/2,          /* (secret_key, ciphertext) → shared_secret */
-    rlwe_ss/2,              /* (public_key, randomness) → shared_secret */
+    /* ML-KEM-768 (FIPS 203): IND-CCA2 KEM modeled with a subterm-convergent
+     * decapsulation equation (standard PQ-Noise / PQXDH Tamarin formulation). */
+    kem_pk/1,               /* dk -> ek */
+    kem_encaps/2,           /* (ek, ss) -> ciphertext */
+    kem_decaps/2,           /* (dk, ciphertext) -> ss */
 
-    /* Key Derivation */
-    kdf/1,                  /* Key derivation function (HKDF-SHA256) */
-    kdf3/3,                 /* KDF with three DH inputs (X3DH) */
-
-    /* Key Evolution (hash chain ratchet) */
-    evolve_key/2,           /* (current_key, counter) → next_key */
-
-    /* Signing for identity binding */
-    sign/2,                 /* (signing_key, message) → signature */
-    verify/3,               /* (verification_key, message, signature) → bool */
-    pk_sign/1,              /* signing_key → verification_key */
-    true/0                  /* verification success constant */
+    /* HKDF-SHA256 & Noise SymmetricState */
+    hkdf_ck/2,              /* (ck, ikm) -> next_ck */
+    hkdf_key/2,             /* (ck, ikm) -> aead_key */
+    hkdf_split_i2r/2,       /* (h, ck) -> tx_i2r */
+    hkdf_split_r2i/2,       /* (h, ck) -> tx_r2i */
+    hkdf_confirm/2,         /* (ck, h) -> confirm_tag */
+    ratchet/2               /* (key, epoch) -> next_key */
 
 equations:
-    /* RLWE: decapsulation recovers the shared secret */
-    rlwe_decaps(sk, rlwe_encaps(rlwe_keygen(sk), r)) = rlwe_ss(rlwe_keygen(sk), r),
-
-    /* Signature verification */
-    verify(pk_sign(sk), m, sign(sk, m)) = true()
+    kem_decaps(dk, kem_encaps(kem_pk(dk), ss)) = ss
 
 /* ========================================================================
- * KEY INFRASTRUCTURE
+ * LONG-TERM IDENTITY KEYS (Ed25519) & HYBRID COMPROMISE ORACLES
  * ======================================================================== */
 
-/*
- * Identity Key Registration: each party registers a long-term identity key
- * and publishes the public component.
- *
- * Maps to SPINE: Identity keys for node authentication.
- */
-rule Register_Identity:
-    [ Fr(~ik) ]
+rule Register_Ed25519_Identity:
+    [ Fr(~sk) ]
     -->
-    [ !IdentityKey($A, ~ik),
-      !IdentityPub($A, 'g'^~ik),
-      Out('g'^~ik) ]
+    [ !Ltk($A, ~sk),
+      !Pk($A, pk(~sk)),
+      Out(pk(~sk)) ]
 
-/*
- * Signed Pre-Key Publication: periodic medium-term key with identity signature.
- *
- * Maps to SPINE: SPK rotated per session window.
- * The signature binds the pre-key to the identity.
- */
-rule Publish_SignedPreKey:
-    [ !IdentityKey($A, ~ik), Fr(~spk) ]
-    -->
-    [ !SignedPreKey($A, ~spk),
-      !SignedPreKeyPub($A, 'g'^~spk, sign(~ik, 'g'^~spk)),
-      Out(<'g'^~spk, sign(~ik, 'g'^~spk)>) ]
+/* Long-term Ed25519 signing key compromise (for PFS analysis) */
+rule Reveal_Ltk:
+    [ !Ltk($A, ~sk) ]
+    --[ RevealLtk($A) ]->
+    [ Out(~sk) ]
 
-/*
- * RLWE Key Publication: lattice-based public key for post-quantum security.
- *
- * Maps to SPINE: QuantumKeyEvolution::export_public_key()
- */
-rule Publish_RLWE_Key:
-    [ Fr(~rlwe_sk) ]
-    -->
-    [ !RlweKey($A, ~rlwe_sk),
-      !RlwePub($A, rlwe_keygen(~rlwe_sk)),
-      Out(rlwe_keygen(~rlwe_sk)) ]
+/* Classical X25519 break oracle (e.g., CRQC breaking ECDLP) */
+rule Reveal_X25519_Ephemeral:
+    [ !EphemeralDH($A, ~e) ]
+    --[ RevealDH() ]->
+    [ Out(~e) ]
+
+/* Post-quantum ML-KEM-768 break oracle (e.g., cryptanalytic break of ML-KEM) */
+rule Reveal_KEM_Secret:
+    [ !EphemeralKEM($A, ~s) ]
+    --[ RevealKEM() ]->
+    [ Out(~s) ]
 
 /* ========================================================================
- * SECURITY LEVEL: STANDARD (X25519 only)
- *
- * X3DH key exchange:
- *   S = KDF(DH(IK_A, SPK_B) || DH(EK_A, IK_B) || DH(EK_A, SPK_B))
- *
- * Maps to SPINE SecurityLevel::Standard
+ * 3-MESSAGE SIGNED HYBRID HANDSHAKE (spine-mesh-noise-v2\0), SIGMA-I style,
+ * not the Noise XX pattern
  * ======================================================================== */
 
-rule X3DH_Initiator_Standard:
+/* Message 1: Initiator -> Responder: [label, E_i, ek] */
+rule Init_Send_Msg1:
     let
-        dh1 = SPK_B^~ik_a             /* DH(IK_A, SPK_B) */
-        dh2 = pk_ik_b^~ek_a           /* DH(EK_A, IK_B)  */
-        dh3 = SPK_B^~ek_a             /* DH(EK_A, SPK_B) */
-        session_key = kdf3(dh1, dh2, dh3)
+        h0   = h(<'spine-mesh-noise-v2', $chan>)
+        ck0  = h0
+        E_i  = 'g'^~e_i
+        ek   = kem_pk(~dk)
+        msg1 = <'spine-mesh-noise-v2', E_i, ek>
+        h1   = h(<h0, E_i, ek>)
     in
-    [ !IdentityKey($A, ~ik_a),
-      !IdentityPub($B, pk_ik_b),
-      !SignedPreKeyPub($B, SPK_B, spk_sig),
-      Fr(~ek_a) ]
-    --[ Eq(verify('g'^~ik_a, SPK_B, spk_sig), verify(pk_sign(~ik_a), SPK_B, spk_sig)),
-        /* NOTE: We verify against B's identity in practice, simplified here */
-        InitiatorStandard($A, $B, session_key),
-        SessionKey($A, $B, session_key),
-        Secret(session_key) ]->
-    [ Out('g'^~ek_a),
-      !SessionEstablished($A, $B, session_key, 'standard') ]
+    [ !Ltk($I, ~sk_i),
+      Fr(~e_i),
+      Fr(~dk) ]
+    --[ InitStart($I, $chan, E_i, ek) ]->
+    [ InitState1($I, ~sk_i, $chan, ~e_i, ~dk, ck0, h1),
+      !EphemeralDH($I, ~e_i),
+      !EphemeralKEM($I, ~dk),
+      Out(msg1) ]
 
-rule X3DH_Responder_Standard:
+/* Message 2: Responder receives Msg 1, mixes X25519 + ML-KEM-768,
+ * signs transcript with strict Ed25519, encrypts (id_r || sig_r) under k2. */
+rule Resp_Recv_Msg1_Send_Msg2:
     let
-        dh1 = pk_ik_a^~spk_b          /* DH(IK_A, SPK_B) */
-        dh2 = EK_A^~ik_b              /* DH(EK_A, IK_B)  */
-        dh3 = EK_A^~spk_b             /* DH(EK_A, SPK_B) */
-        session_key = kdf3(dh1, dh2, dh3)
+        h0    = h(<'spine-mesh-noise-v2', $chan>)
+        ck0   = h0
+        h1    = h(<h0, E_i, ek>)
+        E_r   = 'g'^~e_r
+        x_ss  = E_i^~e_r
+        ct    = kem_encaps(ek, ~pq_ss)
+        h2    = h(<h1, E_r, ct>)
+        ck1   = hkdf_ck(ck0, <'mixkey-v2', x_ss, ~pq_ss>)
+        k2    = hkdf_key(ck0, <'mixkey-v2', x_ss, ~pq_ss>)
+        id_r  = pk(~sk_r)
+        sig_r = sign(<'resp-sig-v2', h2, id_r>, ~sk_r)
+        enc_r = senc(<id_r, sig_r>, k2)
+        h3    = h(<h2, id_r, sig_r>)
+        ck2   = hkdf_ck(ck1, 'msg3-v2')
+        k3    = hkdf_key(ck1, 'msg3-v2')
+        exp_c = hkdf_confirm(ck2, h3)
+        msg2  = <'spine-mesh-noise-v2', E_r, ct, enc_r>
     in
-    [ !IdentityKey($B, ~ik_b),
-      !IdentityPub($A, pk_ik_a),
-      !SignedPreKey($B, ~spk_b),
-      In(EK_A) ]
-    --[ ResponderStandard($A, $B, session_key),
-        SessionKey($A, $B, session_key),
-        Secret(session_key) ]->
-    [ !SessionEstablished($B, $A, session_key, 'standard') ]
+    [ !Ltk($R, ~sk_r),
+      Fr(~e_r),
+      Fr(~pq_ss),
+      In(<'spine-mesh-noise-v2', E_i, ek>) ]
+    --[ RespSentMsg2($R, $chan, E_r, ct),
+        RespRunning($R, $chan, h3) ]->
+    [ RespState2($R, ~sk_r, $chan, ck2, h3, k3, exp_c),
+      !EphemeralDH($R, ~e_r),
+      !EphemeralKEM($R, ~pq_ss),
+      Out(msg2) ]
+
+/* Message 3: Initiator authenticates AES-256-GCM enc_r, verifies responder
+ * identity + strict Ed25519 signature, computes confirm_i, signs transcript,
+ * encrypts (id_i || sig_i || confirm_i) under k3, and splits traffic keys. */
+rule Init_Recv_Msg2_Send_Msg3:
+    let
+        x_ss    = E_r^~e_i
+        pq_ss   = kem_decaps(~dk, ct)
+        h2      = h(<h1, E_r, ct>)
+        ck1     = hkdf_ck(ck0, <'mixkey-v2', x_ss, pq_ss>)
+        k2      = hkdf_key(ck0, <'mixkey-v2', x_ss, pq_ss>)
+        enc_r   = senc(<id_r, sig_r>, k2)
+        h3      = h(<h2, id_r, sig_r>)
+        ck2     = hkdf_ck(ck1, 'msg3-v2')
+        k3      = hkdf_key(ck1, 'msg3-v2')
+        confirm = hkdf_confirm(ck2, h3)
+        id_i    = pk(~sk_i)
+        sig_i   = sign(<'init-sig-v2', h3, id_i>, ~sk_i)
+        enc_i   = senc(<id_i, sig_i, confirm>, k3)
+        h4      = h(<h3, id_i, sig_i>)
+        key_i2r = hkdf_split_i2r(h4, ck2)
+        key_r2i = hkdf_split_r2i(h4, ck2)
+        msg3    = <'spine-mesh-noise-v2', enc_i>
+    in
+    [ InitState1($I, ~sk_i, $chan, ~e_i, ~dk, ck0, h1),
+      !Pk($R, id_r),
+      In(<'spine-mesh-noise-v2', E_r, ct, enc_r>) ]
+    --[ Eq(verify(sig_r, <'resp-sig-v2', h2, id_r>, id_r), true),
+        Running($I, $R, <'init', $chan, h4, key_i2r, key_r2i>),
+        CommitResp($I, $R, $chan, h3),
+        SessionSecret($I, $R, key_i2r),
+        SessionSecret($I, $R, key_r2i),
+        KeyActive($I, $R, key_i2r),
+        InitEstablished($I, $R, $chan, h4, key_i2r, key_r2i) ]->
+    [ Out(msg3),
+      SessionKey($I, $R, key_i2r) ]
+
+/* Responder authenticates AES-256-GCM enc_i, checks confirm_i and sig_i,
+ * and splits directional traffic keys. */
+rule Resp_Recv_Msg3_Finish:
+    let
+        enc_i   = senc(<id_i, sig_i, exp_c>, k3)
+        h4      = h(<h3, id_i, sig_i>)
+        key_i2r = hkdf_split_i2r(h4, ck2)
+        key_r2i = hkdf_split_r2i(h4, ck2)
+    in
+    [ RespState2($R, ~sk_r, $chan, ck2, h3, k3, exp_c),
+      !Pk($I, id_i),
+      In(<'spine-mesh-noise-v2', enc_i>) ]
+    --[ Eq(verify(sig_i, <'init-sig-v2', h3, id_i>, id_i), true),
+        Commit($R, $I, <'init', $chan, h4, key_i2r, key_r2i>),
+        SessionSecret($R, $I, key_i2r),
+        SessionSecret($R, $I, key_r2i),
+        KeyActive($R, $I, key_i2r),
+        RespEstablished($R, $I, $chan, h4, key_i2r, key_r2i) ]->
+    [ SessionKey($R, $I, key_i2r) ]
+
+/* One-way HKDF key ratcheting. Only the initiator-to-responder key is
+ * ratcheted, and the epoch is a public name, not a frame counter. */
+rule Ratchet_Traffic_Key:
+    let
+        next_k = ratchet(k, $epoch)
+    in
+    [ SessionKey($A, $B, k) ]
+    --[ Ratcheted($A, $B, k, next_k),
+        KeyActive($A, $B, next_k) ]->
+    [ SessionKey($A, $B, next_k) ]
 
 /* ========================================================================
- * SECURITY LEVEL: HARDENED (X25519 + RLWE)
- *
- * Combines classical DH with RLWE KEM:
- *   S = KDF(DH(IK_A, SPK_B) || DH(EK_A, IK_B) || DH(EK_A, SPK_B) || RLWE_SS)
- *
- * Maps to SPINE SecurityLevel::Hardened
- * ======================================================================== */
-
-rule X3DH_Initiator_Hardened:
-    let
-        dh1 = SPK_B^~ik_a
-        dh2 = pk_ik_b^~ek_a
-        dh3 = SPK_B^~ek_a
-        ct  = rlwe_encaps(rlwe_pk_b, ~rlwe_rand)
-        rlwe_shared = rlwe_ss(rlwe_pk_b, ~rlwe_rand)
-        session_key = kdf(<kdf3(dh1, dh2, dh3), rlwe_shared>)
-    in
-    [ !IdentityKey($A, ~ik_a),
-      !IdentityPub($B, pk_ik_b),
-      !SignedPreKeyPub($B, SPK_B, spk_sig),
-      !RlwePub($B, rlwe_pk_b),
-      Fr(~ek_a), Fr(~rlwe_rand) ]
-    --[ InitiatorHardened($A, $B, session_key),
-        SessionKey($A, $B, session_key),
-        Secret(session_key) ]->
-    [ Out(<'g'^~ek_a, ct>),
-      !SessionEstablished($A, $B, session_key, 'hardened') ]
-
-rule X3DH_Responder_Hardened:
-    let
-        dh1 = pk_ik_a^~spk_b
-        dh2 = EK_A^~ik_b
-        dh3 = EK_A^~spk_b
-        rlwe_shared = rlwe_decaps(~rlwe_sk_b, ct)
-        session_key = kdf(<kdf3(dh1, dh2, dh3), rlwe_shared>)
-    in
-    [ !IdentityKey($B, ~ik_b),
-      !IdentityPub($A, pk_ik_a),
-      !SignedPreKey($B, ~spk_b),
-      !RlweKey($B, ~rlwe_sk_b),
-      In(<EK_A, ct>) ]
-    --[ ResponderHardened($A, $B, session_key),
-        SessionKey($A, $B, session_key),
-        Secret(session_key) ]->
-    [ !SessionEstablished($B, $A, session_key, 'hardened') ]
-
-/* ========================================================================
- * SECURITY LEVEL: POST-QUANTUM (RLWE only)
- *
- * Pure lattice-based key exchange without classical DH:
- *   S = KDF(RLWE_SS)
- *
- * Maps to SPINE SecurityLevel::PostQuantum
- * ======================================================================== */
-
-rule RLWE_Initiator_PostQuantum:
-    let
-        ct = rlwe_encaps(rlwe_pk_b, ~rlwe_rand)
-        rlwe_shared = rlwe_ss(rlwe_pk_b, ~rlwe_rand)
-        session_key = kdf(rlwe_shared)
-    in
-    [ !RlwePub($B, rlwe_pk_b),
-      Fr(~rlwe_rand) ]
-    --[ InitiatorPQ($A, $B, session_key),
-        SessionKey($A, $B, session_key),
-        Secret(session_key) ]->
-    [ Out(ct),
-      !SessionEstablished($A, $B, session_key, 'postquantum') ]
-
-rule RLWE_Responder_PostQuantum:
-    let
-        rlwe_shared = rlwe_decaps(~rlwe_sk_b, ct)
-        session_key = kdf(rlwe_shared)
-    in
-    [ !RlweKey($B, ~rlwe_sk_b),
-      In(ct) ]
-    --[ ResponderPQ($A, $B, session_key),
-        SessionKey($A, $B, session_key),
-        Secret(session_key) ]->
-    [ !SessionEstablished($B, $A, session_key, 'postquantum') ]
-
-/* ========================================================================
- * KEY EVOLUTION (Forward-Secure Ratchet)
- *
- * Models QuantumKeyEvolution::evolve():
- *   new_key = SHA256(public_key_bytes || counter)
- *   new_rng = seed_from(new_key[0..8])
- *   new_keypair = generate_keypair(params, new_rng)
- *   mixed_pk = new_pk + old_pk * (counter mod q/2)
- *
- * The evolve_key function is modeled as a one-way function.
- * ======================================================================== */
-
-rule Key_Evolution:
-    let
-        next_key = evolve_key(session_key, counter)
-    in
-    [ !SessionEstablished($A, $B, session_key, level),
-      !Counter($A, $B, counter) ]
-    --[ Evolved($A, $B, session_key, next_key),
-        Secret(next_key),
-        ForwardSecure($A, $B, counter) ]->
-    [ !SessionEstablished($A, $B, next_key, level),
-      !Counter($A, $B, counter + '1') ]
-
-rule Init_Counter:
-    [ !SessionEstablished($A, $B, sk, level) ]
-    --[ ]->
-    [ !Counter($A, $B, '0') ]
-
-/* ========================================================================
- * KEY COMPROMISE (for PFS analysis)
- * ======================================================================== */
-
-rule Compromise_Identity:
-    [ !IdentityKey($A, ik) ]
-    --[ CompromisedIdentity($A) ]->
-    [ Out(ik) ]
-
-rule Compromise_RLWE:
-    [ !RlweKey($A, rsk) ]
-    --[ CompromisedRLWE($A) ]->
-    [ Out(rsk) ]
-
-rule Compromise_Session:
-    [ !SessionEstablished($A, $B, sk, level) ]
-    --[ CompromisedSession($A, $B, sk) ]->
-    [ Out(sk) ]
-
-/* ========================================================================
- * RESTRICTION (helper for equation checks)
+ * RESTRICTIONS & SECURITY LEMMAS
  * ======================================================================== */
 
 restriction Equality:
     "All x y #i. Eq(x, y) @ #i ==> x = y"
 
-/* ========================================================================
- * SECURITY LEMMAS
- * ======================================================================== */
+/* 1. Executability sanity check (honest run completes with matching keys) */
+lemma executable:
+    exists-trace
+    "Ex I R chan h k1 k2 #i #j.
+        InitEstablished(I, R, chan, h, k1, k2) @ #i
+      & RespEstablished(R, I, chan, h, k1, k2) @ #j
+      & not (Ex #r. RevealLtk(I) @ #r)
+      & not (Ex #r. RevealLtk(R) @ #r)
+      & not (Ex #r. RevealDH() @ #r)
+      & not (Ex #r. RevealKEM() @ #r)"
 
-/*
- * Lemma 1: Session Key Secrecy (Standard)
- *
- * If Alice and Bob establish a Standard session key, and neither party's
- * identity key is compromised, then the adversary cannot learn the key.
- */
-lemma session_key_secrecy_standard:
-    "All A B sk #i.
-        (InitiatorStandard(A, B, sk) @ #i
-         & not(Ex #c. CompromisedIdentity(A) @ #c)
-         & not(Ex #c. CompromisedIdentity(B) @ #c))
-        ==> not(Ex #j. K(sk) @ #j)"
+/* 2. Initiator authentication of Responder with exact channel binding */
+lemma initiator_agreement_on_responder [reuse]:
+    "All I R chan h3 #i.
+        CommitResp(I, R, chan, h3) @ #i
+      & not (Ex #r. RevealLtk(R) @ #r & #r < #i)
+      ==> (Ex #j. RespRunning(R, chan, h3) @ #j & #j < #i)"
 
-/*
- * Lemma 2: Session Key Secrecy (Hardened)
- *
- * Hardened mode: adversary must compromise BOTH classical AND quantum keys.
- * Compromising only one is insufficient (hybrid security).
- */
-lemma session_key_secrecy_hardened:
-    "All A B sk #i.
-        (InitiatorHardened(A, B, sk) @ #i
-         & not(Ex #c. CompromisedIdentity(A) @ #c)
-         & not(Ex #c. CompromisedIdentity(B) @ #c)
-         & not(Ex #c. CompromisedRLWE(B) @ #c))
-        ==> not(Ex #j. K(sk) @ #j)"
+/* 3. Responder injective agreement on Initiator with exact channel binding,
+ * full transcript, and directional keys (prevents Msg 1/3 replay & splicing). */
+lemma responder_injective_agreement [reuse]:
+    "All R I chan h k1 k2 #i.
+        Commit(R, I, <'init', chan, h, k1, k2>) @ #i
+      & not (Ex #r. RevealLtk(I) @ #r & #r < #i)
+      & not (Ex #r. RevealLtk(R) @ #r & #r < #i)
+      ==> (Ex #j. Running(I, R, <'init', chan, h, k1, k2>) @ #j & #j < #i)
+        & not (Ex #i2. Commit(R, I, <'init', chan, h, k1, k2>) @ #i2 & not (#i2 = #i))"
 
-/*
- * Lemma 3: Session Key Secrecy (PostQuantum)
- *
- * PostQuantum mode: secure even if DH is broken (quantum adversary).
- * Only RLWE secret key compromise breaks this.
- */
-lemma session_key_secrecy_postquantum:
-    "All A B sk #i.
-        (InitiatorPQ(A, B, sk) @ #i
-         & not(Ex #c. CompromisedRLWE(B) @ #c))
-        ==> not(Ex #j. K(sk) @ #j)"
+/* 4. Perfect Forward Secrecy: session keys remain secret even if both long-term
+ * Ed25519 signing keys are compromised AFTER the handshake completes. */
+lemma session_key_pfs:
+    "All A B k #i.
+        SessionSecret(A, B, k) @ #i
+      & not (Ex #r. RevealLtk(A) @ #r & #r < #i)
+      & not (Ex #r. RevealLtk(B) @ #r & #r < #i)
+      & not (Ex #r. RevealDH() @ #r)
+      & not (Ex #r. RevealKEM() @ #r)
+      ==> not (Ex #j. K(k) @ #j)"
 
-/*
- * Lemma 4: Perfect Forward Secrecy
- *
- * Compromising a session key does not reveal previous session keys
- * (key evolution is one-way).
- */
-lemma perfect_forward_secrecy:
-    "All A B sk1 sk2 #i #j.
-        (Evolved(A, B, sk1, sk2) @ #i
-         & CompromisedSession(A, B, sk2) @ #j)
-        ==> not(Ex #k. K(sk1) @ #k)"
+/* 5. Hybrid security under classical X25519 compromise (ML-KEM-768 holds) */
+lemma hybrid_classical_compromise_secrecy:
+    "All A B k #i.
+        SessionSecret(A, B, k) @ #i
+      & not (Ex #r. RevealLtk(A) @ #r & #r < #i)
+      & not (Ex #r. RevealLtk(B) @ #r & #r < #i)
+      & not (Ex #r. RevealKEM() @ #r)
+      ==> not (Ex #j. K(k) @ #j)"
 
-/*
- * Lemma 5: Key Compromise Impersonation Resistance
- *
- * If Alice's identity key is compromised, the adversary cannot
- * impersonate Bob to Alice (for Hardened/PostQuantum modes).
- */
-lemma kci_resistance_hardened:
-    "All A B sk #i.
-        (ResponderHardened(A, B, sk) @ #i
-         & not(Ex #c. CompromisedRLWE(B) @ #c))
-        ==> (Ex #j. InitiatorHardened(A, B, sk) @ #j)
-            | not(Ex #k. K(sk) @ #k)"
+/* 6. Hybrid security under post-quantum ML-KEM-768 compromise (X25519 holds).
+ * Prioritise solving protocol state and DH shared secrets before exploring
+ * the KEM reveal oracle so Tamarin closes the proof immediately. */
+tactic: prefer_dh
+presort: S
+prio:
+    regex "!KU\( ~e_i \)|!KU\( ~e_r \)"
+prio:
+    regex "InitState1|RespState2|!Pk|!Ltk|Commit|Running"
+prio:
+    regex "!KU\(.*'g'\^"
+deprio:
+    regex "Reveal_KEM_Secret|!EphemeralKEM|!KU\( ~sk_"
 
-/*
- * Lemma 6: Agreement
- *
- * If both parties complete the protocol, they agree on the session key.
- */
-lemma key_agreement_standard:
-    "All A B sk #i.
-        ResponderStandard(A, B, sk) @ #i
-        ==> (Ex #j. InitiatorStandard(A, B, sk) @ #j)
-            | (Ex #c. CompromisedIdentity(A) @ #c)
-            | (Ex #c. CompromisedIdentity(B) @ #c)"
+lemma hybrid_pq_compromise_secrecy [heuristic={prefer_dh}]:
+    "All A B k #i.
+        SessionSecret(A, B, k) @ #i
+      & not (Ex #r. RevealLtk(A) @ #r & #r < #i)
+      & not (Ex #r. RevealLtk(B) @ #r & #r < #i)
+      & not (Ex #r. RevealDH() @ #r)
+      ==> not (Ex #j. K(k) @ #j)"
 
-lemma key_agreement_hardened:
-    "All A B sk #i.
-        ResponderHardened(A, B, sk) @ #i
-        ==> (Ex #j. InitiatorHardened(A, B, sk) @ #j)
-            | (Ex #c. CompromisedIdentity(A) @ #c)
-            | (Ex #c. CompromisedIdentity(B) @ #c)
-            | (Ex #c. CompromisedRLWE(B) @ #c)"
+/* Helper linking every ratcheted key back to an earlier KeyActive event */
+lemma ratchet_origin [reuse, use_induction]:
+    "All A B k next_k #i.
+        Ratcheted(A, B, k, next_k) @ #i
+      ==> (Ex #j. KeyActive(A, B, k) @ #j & #j < #i)"
 
-/*
- * Lemma 7: Sanity Check (executability)
- *
- * Verify the protocol can actually execute (rules are reachable).
- */
-lemma sanity_standard [exists-trace]:
-    "Ex A B sk #i #j.
-        InitiatorStandard(A, B, sk) @ #i
-        & ResponderStandard(A, B, sk) @ #j"
+/* 7. Ratcheted-key secrecy relative to the initial session key (proved by
+ * induction over epoch 0 and Ratchet_Traffic_Key). As stated, the lemma says:
+ * if the adversary knows an active key of a pair, it knows an initial session
+ * key of that pair. It carries no reveal conditions and does not express that
+ * compromise of a later epoch leaves earlier epochs secret; no rule reveals a
+ * ratcheted key. Reading it together with session_key_pfs and the two hybrid
+ * lemmas as protection for later epochs is informal. */
+tactic: crack_ratchet
+presort: S
+prio:
+    regex "!KU\( ratchet\("
+deprio:
+    regex "SessionKey\(|KeyActive\("
 
-lemma sanity_hardened [exists-trace]:
-    "Ex A B sk #i #j.
-        InitiatorHardened(A, B, sk) @ #i
-        & ResponderHardened(A, B, sk) @ #j"
-
-lemma sanity_postquantum [exists-trace]:
-    "Ex A B sk #i #j.
-        InitiatorPQ(A, B, sk) @ #i
-        & ResponderPQ(A, B, sk) @ #j"
+lemma ratchet_key_secrecy [use_induction, heuristic={crack_ratchet}]:
+    "All A B k #i #j.
+        KeyActive(A, B, k) @ #i
+      & KU(k) @ #j
+      ==> (Ex k0 #s #m. SessionSecret(A, B, k0) @ #s & KU(k0) @ #m)"
 
 end

@@ -16,6 +16,16 @@ use crate::{ChunkMeta, StreamError, StreamMessage, StreamPayload, StreamResult};
 // CHUNK CONFIGURATION
 // =============================================================================
 
+/// Largest zstd window (log2 bytes) the receiver accepts: 2^23 = 8 MiB.
+/// The sender's level-3 encoder stays well inside this.
+const ZSTD_WINDOW_LOG_MAX: u32 = 23;
+
+/// Slack allowed above `max_chunk_size` when decompressing one chunk.
+const DECOMPRESS_SLACK: usize = 4096;
+
+/// Most bytes reserved up front when reassembling a transfer.
+const MAX_PREALLOC_BYTES: u64 = 1024 * 1024;
+
 /// Configuration for chunked transfers
 #[derive(Clone, Debug)]
 pub struct ChunkConfig {
@@ -25,6 +35,10 @@ pub struct ChunkConfig {
     pub transfer_timeout: Duration,
     /// Maximum concurrent transfers
     pub max_concurrent_transfers: usize,
+    /// Maximum declared size of one transfer in bytes
+    pub max_transfer_size: u64,
+    /// Maximum number of chunks one transfer may declare
+    pub max_chunks_per_transfer: u32,
     /// Enable compression for chunks
     pub compress_chunks: bool,
     /// Compression threshold (only compress if larger)
@@ -36,7 +50,9 @@ impl Default for ChunkConfig {
         Self {
             max_chunk_size: 64 * 1024, // 64KB
             transfer_timeout: Duration::from_secs(30),
-            max_concurrent_transfers: 100,
+            max_concurrent_transfers: 64,
+            max_transfer_size: 64 * 1024 * 1024, // 64 MiB
+            max_chunks_per_transfer: 65_536,
             compress_chunks: true,
             compression_threshold: 1024, // 1KB
         }
@@ -259,14 +275,44 @@ impl ChunkedReceiver {
             }
         }
 
+        // Refuse metadata outside the configured limits before doing any work.
+        if meta.total_chunks == 0 || meta.total_chunks > self.config.max_chunks_per_transfer {
+            return Err(StreamError::ChunkAssemblyError(format!(
+                "total_chunks {} outside 1..={}",
+                meta.total_chunks, self.config.max_chunks_per_transfer
+            )));
+        }
+        if meta.total_size > self.config.max_transfer_size {
+            return Err(StreamError::ChunkAssemblyError(format!(
+                "total_size {} exceeds limit {}",
+                meta.total_size, self.config.max_transfer_size
+            )));
+        }
+        if meta.index >= meta.total_chunks {
+            return Err(StreamError::ChunkAssemblyError(format!(
+                "chunk index {} out of range (total_chunks {})",
+                meta.index, meta.total_chunks
+            )));
+        }
+
         // Decompress if needed
         let decompressed = if meta.compressed {
-            decompress_chunk(&data)?
+            let max_output = self.config.max_chunk_size.saturating_add(DECOMPRESS_SLACK);
+            decompress_chunk(&data, max_output)?
         } else {
             data
         };
 
         let mut transfers = self.transfers.write();
+
+        if !transfers.contains_key(&meta.transfer_id)
+            && transfers.len() >= self.config.max_concurrent_transfers
+        {
+            return Err(StreamError::ChunkAssemblyError(format!(
+                "too many concurrent transfers (limit {})",
+                self.config.max_concurrent_transfers
+            )));
+        }
 
         // Create or get transfer state
         let state = transfers.entry(meta.transfer_id).or_insert_with(|| {
@@ -287,14 +333,32 @@ impl ChunkedReceiver {
             return Err(StreamError::TransferTimeout);
         }
 
+        if state.total_chunks != meta.total_chunks || state.total_size != meta.total_size {
+            return Err(StreamError::ChunkAssemblyError(
+                "chunk metadata disagrees with the transfer's first chunk".to_string(),
+            ));
+        }
+
+        // Account for the bytes, replacing any earlier chunk at this index.
+        let prev_len = state.chunks.get(&meta.index).map_or(0, |c| c.len() as u64);
+        let new_received = state.received_size - prev_len + decompressed.len() as u64;
+        if new_received > state.total_size {
+            transfers.remove(&meta.transfer_id);
+            self.stats.failed_transfers.fetch_add(1, Ordering::Relaxed);
+            return Err(StreamError::ChunkAssemblyError(
+                "received bytes exceed the declared transfer size".to_string(),
+            ));
+        }
+
         // Store chunk
-        state.chunks.insert(meta.index, decompressed.clone());
-        state.received_size += decompressed.len() as u64;
+        state.chunks.insert(meta.index, decompressed);
+        state.received_size = new_received;
 
         // Check if complete
         if state.chunks.len() as u32 == state.total_chunks {
             // Reassemble
-            let mut result = BytesMut::with_capacity(state.total_size as usize);
+            let mut result =
+                BytesMut::with_capacity(state.total_size.min(MAX_PREALLOC_BYTES) as usize);
             for i in 0..state.total_chunks {
                 if let Some(chunk) = state.chunks.get(&i) {
                     result.extend_from_slice(chunk);
@@ -536,10 +600,27 @@ fn compress_chunk(data: &[u8]) -> StreamResult<Bytes> {
     Ok(Bytes::from(compressed))
 }
 
-fn decompress_chunk(data: &[u8]) -> StreamResult<Bytes> {
-    let decompressed =
-        zstd::decode_all(data).map_err(|e| StreamError::DecompressionError(e.to_string()))?;
-    Ok(Bytes::from(decompressed))
+/// Decompress one chunk, refusing windows above 2^23 and output above
+/// `max_output` bytes.
+fn decompress_chunk(data: &[u8], max_output: usize) -> StreamResult<Bytes> {
+    use std::io::Read;
+
+    let mut decoder = zstd::stream::read::Decoder::new(data)
+        .map_err(|e| StreamError::DecompressionError(e.to_string()))?;
+    decoder
+        .window_log_max(ZSTD_WINDOW_LOG_MAX)
+        .map_err(|e| StreamError::DecompressionError(e.to_string()))?;
+    let mut output = Vec::new();
+    decoder
+        .take(max_output as u64 + 1)
+        .read_to_end(&mut output)
+        .map_err(|e| StreamError::DecompressionError(e.to_string()))?;
+    if output.len() > max_output {
+        return Err(StreamError::DecompressionError(format!(
+            "decompressed chunk exceeds {max_output} bytes"
+        )));
+    }
+    Ok(Bytes::from(output))
 }
 
 // =============================================================================
@@ -607,7 +688,7 @@ mod tests {
     fn test_compression() {
         let data = b"This is some test data that should compress well. ".repeat(10);
         let compressed = compress_chunk(&data).unwrap();
-        let decompressed = decompress_chunk(&compressed).unwrap();
+        let decompressed = decompress_chunk(&compressed, 4096).unwrap();
 
         assert_eq!(&data[..], &decompressed[..]);
         assert!(compressed.len() < data.len()); // Should be smaller
@@ -630,5 +711,144 @@ mod tests {
 
         let result = receiver.process_chunk(meta, Bytes::from("hello"));
         assert!(matches!(result, Err(StreamError::ChecksumMismatch { .. })));
+    }
+
+    fn meta(id: Uuid, index: u32, total_chunks: u32, total_size: u64) -> ChunkMeta {
+        ChunkMeta {
+            transfer_id: id,
+            index,
+            total_chunks,
+            total_size,
+            is_last: false,
+            checksum: None,
+            compressed: false,
+        }
+    }
+
+    #[test]
+    fn test_decompress_over_cap_refused() {
+        let zeros = vec![0u8; 4 * 1024 * 1024];
+        let compressed = zstd::encode_all(&zeros[..], 3).unwrap();
+        assert!(compressed.len() < 1024 * 1024);
+        assert!(matches!(
+            decompress_chunk(&compressed, 1024 * 1024),
+            Err(StreamError::DecompressionError(_))
+        ));
+        assert_eq!(
+            decompress_chunk(&compressed, 4 * 1024 * 1024)
+                .unwrap()
+                .len(),
+            zeros.len()
+        );
+
+        // Same through the receiver, with the default 64 KiB chunk limit.
+        let receiver = ChunkedReceiver::new(ChunkConfig::default());
+        let mut m = meta(Uuid::new_v4(), 0, 1, zeros.len() as u64);
+        m.compressed = true;
+        let result = receiver.process_chunk(m, Bytes::from(compressed));
+        assert!(matches!(result, Err(StreamError::DecompressionError(_))));
+    }
+
+    #[test]
+    fn test_metadata_over_limits_refused() {
+        let receiver = ChunkedReceiver::new(ChunkConfig::default());
+        let data = Bytes::from("x");
+
+        let too_big = meta(Uuid::new_v4(), 0, 1, 64 * 1024 * 1024 + 1);
+        assert!(matches!(
+            receiver.process_chunk(too_big, data.clone()),
+            Err(StreamError::ChunkAssemblyError(_))
+        ));
+
+        let too_many = meta(Uuid::new_v4(), 0, 65_537, 10);
+        assert!(matches!(
+            receiver.process_chunk(too_many, data.clone()),
+            Err(StreamError::ChunkAssemblyError(_))
+        ));
+
+        let zero = meta(Uuid::new_v4(), 0, 0, 0);
+        assert!(matches!(
+            receiver.process_chunk(zero, data),
+            Err(StreamError::ChunkAssemblyError(_))
+        ));
+    }
+
+    #[test]
+    fn test_out_of_range_index_refused() {
+        let receiver = ChunkedReceiver::new(ChunkConfig::default());
+        let m = meta(Uuid::new_v4(), 2, 2, 10);
+        assert!(matches!(
+            receiver.process_chunk(m, Bytes::from("x")),
+            Err(StreamError::ChunkAssemblyError(_))
+        ));
+    }
+
+    #[test]
+    fn test_concurrent_transfer_limit() {
+        let config = ChunkConfig {
+            max_concurrent_transfers: 2,
+            ..Default::default()
+        };
+        let receiver = ChunkedReceiver::new(config);
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        assert!(receiver
+            .process_chunk(meta(first, 0, 2, 4), Bytes::from("ab"))
+            .unwrap()
+            .is_none());
+        assert!(receiver
+            .process_chunk(meta(second, 0, 2, 4), Bytes::from("ab"))
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            receiver.process_chunk(meta(Uuid::new_v4(), 0, 2, 4), Bytes::from("ab")),
+            Err(StreamError::ChunkAssemblyError(_))
+        ));
+        // An existing transfer can still finish.
+        let done = receiver
+            .process_chunk(meta(first, 1, 2, 4), Bytes::from("cd"))
+            .unwrap();
+        assert_eq!(done.unwrap(), Bytes::from("abcd"));
+    }
+
+    #[test]
+    fn test_bytes_past_declared_total_refused() {
+        let receiver = ChunkedReceiver::new(ChunkConfig::default());
+        let id = Uuid::new_v4();
+        assert!(receiver
+            .process_chunk(meta(id, 0, 2, 4), Bytes::from("abc"))
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            receiver.process_chunk(meta(id, 1, 2, 4), Bytes::from("def")),
+            Err(StreamError::ChunkAssemblyError(_))
+        ));
+        assert!(receiver.transfer_progress(id).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_multi_chunk_compressed_transfer_completes() {
+        let (tx, mut rx) = mpsc::channel(1000);
+        let config = ChunkConfig {
+            max_chunk_size: 4096,
+            compression_threshold: 64,
+            ..Default::default()
+        };
+        let sender = ChunkedSender::new(config.clone(), tx, 1);
+        let receiver = ChunkedReceiver::new(config);
+
+        let data = Bytes::from(b"compressible payload ".repeat(2000));
+        sender.send(data.clone()).await.unwrap();
+
+        let mut result = None;
+        while let Some(msg) = rx.recv().await {
+            if let StreamPayload::Chunk { meta, data } = msg.payload {
+                result = receiver.process_chunk(meta, Bytes::from(data)).unwrap();
+                if result.is_some() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(result.unwrap(), data);
     }
 }

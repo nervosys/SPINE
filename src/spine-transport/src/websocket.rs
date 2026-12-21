@@ -16,20 +16,30 @@
 //! │  └─ TransportBackend impl        │
 //! └──────────────────────────────────┘
 //!     ↕ Frame
-//! TransportBackend / ProtocolHandler
+//! TransportBackend / Connection
 //! ```
 //!
 //! # Usage
 //!
 //! Server-side (accepting WebSocket upgrades):
-//! ```rust,ignore
-//! let bridge = WebSocketBridge::accept(ws_stream).await?;
-//! // bridge implements TransportBackend — use directly with HyperTransport
+//! ```no_run
+//! use spine_transport::{TransportResult, WebSocketServerBridge};
+//!
+//! # async fn serve(tcp_stream: tokio::net::TcpStream) -> TransportResult<()> {
+//! // The bridge implements `TransportBackend`.
+//! let _bridge = WebSocketServerBridge::accept(tcp_stream).await?;
+//! # Ok(())
+//! # }
 //! ```
 //!
 //! Client-side (connecting to a WebSocket server):
-//! ```rust,ignore
-//! let bridge = WebSocketBridge::connect("ws://localhost:8083/ws").await?;
+//! ```no_run
+//! use spine_transport::{TransportResult, WebSocketBridge};
+//!
+//! # async fn dial() -> TransportResult<()> {
+//! let _bridge = WebSocketBridge::connect("ws://localhost:8083/ws").await?;
+//! # Ok(())
+//! # }
 //! ```
 
 use bytes::{Bytes, BytesMut};
@@ -50,9 +60,13 @@ use crate::{FrameFlags, FrameHeader};
 ///
 /// Frames are serialized to binary WebSocket messages using the same
 /// 12-byte header + payload format as the TCP transport.
-pub struct WebSocketBridge {
+///
+/// `S` is the byte stream under the WebSocket. [`WebSocketBridge::connect`]
+/// makes the default; [`WebSocketBridge::over`] takes a stream the caller
+/// connected, for example a TLS stream whose exporter the caller needs.
+pub struct WebSocketBridge<S = tokio_tungstenite::MaybeTlsStream<TcpStream>> {
     /// Underlying WebSocket stream
-    inner: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    inner: tokio_tungstenite::WebSocketStream<S>,
     /// Connection creation time
     created_at: Instant,
     /// Last activity time
@@ -70,9 +84,9 @@ pub struct WebSocketBridge {
 }
 
 /// A server-side WebSocket connection accepted from a raw TCP upgrade.
-pub struct WebSocketServerBridge {
-    /// Underlying WebSocket stream (server-side, no TLS wrapper)
-    inner: tokio_tungstenite::WebSocketStream<TcpStream>,
+pub struct WebSocketServerBridge<S = TcpStream> {
+    /// Underlying WebSocket stream; may be plain TCP or authenticated TLS.
+    inner: tokio_tungstenite::WebSocketStream<S>,
     /// Connection creation time
     created_at: Instant,
     /// Last activity time
@@ -109,7 +123,31 @@ impl WebSocketBridge {
             bytes_received: 0,
         })
     }
+}
 
+impl<S: AsyncRead + AsyncWrite + Unpin> WebSocketBridge<S> {
+    /// Run the WebSocket client upgrade for `url` over `stream`, which the
+    /// caller has already connected (and, for `wss://`, already secured: this
+    /// function does no TLS of its own).
+    pub async fn over(url: &str, stream: S) -> TransportResult<Self> {
+        let (ws_stream, _response) = tokio_tungstenite::client_async(url, stream)
+            .await
+            .map_err(|e| TransportError::Protocol(format!("WebSocket connect failed: {}", e)))?;
+
+        Ok(Self {
+            inner: ws_stream,
+            created_at: Instant::now(),
+            last_activity: Instant::now(),
+            healthy: true,
+            rtt_estimate: Duration::from_millis(50),
+            pending_ping: None,
+            bytes_sent: 0,
+            bytes_received: 0,
+        })
+    }
+}
+
+impl<S> WebSocketBridge<S> {
     /// Get connection age.
     pub fn age(&self) -> Duration {
         self.created_at.elapsed()
@@ -131,7 +169,7 @@ impl WebSocketBridge {
     }
 }
 
-impl TransportBackend for WebSocketBridge {
+impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> TransportBackend for WebSocketBridge<S> {
     async fn send_frame(&mut self, frame: Frame) -> TransportResult<()> {
         use futures::SinkExt;
         use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -231,10 +269,13 @@ impl TransportBackend for WebSocketBridge {
 // SERVER-SIDE BRIDGE
 // =============================================================================
 
-impl WebSocketServerBridge {
+impl<S: AsyncRead + AsyncWrite + Unpin> WebSocketServerBridge<S> {
     /// Accept a WebSocket connection from an already-upgraded TCP stream.
-    pub async fn accept(stream: TcpStream) -> TransportResult<Self> {
-        let ws_stream = tokio_tungstenite::accept_async(stream)
+    pub async fn accept(stream: S) -> TransportResult<Self> {
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(16 * 1024 * 1024))
+            .max_frame_size(Some(16 * 1024 * 1024));
+        let ws_stream = tokio_tungstenite::accept_async_with_config(stream, Some(config))
             .await
             .map_err(|e| TransportError::Protocol(format!("WebSocket accept failed: {}", e)))?;
 
@@ -260,7 +301,9 @@ impl WebSocketServerBridge {
     }
 }
 
-impl TransportBackend for WebSocketServerBridge {
+impl<S: AsyncRead + AsyncWrite + Send + Sync + Unpin> TransportBackend
+    for WebSocketServerBridge<S>
+{
     async fn send_frame(&mut self, frame: Frame) -> TransportResult<()> {
         use futures::SinkExt;
         use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -352,19 +395,19 @@ impl TransportBackend for WebSocketServerBridge {
 // =============================================================================
 
 /// Wraps a `WebSocketServerBridge` as an `AsyncRead + AsyncWrite` stream
-/// for compatibility with `ProtocolHandler<S>`.
+/// for compatibility with `Connection<S>`.
 ///
 /// This adapts the message-oriented WebSocket protocol to the byte-stream
 /// interface expected by the SPINE protocol handler. Binary WebSocket messages
 /// are buffered and presented as a continuous byte stream.
-pub struct WebSocketStream {
-    bridge: WebSocketServerBridge,
+pub struct WebSocketStream<S = TcpStream> {
+    bridge: WebSocketServerBridge<S>,
     /// Read buffer for partially consumed messages
     read_buf: BytesMut,
 }
 
-impl WebSocketStream {
-    pub fn new(bridge: WebSocketServerBridge) -> Self {
+impl<S> WebSocketStream<S> {
+    pub fn new(bridge: WebSocketServerBridge<S>) -> Self {
         Self {
             bridge,
             read_buf: BytesMut::with_capacity(8192),
@@ -372,12 +415,12 @@ impl WebSocketStream {
     }
 
     /// Consume and return the inner bridge.
-    pub fn into_inner(self) -> WebSocketServerBridge {
+    pub fn into_inner(self) -> WebSocketServerBridge<S> {
         self.bridge
     }
 }
 
-impl AsyncRead for WebSocketStream {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocketStream<S> {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -426,7 +469,7 @@ impl AsyncRead for WebSocketStream {
     }
 }
 
-impl AsyncWrite for WebSocketStream {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WebSocketStream<S> {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -487,18 +530,18 @@ impl AsyncWrite for WebSocketStream {
 // =============================================================================
 
 /// Wraps a client-side `WebSocketBridge` as an `AsyncRead + AsyncWrite` stream
-/// for compatibility with `ProtocolHandler<S>`.
+/// for compatibility with `Connection<S>`.
 ///
-/// Same concept as `WebSocketStream` (server-side) but works with the
-/// `MaybeTlsStream` inner type of client connections.
-pub struct WebSocketClientStream {
-    bridge: WebSocketBridge,
+/// Same concept as `WebSocketStream` (server-side), over the byte stream `S`
+/// of a client connection.
+pub struct WebSocketClientStream<S = tokio_tungstenite::MaybeTlsStream<TcpStream>> {
+    bridge: WebSocketBridge<S>,
     /// Read buffer for partially consumed messages
     read_buf: BytesMut,
 }
 
-impl WebSocketClientStream {
-    pub fn new(bridge: WebSocketBridge) -> Self {
+impl<S> WebSocketClientStream<S> {
+    pub fn new(bridge: WebSocketBridge<S>) -> Self {
         Self {
             bridge,
             read_buf: BytesMut::with_capacity(8192),
@@ -506,12 +549,12 @@ impl WebSocketClientStream {
     }
 
     /// Consume and return the inner bridge.
-    pub fn into_inner(self) -> WebSocketBridge {
+    pub fn into_inner(self) -> WebSocketBridge<S> {
         self.bridge
     }
 }
 
-impl AsyncRead for WebSocketClientStream {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WebSocketClientStream<S> {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -559,7 +602,7 @@ impl AsyncRead for WebSocketClientStream {
     }
 }
 
-impl AsyncWrite for WebSocketClientStream {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WebSocketClientStream<S> {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -616,8 +659,8 @@ impl AsyncWrite for WebSocketClientStream {
 }
 
 /// Helper function to convert a client-side `WebSocketBridge` into an
-/// `AsyncRead + AsyncWrite` stream for use with `ProtocolHandler`.
-pub fn client_to_stream(bridge: WebSocketBridge) -> WebSocketClientStream {
+/// `AsyncRead + AsyncWrite` stream for use with `Connection`.
+pub fn client_to_stream<S>(bridge: WebSocketBridge<S>) -> WebSocketClientStream<S> {
     WebSocketClientStream::new(bridge)
 }
 
@@ -626,9 +669,9 @@ pub fn client_to_stream(bridge: WebSocketBridge) -> WebSocketClientStream {
 // =============================================================================
 
 /// Wraps QUIC send/recv streams as a unified `AsyncRead + AsyncWrite` stream
-/// for compatibility with `ProtocolHandler<S>`.
+/// for compatibility with `Connection<S>`.
 ///
-/// This allows existing ProtocolHandler code to work over QUIC streams
+/// This allows existing Connection code to work over QUIC streams
 /// without modification.
 #[cfg(feature = "quic")]
 pub struct QuicStream {

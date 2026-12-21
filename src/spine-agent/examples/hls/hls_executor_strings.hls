@@ -1,0 +1,7 @@
+let greeting = "Hello"
+let name = "SPINE"
+
+element Greeting {
+    text greeting
+    text name
+}

@@ -10,22 +10,10 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Through
 use std::hint::black_box;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread;
-use std::time::Duration;
 
 use bytes::Bytes;
 use spine_transport::{frame::FrameCodec, Frame, FrameFlags, FrameHeader};
-
-static PORT_COUNTER: AtomicU16 = AtomicU16::new(40000);
-
-fn get_port() -> u16 {
-    let port = PORT_COUNTER.fetch_add(1, Ordering::SeqCst);
-    if port > 50000 {
-        PORT_COUNTER.store(40000, Ordering::SeqCst);
-    }
-    port
-}
 
 // =============================================================================
 // REALISTIC END-TO-END BENCHMARKS
@@ -33,10 +21,12 @@ fn get_port() -> u16 {
 
 /// SPINE-optimized TCP server: one read() into a large frame buffer + parse
 /// in place + vectored write. Aims for one read + one write syscall per
-/// roundtrip with zero intermediate copies.
-fn spawn_spine_server(port: u16) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let listener = TcpListener::bind(format!("127.0.0.1:{}", port)).unwrap();
+/// roundtrip with zero intermediate copies. Binds port 0 on loopback so
+/// parallel/sequential runs never collide on TIME_WAIT ports.
+fn spawn_spine_server() -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
         loop {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
@@ -93,34 +83,36 @@ fn spawn_spine_server(port: u16) -> thread::JoinHandle<()> {
                 filled = tail;
             }
         }
-    })
+    });
+    (port, handle)
 }
 
 /// Standard TCP server (baseline). Accepts in a loop so it can handle many
 /// successive connections — previously only `accept()`d once which broke any
-/// bench that re-connected per iteration.
-fn spawn_standard_server(port: u16) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let listener = TcpListener::bind(format!("127.0.0.1:{}", port)).unwrap();
+/// bench that re-connected per iteration. Binds port 0 on loopback so runs
+/// never collide on TIME_WAIT ports.
+fn spawn_standard_server() -> (u16, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || loop {
+        let Ok((mut stream, _)) = listener.accept() else {
+            break;
+        };
+        stream.set_nodelay(true).unwrap();
+        let mut buf = vec![0u8; 65536];
         loop {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
-            };
-            stream.set_nodelay(true).unwrap();
-            let mut buf = vec![0u8; 65536];
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if stream.write_all(&buf[..n]).is_err() {
-                            break;
-                        }
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stream.write_all(&buf[..n]).is_err() {
+                        break;
                     }
-                    Err(_) => break,
                 }
+                Err(_) => break,
             }
         }
-    })
+    });
+    (port, handle)
 }
 
 /// Benchmark: End-to-end latency with REAL network I/O
@@ -136,9 +128,7 @@ fn bench_e2e_latency(c: &mut Criterion) {
     for size in [64, 512, 4096].iter() {
         // Standard TCP (baseline)
         group.bench_with_input(BenchmarkId::new("standard_tcp", size), size, |b, &size| {
-            let port = get_port();
-            let _server = spawn_standard_server(port);
-            thread::sleep(Duration::from_millis(100));
+            let (port, _server) = spawn_standard_server();
 
             let mut stream = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
             stream.set_nodelay(true).unwrap();
@@ -158,9 +148,7 @@ fn bench_e2e_latency(c: &mut Criterion) {
             BenchmarkId::new("SPINE_framed_tcp", size),
             size,
             |b, &size| {
-                let port = get_port();
-                let _server = spawn_spine_server(port);
-                thread::sleep(Duration::from_millis(100));
+                let (port, _server) = spawn_spine_server();
 
                 let mut stream = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
                 stream.set_nodelay(true).unwrap();
@@ -205,9 +193,7 @@ fn bench_e2e_throughput(c: &mut Criterion) {
 
         // Standard TCP throughput
         group.bench_with_input(BenchmarkId::new("standard_tcp", size), size, |b, &size| {
-            let port = get_port();
-            let _server = spawn_standard_server(port);
-            thread::sleep(Duration::from_millis(100));
+            let (port, _server) = spawn_standard_server();
 
             let mut stream = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
             stream.set_nodelay(true).unwrap();
@@ -224,9 +210,7 @@ fn bench_e2e_throughput(c: &mut Criterion) {
 
         // SPINE framed TCP
         group.bench_with_input(BenchmarkId::new("SPINE_framed", size), size, |b, &size| {
-            let port = get_port();
-            let _server = spawn_spine_server(port);
-            thread::sleep(Duration::from_millis(100));
+            let (port, _server) = spawn_spine_server();
 
             let mut stream = TcpStream::connect(format!("127.0.0.1:{}", port)).unwrap();
             stream.set_nodelay(true).unwrap();
@@ -276,9 +260,10 @@ fn bench_concurrent_connections(c: &mut Criterion) {
                 // One server per stream (each server's accept loop only ever
                 // sees one peer in this bench, but spawning per-connection is
                 // realistic and keeps the test deterministic).
-                let ports: Vec<u16> = (0..count).map(|_| get_port()).collect();
-                let _servers: Vec<_> = ports.iter().map(|&p| spawn_standard_server(p)).collect();
-                thread::sleep(Duration::from_millis(200));
+                let spawned: Vec<(u16, thread::JoinHandle<()>)> =
+                    (0..count).map(|_| spawn_standard_server()).collect();
+                let ports: Vec<u16> = spawned.iter().map(|(p, _)| *p).collect();
+                let _servers = spawned;
 
                 // Pre-establish N persistent connections; reuse them across
                 // every iteration. Mutex<TcpStream> because criterion's `b.iter`

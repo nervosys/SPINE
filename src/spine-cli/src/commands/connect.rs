@@ -25,7 +25,18 @@ pub async fn run(
         } else {
             format!("ws://{}", addr)
         };
-        let mut client = AgentClient::connect_ws(&url).await?;
+        // For wss://, --ca and the client certificate apply; the server name
+        // is the URL's host, so --domain is not used here.
+        if client_cert.is_some() != client_key.is_some() {
+            anyhow::bail!("--client-cert and --client-key go together");
+        }
+        let client_auth = match (&client_cert, &client_key) {
+            (Some(cert), Some(key)) => Some((cert.as_path(), key.as_path())),
+            _ => None,
+        };
+        let mut client = crate::commands::credentials::attach(
+            AgentClient::connect_ws_tls(&url, ca.as_deref(), client_auth).await?,
+        );
         eprintln!(
             "{} Connected via WebSocket to {}",
             "✓".green().bold(),
@@ -45,7 +56,9 @@ pub async fn run(
                 "⚠".yellow().bold()
             );
         }
-        let mut client = AgentClient::connect_tls(&addr, domain_str, ca_path, client_auth).await?;
+        let mut client = crate::commands::credentials::attach(
+            AgentClient::connect_tls(&addr, domain_str, ca_path, client_auth).await?,
+        );
         let mode = if client_auth.is_some() { "mTLS" } else { "TLS" };
         let latency = client.ping().await?;
         eprintln!(
@@ -56,7 +69,8 @@ pub async fn run(
         );
         interactive_session_tls(&mut client).await
     } else {
-        let mut client = AgentClient::<TcpStream>::connect(&addr).await?;
+        let mut client =
+            crate::commands::credentials::attach(AgentClient::<TcpStream>::connect(&addr).await?);
         let latency = client.ping().await?;
         eprintln!("{} Connected ({}ms latency)", "✓".green().bold(), latency);
         interactive_session(&mut client).await
@@ -96,10 +110,6 @@ async fn interactive_session(client: &mut AgentClient<TcpStream>) -> Result<()> 
                 Ok(html) => println!("{}", html),
                 Err(e) => eprintln!("  {} {}", "✗".red(), e),
             },
-            Cmd::Search(q) => match client.search(&q).await {
-                Ok(val) => println!("{}", serde_json::to_string_pretty(&val)?),
-                Err(e) => eprintln!("  {} {}", "✗".red(), e),
-            },
             Cmd::Ping => match client.ping().await {
                 Ok(ms) => eprintln!("  pong: {}ms", ms),
                 Err(e) => eprintln!("  {} {}", "✗".red(), e),
@@ -108,28 +118,7 @@ async fn interactive_session(client: &mut AgentClient<TcpStream>) -> Result<()> 
                 Ok(result) => println!("{:?}", result),
                 Err(e) => eprintln!("  {} {}", "✗".red(), e),
             },
-            Cmd::Stats => {
-                let s = client.get_speculation_stats();
-                println!("Speculation Stats:");
-                println!(
-                    "  Output: {} predictions, {} hits ({:.1}%)",
-                    s.output_predictions,
-                    s.output_hits,
-                    s.output_accuracy() * 100.0
-                );
-                println!(
-                    "  Input:  {} predictions, {} hits ({:.1}%)",
-                    s.input_predictions,
-                    s.input_hits,
-                    s.input_accuracy() * 100.0
-                );
-                println!("  Bytes saved: {}", s.bytes_saved);
-            }
-            Cmd::Morph => match client.morph().await {
-                Ok(()) => eprintln!("  {} Protocol morphed", "✓".green()),
-                Err(e) => eprintln!("  {} {}", "✗".red(), e),
-            },
-            Cmd::Capabilities => match client.get_capabilities().await {
+            Cmd::Capabilities => match client.get_binary_capabilities().await {
                 Ok(caps) => {
                     println!("Capabilities:");
                     for c in &caps {
@@ -238,11 +227,8 @@ enum Cmd {
     Navigate(String),
     Ur,
     Html,
-    Search(String),
     Ping,
     Exec(String),
-    Stats,
-    Morph,
     Capabilities,
     Help,
     Quit,
@@ -261,13 +247,6 @@ fn handle_command(line: &str) -> Cmd {
         }
         "ur" | "get" => Cmd::Ur,
         "html" | "raw" => Cmd::Html,
-        "search" | "find" => {
-            if parts.len() > 1 {
-                Cmd::Search(parts[1].to_string())
-            } else {
-                Cmd::Unknown("search requires a query".into())
-            }
-        }
         "ping" => Cmd::Ping,
         "exec" | "run" => {
             if parts.len() > 1 {
@@ -276,8 +255,6 @@ fn handle_command(line: &str) -> Cmd {
                 Cmd::Unknown("exec requires a script".into())
             }
         }
-        "stats" => Cmd::Stats,
-        "morph" => Cmd::Morph,
         "caps" | "capabilities" => Cmd::Capabilities,
         "help" | "?" | "h" => Cmd::Help,
         "quit" | "exit" | "q" => Cmd::Quit,
@@ -294,11 +271,8 @@ fn print_help() {
         "ur".cyan()
     );
     eprintln!("  {}                 Get raw HTML", "html".cyan());
-    eprintln!("  {}       Search the semantic web", "search <q>".cyan());
     eprintln!("  {}                 Ping the server", "ping".cyan());
     eprintln!("  {}         Execute HLS script", "exec <code>".cyan());
-    eprintln!("  {}                Speculation stats", "stats".cyan());
-    eprintln!("  {}                Morph the protocol", "morph".cyan());
     eprintln!("  {}                 Server capabilities", "caps".cyan());
     eprintln!("  {}                 Show this help", "help".cyan());
     eprintln!("  {}                 Disconnect", "quit".cyan());

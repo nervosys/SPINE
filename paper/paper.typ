@@ -62,7 +62,21 @@
   #text(size: 9pt, style: "italic")[February 2026 (v1.2)]
 ]
 
-#v(1em)
+#v(0.5em)
+
+// Historical scope notice for SPINE 3.0.0
+#block(
+  width: 100%,
+  inset: 8pt,
+  stroke: 0.5pt + luma(140),
+  fill: luma(246),
+)[
+  #text(size: 8.5pt, style: "italic")[
+    *Historical Research Preprint Notice (2026-12-17):* This preprint describes the February 2026 v1.2 research architecture (including Chameleon moving-target defense, Titans neural memory, Ring-LWE lattices, and swarm consensus). In the SPINE 3.0.0 production workspace (`src/`), Chameleon, Titans/neural codecs, Ring-LWE, and swarm consensus live solely in the separate `research/` workspace and are not on the native `spine-wire v1` wire or the `spine-mesh-noise-v2\0` hybrid X25519 + ML-KEM-768 mesh handshake. See `ARCHITECTURE.md`, `THREAT_MODEL.md`, and `docs/spec/00-wire.md`–`07-execution.md` for the current specification.
+  ]
+]
+
+#v(0.5em)
 
 // Abstract
 #block(
