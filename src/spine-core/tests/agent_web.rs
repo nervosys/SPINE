@@ -4215,10 +4215,17 @@ mod required_mode {
     /// A plain connection from an address that is not loopback has no channel
     /// binding: its authorized request is refused at step 9, while the same
     /// request from loopback runs. With `allow_unbound_transport` it runs.
+    /// Skipped on a machine with no such address, except in CI (`CI` set),
+    /// where that is a failure.
     #[tokio::test]
     async fn required_refuses_a_plain_connection_that_is_not_loopback() {
         let _isolated = PROCESS_TEST.lock().await;
         let Some(outside) = outside_address() else {
+            // In CI a skip would read as a pass, so there it is a failure.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "this runner has no address that is not loopback, so the refusal was not tested"
+            );
             eprintln!("skipped: this machine has no address that is not loopback");
             return;
         };
