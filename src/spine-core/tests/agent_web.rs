@@ -4115,6 +4115,51 @@ mod required_mode {
         .expect("TLS acceptance deadline exceeded");
     }
 
+    /// The SDK's WebSocket client over `wss://` holds the exporter of its TLS
+    /// session, so its authorized requests run on a node with TLS on.
+    #[tokio::test]
+    async fn required_runs_an_authorized_request_over_wss() {
+        let _isolated = PROCESS_TEST.lock().await;
+        tokio::time::timeout(std::time::Duration::from_secs(180), async {
+            let dir = tempfile::tempdir().unwrap();
+            let (origin, metrics) = (origin_port(), port());
+            prepare_tls(dir.path(), origin, metrics);
+            let mut node = launch(dir.path());
+            wait_listening(&mut node, dir.path(), origin).await;
+            wait_listening(&mut node, dir.path(), origin + 1).await;
+
+            let ca = dir.path().join("certs").join("ca.pem");
+            let url = format!("wss://localhost:{}", origin + 1);
+            let ws = within(
+                "wss connect",
+                AgentClient::connect_ws_tls(&url, Some(&ca), None),
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "wss connect failed: {error:#}; {}",
+                    std::fs::read_to_string(dir.path().join("server.log")).unwrap()
+                )
+            });
+            assert_eq!(ws.authority(), AuthorityMode::Required);
+            assert_eq!(ws.conn.channel_binding().len(), 32);
+            let p = principal(3, &Shape::everything());
+            let mut ws = ws.with_credentials(p.credentials.clone());
+            within(
+                "wss store",
+                ws.store_knowledge("wss", serde_json::json!(1), Vec::new()),
+            )
+            .await
+            .unwrap();
+            let found = within("wss query", ws.query_knowledge("", Vec::new(), 10))
+                .await
+                .unwrap();
+            assert_eq!(found.len(), 1, "{found:?}");
+        })
+        .await
+        .expect("wss acceptance deadline exceeded");
+    }
+
     /// A party that ends the client's TLS session and opens its own to the
     /// node relays every byte, so the spine-wire handshake completes through
     /// it. The two TLS sessions have different exporter values, so the session

@@ -26,8 +26,160 @@ pub use trust::TrustPolicy;
 
 // Re-export the compiler for convenience
 pub use spine_compiler::Compiler;
-// Re-export WebSocket stream for CLI and external consumers
-pub use spine_transport::WebSocketClientStream;
+/// The byte stream under the SDK's WebSocket client: plain TCP for `ws://`,
+/// TLS 1.3 (rustls) for `wss://`.
+pub enum WsTransport {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for WsTransport {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            WsTransport::Plain(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            WsTransport::Tls(stream) => std::pin::Pin::new(&mut **stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for WsTransport {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            WsTransport::Plain(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            WsTransport::Tls(stream) => std::pin::Pin::new(&mut **stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            WsTransport::Plain(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            WsTransport::Tls(stream) => std::pin::Pin::new(&mut **stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            WsTransport::Plain(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            WsTransport::Tls(stream) => std::pin::Pin::new(&mut **stream).poll_shutdown(cx),
+        }
+    }
+}
+
+/// The stream of a client made by [`AgentClient::connect_ws`].
+pub type WebSocketClientStream = spine_transport::WebSocketClientStream<WsTransport>;
+
+/// Where a `ws://` or `wss://` URL points.
+#[derive(Debug, PartialEq, Eq)]
+struct WsTarget {
+    tls: bool,
+    host: String,
+    port: u16,
+}
+
+/// Reads the scheme, host and port of a WebSocket URL. The port defaults to
+/// 80 for `ws://` and 443 for `wss://`; an IPv6 address is in brackets.
+fn parse_ws_url(url: &str) -> anyhow::Result<WsTarget> {
+    let (tls, rest) = if let Some(rest) = url.strip_prefix("wss://") {
+        (true, rest)
+    } else if let Some(rest) = url.strip_prefix("ws://") {
+        (false, rest)
+    } else {
+        anyhow::bail!("a WebSocket URL starts with ws:// or wss://");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    anyhow::ensure!(
+        !authority.contains('@'),
+        "user information in a WebSocket URL is not supported"
+    );
+    let default_port = if tls { 443 } else { 80 };
+    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, after) = bracketed
+            .split_once(']')
+            .ok_or_else(|| anyhow::anyhow!("an IPv6 address in a URL ends with ]"))?;
+        let port = match after.strip_prefix(':') {
+            Some(port) => port.parse::<u16>()?,
+            None => {
+                anyhow::ensure!(after.is_empty(), "unexpected text after the IPv6 address");
+                default_port
+            }
+        };
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, port.parse::<u16>()?),
+            None => (authority, default_port),
+        }
+    };
+    anyhow::ensure!(!host.is_empty(), "the WebSocket URL has no host");
+    Ok(WsTarget {
+        tls,
+        host: host.to_string(),
+        port,
+    })
+}
+
+/// A TLS 1.3 client configuration: the roots in `ca_path`, or the system's
+/// when there is none, and a client certificate when one is given.
+fn tls_client_config(
+    ca_path: Option<&std::path::Path>,
+    client_cert: Option<(&std::path::Path, &std::path::Path)>,
+) -> anyhow::Result<ClientConfig> {
+    let mut root_store = RootCertStore::empty();
+    if let Some(ca) = ca_path {
+        for cert in CertificateDer::pem_reader_iter(std::fs::File::open(ca)?).filter_map(Result::ok)
+        {
+            root_store.add(cert)?;
+        }
+    } else {
+        let loaded = rustls_native_certs::load_native_certs();
+        for error in &loaded.errors {
+            tracing::warn!(%error, "skipping a system root certificate source");
+        }
+        if loaded.certs.is_empty() && !loaded.errors.is_empty() {
+            anyhow::bail!(
+                "could not load any system root certificates ({} error(s), first: {})",
+                loaded.errors.len(),
+                loaded.errors[0]
+            );
+        }
+        for cert in loaded.certs {
+            root_store.add(cert)?;
+        }
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(root_store);
+    Ok(match client_cert {
+        Some((cert_path, key_path)) => {
+            let certs: Vec<CertificateDer<'static>> =
+                CertificateDer::pem_reader_iter(std::fs::File::open(cert_path)?)
+                    .filter_map(Result::ok)
+                    .collect();
+            let key: PrivateKeyDer<'static> =
+                PrivatePkcs8KeyDer::pem_reader_iter(std::fs::File::open(key_path)?)
+                    .find_map(Result::ok)
+                    .ok_or_else(|| anyhow::anyhow!("No key"))?
+                    .into();
+            builder.with_client_auth_cert(certs, key)?
+        }
+        None => builder.with_no_client_auth(),
+    })
+}
 // The identity key type of `over_with_identity`, and the authority mode a
 // server reports, so a caller needs no direct dependency for either.
 pub use spine_protocol::hello::AuthorityMode;
@@ -336,16 +488,63 @@ impl AgentClient<tokio_rustls::client::TlsStream<TcpStream>> {
     }
 }
 
-impl AgentClient<spine_transport::WebSocketClientStream> {
+impl AgentClient<WebSocketClientStream> {
     /// Connect to a SPINE server over WebSocket.
     ///
     /// `url` should be a `ws://` or `wss://` URL, e.g. `ws://127.0.0.1:3001`.
+    /// A `wss://` server is verified against the system's root certificates;
+    /// see [`AgentClient::connect_ws_tls`] for a CA file or a client
+    /// certificate.
     pub async fn connect_ws(url: &str) -> anyhow::Result<Self> {
-        let bridge = spine_transport::WebSocketBridge::connect(url)
+        Self::connect_ws_tls(url, None, None).await
+    }
+
+    /// Like [`AgentClient::connect_ws`], with the roots in `ca_path` and an
+    /// optional client certificate (certificate file, key file) for `wss://`.
+    ///
+    /// Over `wss://` the TLS session is TLS 1.3 and its RFC 5705 exporter is
+    /// set as the connection's channel, as [`AgentClient::connect_tls`] does,
+    /// so an authorized request is bound to this TLS session.
+    pub async fn connect_ws_tls(
+        url: &str,
+        ca_path: Option<&std::path::Path>,
+        client_cert: Option<(&std::path::Path, &std::path::Path)>,
+    ) -> anyhow::Result<Self> {
+        const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+        let target = parse_ws_url(url)?;
+        anyhow::ensure!(
+            target.tls || (ca_path.is_none() && client_cert.is_none()),
+            "a CA file or a client certificate needs a wss:// URL"
+        );
+        let tcp = tokio::time::timeout(
+            DEADLINE,
+            TcpStream::connect((target.host.as_str(), target.port)),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("WebSocket connection deadline exceeded"))??;
+        let (transport, channel_binding) = if target.tls {
+            let config = tls_client_config(ca_path, client_cert)?;
+            let name = ServerName::try_from(target.host.clone())?;
+            let tls = tokio::time::timeout(
+                DEADLINE,
+                TlsConnector::from(Arc::new(config)).connect(name, tcp),
+            )
             .await
-            .map_err(|e| anyhow::anyhow!("WebSocket connect failed: {}", e))?;
+            .map_err(|_| anyhow::anyhow!("WebSocket TLS handshake deadline exceeded"))??;
+            let channel_binding = tls_channel_binding(&tls);
+            (WsTransport::Tls(Box::new(tls)), channel_binding)
+        } else {
+            (WsTransport::Plain(tcp), Vec::new())
+        };
+        let bridge = tokio::time::timeout(
+            DEADLINE,
+            spine_transport::WebSocketBridge::over(url, transport),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("WebSocket upgrade deadline exceeded"))?
+        .map_err(|e| anyhow::anyhow!("WebSocket connect failed: {}", e))?;
         let stream = spine_transport::WebSocketClientStream::new(bridge);
-        Self::over(stream).await
+        Self::over_with_identity_and_channel(stream, None, &channel_binding).await
     }
 }
 
@@ -973,6 +1172,47 @@ where
 mod tests {
     use super::*;
     use spine_protocol::WireError;
+
+    #[test]
+    fn a_websocket_url_gives_its_scheme_host_and_port() {
+        let target = |tls, host: &str, port| WsTarget {
+            tls,
+            host: host.to_string(),
+            port,
+        };
+        assert_eq!(
+            parse_ws_url("ws://127.0.0.1:3001").unwrap(),
+            target(false, "127.0.0.1", 3001)
+        );
+        assert_eq!(
+            parse_ws_url("wss://node.example/path?x=1").unwrap(),
+            target(true, "node.example", 443)
+        );
+        assert_eq!(
+            parse_ws_url("ws://node.example").unwrap(),
+            target(false, "node.example", 80)
+        );
+        assert_eq!(
+            parse_ws_url("wss://[::1]:8443/").unwrap(),
+            target(true, "::1", 8443)
+        );
+        assert_eq!(
+            parse_ws_url("wss://[::1]").unwrap(),
+            target(true, "::1", 443)
+        );
+        for bad in [
+            "http://node.example",
+            "ws://",
+            "ws://:80",
+            "ws://node.example:port",
+            "ws://node.example:70000",
+            "wss://user@node.example",
+            "wss://[::1",
+            "wss://[::1]x",
+        ] {
+            assert!(parse_ws_url(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn test_compiler_reexport() {

@@ -103,7 +103,7 @@ Both ends hold the session, so both compute it. It differs for every handshake, 
 
 Answers taken on 2026-12-20, each the recommendation of this document: (1) Option A. (2) Replaced outright, no negotiation. (3) Refuse by default; the key is `authority.allow_unbound_transport`. (4) The receipt is unchanged. (5) The mesh task change is not taken: see the correction in section 5. (6) TLS 1.3 only on the daemon's TLS listener and the Rust SDK's TLS client.
 
-Known limit of what is implemented: `AgentClient::connect_ws` uses a WebSocket client built on the platform's TLS library, which exposes no exporter, so an authorized request over `wss://` to a daemon with TLS on is refused at step 9. Fixing it means building that client on rustls.
+Known limit of what was first implemented: `AgentClient::connect_ws` used a WebSocket client built on the platform's TLS library, which exposes no exporter, so an authorized request over `wss://` to a daemon with TLS on was refused at step 9. Fixed on 2026-12-20: the SDK now makes the TLS 1.3 session itself with rustls, sets its exporter as the connection's channel, and runs the WebSocket upgrade over that stream (`AgentClient::connect_ws`, and `connect_ws_tls` for a CA file or a client certificate). The mesh WebSocket transport in `spine-mesh` is unchanged and still uses the platform's TLS library.
 
 ## 7. Work if Option A is accepted
 
