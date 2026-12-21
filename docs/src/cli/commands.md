@@ -38,6 +38,7 @@ Interactive REPL connected to a SPINE server:
 spine connect 127.0.0.1:8080
 spine connect 127.0.0.1:8080 --tls --domain spine.example.com --ca certs/ca.crt
 spine connect ws://127.0.0.1:8081 --ws
+spine connect wss://spine.example.com:8081 --ws --ca certs/ca.crt
 ```
 
 Flags: `--ws`, `--tls`, `--ca`, `--domain`, `--client-cert`, `--client-key`.

@@ -25,7 +25,18 @@ pub async fn run(
         } else {
             format!("ws://{}", addr)
         };
-        let mut client = crate::commands::credentials::attach(AgentClient::connect_ws(&url).await?);
+        // For wss://, --ca and the client certificate apply; the server name
+        // is the URL's host, so --domain is not used here.
+        if client_cert.is_some() != client_key.is_some() {
+            anyhow::bail!("--client-cert and --client-key go together");
+        }
+        let client_auth = match (&client_cert, &client_key) {
+            (Some(cert), Some(key)) => Some((cert.as_path(), key.as_path())),
+            _ => None,
+        };
+        let mut client = crate::commands::credentials::attach(
+            AgentClient::connect_ws_tls(&url, ca.as_deref(), client_auth).await?,
+        );
         eprintln!(
             "{} Connected via WebSocket to {}",
             "✓".green().bold(),
